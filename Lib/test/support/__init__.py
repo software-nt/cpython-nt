@@ -337,19 +337,28 @@ def _is_gui_available():
             _fields_ = [("fInherit", ctypes.wintypes.BOOL),
                         ("fReserved", ctypes.wintypes.BOOL),
                         ("dwFlags", ctypes.wintypes.DWORD)]
-        dll = ctypes.windll.user32
-        h = dll.GetProcessWindowStation()
+        dll = ctypes.WinDLL('user32', use_last_error=True)
+        get_station = dll.GetProcessWindowStation
+        get_station.argtypes = ()
+        get_station.restype = ctypes.wintypes.HANDLE
+        get_info = dll.GetUserObjectInformationW
+        get_info.argtypes = (ctypes.wintypes.HANDLE, ctypes.c_int,
+                             ctypes.POINTER(USEROBJECTFLAGS),
+                             ctypes.wintypes.DWORD,
+                             ctypes.POINTER(ctypes.wintypes.DWORD))
+        get_info.restype = ctypes.wintypes.BOOL
+        h = get_station()
         if not h:
-            raise ctypes.WinError()
+            raise ctypes.WinError(ctypes.get_last_error())
         uof = USEROBJECTFLAGS()
         needed = ctypes.wintypes.DWORD()
-        res = dll.GetUserObjectInformationW(h,
+        res = get_info(h,
             UOI_FLAGS,
             ctypes.byref(uof),
             ctypes.sizeof(uof),
             ctypes.byref(needed))
         if not res:
-            raise ctypes.WinError()
+            raise ctypes.WinError(ctypes.get_last_error())
         if not bool(uof.dwFlags & WSF_VISIBLE):
             reason = "gui not available (WSF_VISIBLE flag not set)"
     elif sys.platform == 'darwin':

@@ -37,7 +37,9 @@
     <BuildDirTop>Release</BuildDirTop>
     <BuildDirTop Condition="$(Configuration) == 'Debug'">Debug</BuildDirTop>
     <BuildDirTop Condition="$(TclMachine) != 'IX86'">$(BuildDirTop)_$(TclMachine)</BuildDirTop>
-    <!-- This completely breaks building Tix for any toolset but v90 and should be fixed -->
-    <BuildDirTop>$(BuildDirTop)_VC9</BuildDirTop>
+    <!-- Tcl and Tk derive this suffix from _MSC_VER / 100 - 6. -->
+    <TclVcVersion>9</TclVcVersion>
+    <TclVcVersion Condition="$(PlatformToolset.StartsWith('v14'))">13</TclVcVersion>
+    <BuildDirTop>$(BuildDirTop)_VC$(TclVcVersion)</BuildDirTop>
   </PropertyGroup>
 </Project>

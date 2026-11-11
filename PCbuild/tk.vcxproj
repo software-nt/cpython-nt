@@ -64,15 +64,19 @@
     <TkOpts Condition="$(Configuration) == 'Debug'">symbols,msvcrt</TkOpts>
     <TkDirs>TCLDIR="$(tclDir.TrimEnd(`\`))" INSTALLDIR="$(OutDir.TrimEnd(`\`))"</TkDirs>
     <DebugFlags Condition="'$(Configuration)' == 'Debug'">DEBUGFLAGS="-wd4456 -wd4457 -wd4458 -wd4459 -wd4996"</DebugFlags>
+    <!-- Include Windows headers before Tk's X11 macros with the Windows 10 SDK. -->
+    <TkCompilerFlags Condition="$(PlatformToolset.StartsWith('v14')) and $(WindowsTargetPlatformVersion.StartsWith('10.'))">COMPILERFLAGS="-W3 -FItk_win_compat.h"</TkCompilerFlags>
+    <TkBuildEnv Condition="'$(TkCompilerFlags)' != ''">set "INCLUDE=$(MSBuildProjectDirectory);%INCLUDE%"</TkBuildEnv>
     <NMakeBuildCommandLine>setlocal
 @(ExpectedOutputs->'if not exist "%(FullPath)" goto build','
 ')
 goto :eof
 :build
 set VCINSTALLDIR=$(VCInstallDir)
+$(TkBuildEnv)
 cd /D "$(tkDir)win"
-nmake /nologo -f makefile.vc RC=rc MACHINE=$(TclMachine) OPTS=$(TkOpts) $(TkDirs) $(DebugFlags) all
-nmake /nologo -f makefile.vc RC=rc MACHINE=$(TclMachine) OPTS=$(TkOpts) $(TkDirs) $(DebugFlags) install-binaries install-libraries
+nmake /nologo -f makefile.vc RC=rc MACHINE=$(TclMachine) OPTS=$(TkOpts) $(TkDirs) $(DebugFlags) $(TkCompilerFlags) all
+nmake /nologo -f makefile.vc RC=rc MACHINE=$(TclMachine) OPTS=$(TkOpts) $(TkDirs) $(DebugFlags) $(TkCompilerFlags) install-binaries install-libraries
 </NMakeBuildCommandLine>
   </PropertyGroup>
   <ItemGroup>
