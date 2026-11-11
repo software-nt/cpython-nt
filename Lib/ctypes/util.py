@@ -18,6 +18,9 @@ if os.name == "nt":
             return 6
         i = i + len(prefix)
         s, rest = sys.version[i:].split(" ", 1)
+        # MSVC 19.x and later use the Universal CRT.
+        if int(s) >= 1900:
+            return 14
         majorVersion = int(s[:-2]) - 6
         minorVersion = int(s[2:3]) / 10.0
         # I don't think paths are affected by minor version in version 6
@@ -36,6 +39,8 @@ if os.name == "nt":
             return None
         if version <= 6:
             clibname = 'msvcrt'
+        elif version >= 14:
+            clibname = 'ucrtbase'
         else:
             clibname = 'msvcr%d' % (version * 10)
 

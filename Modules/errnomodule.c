@@ -1,6 +1,12 @@
 
 /* Errno module */
 
+#if defined(_MSC_VER) && _MSC_VER >= 1900
+/* Keep the Winsock aliases that Python 2 used before the UCRT added
+   its own POSIX socket error codes. */
+#define _CRT_NO_POSIX_ERROR_CODES
+#endif
+
 #include "Python.h"
 
 /* Windows socket errors (WSA*)  */

@@ -69,8 +69,9 @@ class CharPointersTestCase(unittest.TestCase):
 
     def test_int_pointer_arg(self):
         func = testdll._testfunc_p_p
-        func.restype = c_long
-        self.assertEqual(0, func(0))
+        func.restype = c_void_p
+        func.argtypes = c_void_p,
+        self.assertIsNone(func(0))
 
         ci = c_int(0)
 

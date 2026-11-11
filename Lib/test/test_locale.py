@@ -471,7 +471,9 @@ class TestMiscellaneous(unittest.TestCase):
         # Issue #1813: setting and getting the locale under a Turkish locale
         oldlocale = locale.getlocale()
         self.addCleanup(locale.setlocale, locale.LC_CTYPE, oldlocale)
-        for loc in ('tr_TR', 'tr_TR.UTF-8', 'tr_TR.ISO8859-9'):
+        # Prefer an explicit encoding so the CRT and locale.normalize()
+        # agree on which encoding the locale name denotes.
+        for loc in ('tr_TR.UTF-8', 'tr_TR', 'tr_TR.ISO8859-9'):
             try:
                 locale.setlocale(locale.LC_CTYPE, loc)
                 break

@@ -42,8 +42,11 @@ known_numerics = {
     # The French thousands separator may be a breaking or non-breaking space
     # depending on the platform, so do not test it
     'fr_FR' : (',', ''),
-    'ps_AF.UTF-8' : ('\xd9\xab', '\xd9\xac'),
 }
+
+# Windows uses its own locale data for Pashto.
+if sys.platform != 'win32':
+    known_numerics['ps_AF.UTF-8'] = ('\xd9\xab', '\xd9\xac')
 
 class _LocaleTests(unittest.TestCase):
 

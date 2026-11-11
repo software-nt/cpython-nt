@@ -194,7 +194,8 @@ class SampleCallbacksTestCase(unittest.TestCase):
             return a[0] - b[0]
 
         array = (c_int * 5)(5, 1, 99, 7, 33)
-
+        libc.qsort.argtypes = (c_void_p, c_size_t, c_size_t, type(cmp_func))
+        libc.qsort.restype = None
         libc.qsort(array, len(array), sizeof(c_int), cmp_func)
         self.assertEqual(array[:], [1, 5, 7, 33, 99])
 

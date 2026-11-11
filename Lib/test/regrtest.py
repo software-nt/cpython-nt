@@ -732,7 +732,7 @@ def main(tests=None, testdir=None, verbose=0, quiet=False,
 
     if use_mp:
         try:
-            from threading import Thread
+            from threading import Lock, Thread
         except ImportError:
             print "Multiprocess option requires thread support"
             sys.exit(2)
@@ -751,6 +751,7 @@ def main(tests=None, testdir=None, verbose=0, quiet=False,
                 )
                 yield (test, args_tuple)
         pending = tests_and_args()
+        pending_lock = Lock()
         opt_args = support.args_from_interpreter_flags()
         base_cmd = [sys.executable] + opt_args + ['-m', 'test.regrtest']
         # required to spawn a new process with PGO flag on/off
@@ -763,7 +764,8 @@ def main(tests=None, testdir=None, verbose=0, quiet=False,
 
             def runtest(self):
                 try:
-                    test, args_tuple = next(pending)
+                    with pending_lock:
+                        test, args_tuple = next(pending)
                 except StopIteration:
                     output.put((None, None, None, None))
                     return True

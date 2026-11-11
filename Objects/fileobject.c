@@ -708,6 +708,8 @@ _portable_fseek(FILE *fp, Py_off_t offset, int whence)
     return fseeko(fp, offset, whence);
 #elif defined(HAVE_FSEEK64)
     return fseek64(fp, offset, whence);
+#elif defined(MS_WINDOWS) && defined(_MSC_VER) && _MSC_VER >= 1900
+    return _fseeki64(fp, offset, whence);
 #elif defined(__BEOS__)
     return _fseek(fp, offset, whence);
 #elif SIZEOF_FPOS_T >= 8
@@ -751,6 +753,8 @@ _portable_ftell(FILE* fp)
     return ftello(fp);
 #elif defined(HAVE_FTELL64)
     return ftell64(fp);
+#elif defined(MS_WINDOWS) && defined(_MSC_VER) && _MSC_VER >= 1900
+    return _ftelli64(fp);
 #elif SIZEOF_FPOS_T >= 8
     fpos_t pos;
     if (fgetpos(fp, &pos) != 0)

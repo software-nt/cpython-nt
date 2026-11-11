@@ -119,36 +119,27 @@ class TemporaryFileTests(unittest.TestCase):
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", "tmpfile", DeprecationWarning)
 
-            if sys.platform == 'win32':
-                name = '\\python_test_os_test_tmpfile.txt'
-                if os.path.exists(name):
-                    os.remove(name)
+            try:
+                fp = os.tmpfile()
+            except OSError as exc:
+                # Older Windows CRTs create tmpfile() files at the drive root.
+                # Verify that a permission error there also affects os.open().
+                if sys.platform != 'win32' or exc.errno != errno.EACCES:
+                    raise
+                name = os.path.join(os.sep, test_support.TESTFN)
                 try:
-                    fp = open(name, 'w')
-                except IOError, first:
-                    # open() failed, assert tmpfile() fails in the same way.
-                    # Although open() raises an IOError and os.tmpfile() raises an
-                    # OSError(), 'args' will be (13, 'Permission denied') in both
-                    # cases.
-                    try:
-                        fp = os.tmpfile()
-                    except OSError, second:
-                        self.assertEqual(first.args, second.args)
-                    else:
-                        self.fail("expected os.tmpfile() to raise OSError")
+                    fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+                except OSError as root_exc:
+                    self.assertEqual(root_exc.errno, exc.errno)
                     return
-                else:
-                    # open() worked, therefore, tmpfile() should work.  Close our
-                    # dummy file and proceed with the test as normal.
-                    fp.close()
-                    os.remove(name)
+                os.close(fd)
+                os.unlink(name)
+                raise
 
-            fp = os.tmpfile()
-            fp.write("foobar")
-            fp.seek(0,0)
-            s = fp.read()
-            fp.close()
-            self.assertTrue(s == "foobar")
+            with fp:
+                fp.write("foobar")
+                fp.seek(0)
+                self.assertEqual(fp.read(), "foobar")
 
     @unittest.skipUnless(hasattr(os, 'tmpnam'), 'test needs os.tmpnam()')
     def test_tmpnam(self):
