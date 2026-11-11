@@ -534,7 +534,33 @@ _PyInt_FromDev(PY_LONG_LONG v)
 #endif
 
 
-#if defined _MSC_VER && _MSC_VER >= 1400
+#if defined _MSC_VER && _MSC_VER >= 1900
+/* The UCRT no longer exports __pioinfo.  Suppress its invalid-parameter
+ * handler for this thread while checking the descriptor through the CRT. */
+static void __cdecl
+_Py_invalid_parameter_handler(const wchar_t *expression, const wchar_t *function,
+                              const wchar_t *file, unsigned int line,
+                              uintptr_t reserved)
+{
+}
+
+int
+_PyVerify_fd(int fd)
+{
+    _invalid_parameter_handler old_handler;
+    intptr_t handle;
+    old_handler = _set_thread_local_invalid_parameter_handler(_Py_invalid_parameter_handler);
+    handle = _get_osfhandle(fd);
+    _set_thread_local_invalid_parameter_handler(old_handler);
+    return handle != (intptr_t)-1;
+}
+
+static int
+_PyVerify_fd_dup2(int fd1, int fd2)
+{
+    return _PyVerify_fd(fd1) && (unsigned int)fd2 < 8192;
+}
+#elif defined _MSC_VER && _MSC_VER >= 1400
 /* Microsoft CRT in VS2005 and higher will verify that a filehandle is
  * valid and raise an assertion if it isn't.
  * Normally, an invalid fd is likely to be a C program error and therefore

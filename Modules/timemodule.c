@@ -56,12 +56,12 @@ static BOOL WINAPI PyCtrlHandler(DWORD dwCtrlType)
 static long main_thread;
 
 
-#if defined(__BORLANDC__)
-/* These overrides not needed for Win32 */
+#if defined(__BORLANDC__) || (defined(_MSC_VER) && _MSC_VER >= 1900)
+/* Use the CRT's underscored names where required. */
 #define timezone _timezone
 #define tzname _tzname
 #define daylight _daylight
-#endif /* __BORLANDC__ */
+#endif /* __BORLANDC__ || modern MSVC */
 #endif /* MS_WINDOWS */
 #endif /* !__WATCOMC__ || __QNX__ */
 
