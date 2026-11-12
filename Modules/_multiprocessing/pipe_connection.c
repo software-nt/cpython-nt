@@ -10,8 +10,81 @@
 
 #define CLOSE(h) CloseHandle(h)
 
+#ifdef Py_LEGACY_WINDOWS
+#define ANONYMOUS_PIPE_CONNECTION
+#define CLOSE_CONNECTION(self) close_pipe_connection(self)
+
+static void
+close_pipe_connection(ConnectionObject *conn)
+{
+    HANDLE write_handle = conn->write_handle;
+    conn->write_handle = INVALID_HANDLE_VALUE;
+    if (write_handle != INVALID_HANDLE_VALUE && write_handle != conn->handle)
+        CloseHandle(write_handle);
+    CloseHandle(conn->handle);
+}
+
+/* Anonymous pipes carry a byte stream. Use the socket connection framing. */
+static int
+pipe_stream_io(HANDLE handle, char *buffer, size_t length, BOOL writing)
+{
+    size_t remaining = length;
+    while (remaining > 0) {
+        DWORD chunk = (DWORD)MIN(remaining, 16 * 1024);
+        DWORD count, error;
+        BOOL ok;
+
+        Py_BEGIN_ALLOW_THREADS
+        if (writing)
+            ok = WriteFile(handle, buffer, chunk, &count, NULL);
+        else
+            ok = ReadFile(handle, buffer, chunk, &count, NULL);
+        error = ok ? ERROR_SUCCESS : GetLastError();
+        Py_END_ALLOW_THREADS
+
+        if (!writing && (ok ? count == 0 : error == ERROR_BROKEN_PIPE))
+            return remaining == length ? MP_END_OF_FILE : MP_EARLY_END_OF_FILE;
+        if (!ok || count == 0) {
+            PyErr_SetExcFromWindowsErr(PyExc_IOError,
+                                       ok ? ERROR_WRITE_FAULT : error);
+            return MP_EXCEPTION_HAS_BEEN_SET;
+        }
+        buffer += count;
+        remaining -= count;
+    }
+    return MP_SUCCESS;
+}
+
+static Py_ssize_t
+pipe_stream_recv(ConnectionObject *conn, char *buffer, size_t buflength,
+                 char **newbuffer, size_t maxlength)
+{
+    UINT32 length;
+    int res = pipe_stream_io(conn->handle, (char *)&length, sizeof(length),
+                             FALSE);
+    if (res < 0)
+        return res;
+
+    length = ntohl(length);
+    if (length > MAX_MESSAGE_LENGTH || length > maxlength)
+        return MP_BAD_MESSAGE_LENGTH;
+    if (length > buflength) {
+        *newbuffer = buffer = PyMem_Malloc(length);
+        if (buffer == NULL)
+            return MP_MEMORY_ERROR;
+    }
+
+    res = pipe_stream_io(conn->handle, buffer, length, FALSE);
+    if (res == MP_SUCCESS)
+        return length;
+    PyMem_Free(*newbuffer);
+    *newbuffer = NULL;
+    return res == MP_END_OF_FILE ? MP_EARLY_END_OF_FILE : res;
+}
+#endif
+
 /*
- * Send string to the pipe; assumes in message oriented mode
+ * Send a string to the pipe.
  */
 
 static Py_ssize_t
@@ -19,6 +92,21 @@ conn_send_string(ConnectionObject *conn, char *string, size_t length)
 {
     DWORD amount_written;
     BOOL ret;
+
+#ifdef ANONYMOUS_PIPE_CONNECTION
+    if (conn->write_handle != INVALID_HANDLE_VALUE) {
+        UINT32 header;
+        int res;
+        if (length > MAX_MESSAGE_LENGTH)
+            return MP_BAD_MESSAGE_LENGTH;
+        header = htonl((UINT32)length);
+        res = pipe_stream_io(conn->write_handle, (char *)&header,
+                             sizeof(header), TRUE);
+        if (res == MP_SUCCESS)
+            res = pipe_stream_io(conn->write_handle, string, length, TRUE);
+        return res;
+    }
+#endif
 
     Py_BEGIN_ALLOW_THREADS
     ret = WriteFile(conn->handle, string, length, &amount_written, NULL);
@@ -35,7 +123,7 @@ conn_send_string(ConnectionObject *conn, char *string, size_t length)
 /*
  * Attempts to read into buffer, or if buffer too small into *newbuffer.
  *
- * Returns number of bytes read.  Assumes in message oriented mode.
+ * Returns number of bytes read.
  */
 
 static Py_ssize_t
@@ -45,6 +133,11 @@ conn_recv_string(ConnectionObject *conn, char *buffer,
     DWORD left, length, full_length, err;
     BOOL ret;
     *newbuffer = NULL;
+
+#ifdef ANONYMOUS_PIPE_CONNECTION
+    if (conn->write_handle != INVALID_HANDLE_VALUE)
+        return pipe_stream_recv(conn, buffer, buflength, newbuffer, maxlength);
+#endif
 
     Py_BEGIN_ALLOW_THREADS
     ret = ReadFile(conn->handle, buffer, MIN(buflength, maxlength),

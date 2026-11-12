@@ -11,6 +11,43 @@ Quick Start Guide
 4.  (Optional, but recommended) Run the test suite with "rt.bat -q".
 
 
+Building for legacy Windows using MinGW-w64
+------------------------------------------
+
+On a modern Windows host, use Python 3 and an i686 MinGW-w64 toolchain
+that links against the system MSVCRT. This build has been tested with
+WinLibs GCC 16.2.0 i686 MSVCRT.
+
+   py -3 PCbuild\build_mingw.py --toolchain C:\toolchains\mingw32\bin
+
+The default output is PCbuild\obj\legacy-mingw\bin. Keep python27.zip
+next to python27.dll. The package targets i686 and uses PE version
+4.00. Windows 95 needs Microsoft's Winsock 2 and a compatible system
+MSVCRT. Build extension modules with the same C runtime as the interpreter.
+Pass --arch i486 for the experimental 486 target. Build any external
+libraries for the same instruction set.
+
+Pass --bzip2 and --sqlite3 with the respective source directories to
+build those extensions. The SQLite build uses the ANSI Windows backend
+with WAL and memory-mapped files disabled for Windows 9x compatibility.
+Pass --msi to build the extension for systems with Windows Installer.
+Pass --ctypes to build ctypes and its test extension.
+Pass --bsddb with the Berkeley DB 4.7 source directory to build _bsddb.
+Pass --openssl with a legacy x86_32 MinGW build containing include/openssl,
+libssl.a, and libcrypto.a. Build the archives against the same system
+MSVCRT as Python. Apply PCbuild/openssl-win95.patch to OpenSSL 1.0.2t
+before building the archives for Windows 95.
+
+Pass --tcltk with a legacy x86_32 MinGW Tcl/Tk 8.4 installation. Put the
+headers (including X11 headers from Tk's xlib directory) under include,
+libtcl84.a and libtk84.a under lib, and tcl84.dll and tk84.dll under bin.
+Provide the lib/tcl8.4 and lib/tk8.4 script directories and optionally
+lib/Tix8.4.3 with its DLL and package index. Distribute the generated
+bin and lib directories together. Windows 95 requires the dependency
+DLLs to omit the PE TLS directory just like Python's DLLs.
+
+See legacy-windows.md for platform limitations and test coverage.
+
 Building Python using MSVC 9.0 via MSBuild
 ------------------------------------------
 

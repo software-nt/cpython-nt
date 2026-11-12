@@ -17,6 +17,10 @@
 #define READABLE 1
 #define WRITABLE 2
 
+#ifndef CLOSE_CONNECTION
+#  define CLOSE_CONNECTION(self) CLOSE((self)->handle)
+#endif
+
 #define CHECK_READABLE(self) \
     if (!(self->flags & READABLE)) { \
         PyErr_SetString(PyExc_IOError, "connection is write-only"); \
@@ -40,11 +44,27 @@ connection_new(PyTypeObject *type, PyObject *args, PyObject *kwds)
     HANDLE handle;
     BOOL readable = TRUE, writable = TRUE;
 
+#ifdef ANONYMOUS_PIPE_CONNECTION
+    HANDLE write_handle = INVALID_HANDLE_VALUE;
+    static char *kwlist[] = {"handle", "readable", "writable",
+                            "_write_handle", NULL};
+
+    if (!PyArg_ParseTupleAndKeywords(args, kwds, F_HANDLE "|ii" F_HANDLE,
+                                     kwlist, &handle, &readable, &writable,
+                                     &write_handle))
+        return NULL;
+    if (write_handle != INVALID_HANDLE_VALUE && (Py_ssize_t)write_handle < 0) {
+        PyErr_Format(PyExc_IOError, "invalid write handle %zd",
+                     (Py_ssize_t)write_handle);
+        return NULL;
+    }
+#else
     static char *kwlist[] = {"handle", "readable", "writable", NULL};
 
     if (!PyArg_ParseTupleAndKeywords(args, kwds, F_HANDLE "|ii", kwlist,
                                      &handle, &readable, &writable))
         return NULL;
+#endif
 
     if (handle == INVALID_HANDLE_VALUE || (Py_ssize_t)handle < 0) {
         PyErr_Format(PyExc_IOError, "invalid handle %zd",
@@ -64,6 +84,9 @@ connection_new(PyTypeObject *type, PyObject *args, PyObject *kwds)
 
     self->weakreflist = NULL;
     self->handle = handle;
+#ifdef ANONYMOUS_PIPE_CONNECTION
+    self->write_handle = write_handle;
+#endif
     self->flags = 0;
 
     if (readable)
@@ -83,7 +106,7 @@ connection_dealloc(ConnectionObject* self)
 
     if (self->handle != INVALID_HANDLE_VALUE) {
         Py_BEGIN_ALLOW_THREADS
-        CLOSE(self->handle);
+        CLOSE_CONNECTION(self);
         Py_END_ALLOW_THREADS
     }
     PyObject_Del(self);
@@ -165,7 +188,7 @@ connection_recvbytes(ConnectionObject *self, PyObject *args)
         if (res == MP_BAD_MESSAGE_LENGTH) {
             if ((self->flags & WRITABLE) == 0) {
                 Py_BEGIN_ALLOW_THREADS
-                CLOSE(self->handle);
+                CLOSE_CONNECTION(self);
                 Py_END_ALLOW_THREADS
                 self->handle = INVALID_HANDLE_VALUE;
             } else {
@@ -219,7 +242,7 @@ connection_recvbytes_into(ConnectionObject *self, PyObject *args)
         if (res == MP_BAD_MESSAGE_LENGTH) {
             if ((self->flags & WRITABLE) == 0) {
                 Py_BEGIN_ALLOW_THREADS
-                CLOSE(self->handle);
+                CLOSE_CONNECTION(self);
                 Py_END_ALLOW_THREADS
                 self->handle = INVALID_HANDLE_VALUE;
             } else {
@@ -305,7 +328,7 @@ connection_recv_obj(ConnectionObject *self)
         if (res == MP_BAD_MESSAGE_LENGTH) {
             if ((self->flags & WRITABLE) == 0) {
                 Py_BEGIN_ALLOW_THREADS
-                CLOSE(self->handle);
+                CLOSE_CONNECTION(self);
                 Py_END_ALLOW_THREADS
                 self->handle = INVALID_HANDLE_VALUE;
             } else {
@@ -386,7 +409,7 @@ connection_close(ConnectionObject *self)
 {
     if (self->handle != INVALID_HANDLE_VALUE) {
         Py_BEGIN_ALLOW_THREADS
-        CLOSE(self->handle);
+        CLOSE_CONNECTION(self);
         Py_END_ALLOW_THREADS
         self->handle = INVALID_HANDLE_VALUE;
     }
@@ -427,6 +450,16 @@ connection_writable(ConnectionObject *self, void *closure)
     return PyBool_FromLong((long)(self->flags & WRITABLE));
 }
 
+#ifdef ANONYMOUS_PIPE_CONNECTION
+static PyObject *
+connection_write_handle(ConnectionObject *self, void *closure)
+{
+    if (self->write_handle == INVALID_HANDLE_VALUE)
+        Py_RETURN_NONE;
+    return PyInt_FromLong((long)self->write_handle);
+}
+#endif
+
 /*
  * Tables
  */
@@ -462,6 +495,10 @@ static PyGetSetDef connection_getset[] = {
      "True if the connection is readable", NULL},
     {"writable", (getter)connection_writable, NULL,
      "True if the connection is writable", NULL},
+#ifdef ANONYMOUS_PIPE_CONNECTION
+    {"_write_handle", (getter)connection_write_handle, NULL,
+     "Write handle for an anonymous pipe", NULL},
+#endif
     {NULL}
 };
 

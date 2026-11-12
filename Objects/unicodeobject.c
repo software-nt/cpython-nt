@@ -4125,6 +4125,57 @@ PyObject *PyUnicode_AsMBCSString(PyObject *unicode)
                                 NULL);
 }
 
+#ifdef Py_LEGACY_WINDOWS
+int
+_Py_CheckWin9xPathEncoding(PyObject *path, const char *encoded, Py_ssize_t size)
+{
+    PyObject *decoded;
+    int matches;
+
+    if (memchr(encoded, '\0', size) != NULL) {
+        PyErr_SetString(PyExc_ValueError, "embedded null byte in filename");
+        return 0;
+    }
+    if (!PyUnicode_Check(path))
+        return 1;
+    decoded = PyUnicode_DecodeMBCS(encoded, size, "strict");
+    if (decoded == NULL)
+        return 0;
+    matches = PyUnicode_GET_SIZE(decoded) == PyUnicode_GET_SIZE(path) &&
+        memcmp(PyUnicode_AS_UNICODE(decoded), PyUnicode_AS_UNICODE(path),
+               PyUnicode_GET_SIZE(path) * sizeof(Py_UNICODE)) == 0;
+    Py_DECREF(decoded);
+    if (!matches) {
+        PyErr_SetString(PyExc_UnicodeError,
+                        "filename cannot be represented in the Windows ANSI code page");
+        return 0;
+    }
+    return 1;
+}
+
+PyObject *
+_Py_EncodeWin9xPath(PyObject *path)
+{
+    PyObject *encoded;
+    char *buffer;
+
+    if (!PyUnicode_Check(path)) {
+        if (PyString_AsStringAndSize(path, &buffer, NULL) < 0)
+            return NULL;
+        Py_INCREF(path);
+        return path;
+    }
+    encoded = PyUnicode_AsMBCSString(path);
+    if (encoded != NULL &&
+        !_Py_CheckWin9xPathEncoding(path, PyString_AS_STRING(encoded),
+                                  PyString_GET_SIZE(encoded))) {
+        Py_DECREF(encoded);
+        return NULL;
+    }
+    return encoded;
+}
+#endif
+
 #undef NEED_RETRY
 
 #endif /* MS_WINDOWS */

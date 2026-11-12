@@ -398,8 +398,9 @@ class SSLContext(_SSLContext):
                 if encoding == "x509_asn":
                     if trust is True or purpose.oid in trust:
                         certs.extend(cert)
-        except OSError:
-            warnings.warn("unable to enumerate Windows certificate store")
+        except OSError as error:
+            if getattr(error, 'winerror', None) != 120:  # ERROR_CALL_NOT_IMPLEMENTED
+                warnings.warn("unable to enumerate Windows certificate store")
         if certs:
             self.load_verify_locations(cadata=certs)
         return certs

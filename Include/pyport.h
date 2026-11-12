@@ -544,8 +544,8 @@ extern "C" {
  * Python/pystrtod.c for an example of their use.
  */
 
-/* get and set x87 control word for gcc/x86 */
-#ifdef HAVE_GCC_ASM_FOR_X87
+/* get and set x87 control word with inline assembly */
+#if defined(HAVE_GCC_ASM_FOR_X87) || defined(HAVE_MSVC_ASM_FOR_X87)
 #define HAVE_PY_SET_53BIT_PRECISION 1
 /* _Py_get/set_387controlword functions are defined in Python/pymath.c */
 #define _Py_SET_53BIT_PRECISION_HEADER                          \
@@ -563,7 +563,7 @@ extern "C" {
 #endif
 
 /* get and set x87 control word for VisualStudio/x86 */
-#if defined(_MSC_VER) && !defined(_WIN64) /* x87 not supported in 64-bit */
+#if defined(_MSC_VER) && !defined(_WIN64) && !defined(HAVE_MSVC_ASM_FOR_X87)
 #define HAVE_PY_SET_53BIT_PRECISION 1
 #define _Py_SET_53BIT_PRECISION_HEADER \
     unsigned int old_387controlword, new_387controlword, out_387controlword

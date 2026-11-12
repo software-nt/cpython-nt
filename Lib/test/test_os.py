@@ -293,7 +293,13 @@ class StatAttributeTests(unittest.TestCase):
         st = os.stat(test_support.TESTFN)
         # round to int, because some systems may support sub-second
         # time stamps in stat, but not in utime.
-        os.utime(test_support.TESTFN, (st.st_atime, int(st.st_mtime-delta)))
+        try:
+            os.utime(test_support.TESTFN, (st.st_atime, int(st.st_mtime-delta)))
+        except OSError as error:
+            if (sys.platform == 'win32' and sys.getwindowsversion()[3] == 1 and
+                    getattr(error, 'winerror', None) == 5):
+                self.skipTest('Windows 9x denied access to directory timestamps')
+            raise
         st2 = os.stat(test_support.TESTFN)
         self.assertEqual(st2.st_mtime, int(st.st_mtime-delta))
 
@@ -302,7 +308,10 @@ class StatAttributeTests(unittest.TestCase):
     def get_file_system(path):
         if sys.platform == 'win32':
             root = os.path.splitdrive(os.path.abspath(path))[0] + '\\'
-            import ctypes
+            try:
+                import ctypes
+            except ImportError:
+                return None
             kernel32 = ctypes.windll.kernel32
             buf = ctypes.create_string_buffer("", 100)
             if kernel32.GetVolumeInformationA(root, None, 0, None, None, None, buf, len(buf)):
@@ -323,6 +332,27 @@ class StatAttributeTests(unittest.TestCase):
         t1 = 5000000000 # some day in 2128
         os.utime(self.fname, (t1, t1))
         self.assertEqual(os.stat(self.fname).st_mtime, t1)
+
+    @unittest.skipUnless(sys.platform == "win32", "Win32 specific tests")
+    def test_stat_after_2038(self):
+        import stat
+        # Noon UTC on January 1, 2040 and 2100 fits in FAT's date range.
+        for value in (2209032000L, 4102488000.0):
+            os.utime(self.fname, (value, value))
+            by_path = os.stat(self.fname)
+            with open(self.fname, 'rb') as f:
+                by_fd = os.fstat(f.fileno())
+            for result in (by_path, by_fd):
+                self.assertEqual(result.st_mtime, value)
+                self.assertEqual(result[stat.ST_MTIME], long(value))
+
+    @unittest.skipUnless(sys.platform == "win32", "Win32 specific tests")
+    def test_utime_out_of_range(self):
+        before = os.stat(self.fname).st_mtime
+        for value in (-11644473601L, 10**12, 10**30, float('inf')):
+            self.assertRaises(OverflowError, os.utime, self.fname,
+                              (value, 2209032000L))
+            self.assertEqual(os.stat(self.fname).st_mtime, before)
 
     @unittest.skipUnless(sys.platform == "win32", "Win32 specific tests")
     def test_1686475(self):
@@ -792,7 +822,7 @@ class Win32KillTests(unittest.TestCase):
         # subprocess to the parent that the interpreter is ready. When it
         # becomes ready, send *sig* via os.kill to the subprocess and check
         # that the return code is equal to *sig*.
-        import ctypes
+        ctypes = test_support.import_module('ctypes')
         from ctypes import wintypes
         import msvcrt
 
@@ -850,6 +880,8 @@ class Win32KillTests(unittest.TestCase):
         self._kill(100)
 
     def _kill_with_event(self, event, name):
+        # The subprocess installs a console handler using ctypes.
+        test_support.import_module('ctypes')
         tagname = "test_os_%s" % uuid.uuid1()
         m = mmap.mmap(-1, 1, tagname)
         m[0] = '0'

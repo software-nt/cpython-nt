@@ -95,6 +95,9 @@
 
 #include <stddef.h>   /* for offsetof() */
 #include <Python.h>
+#ifdef Py_LEGACY_WINDOWS
+#include <windows.h>
+#endif
 
 #define COMPILING_BSDDB_C
 #include "bsddb.h"
@@ -7885,6 +7888,13 @@ DBEnv_repmgr_start(DBEnvObject* self, PyObject* args, PyObject*
             return NULL;
     }
     CHECK_ENV_NOT_CLOSED(self);
+#ifdef Py_LEGACY_WINDOWS
+    if (!GetProcAddress(GetModuleHandleA("kernel32.dll"), "SignalObjectAndWait")) {
+        PyErr_SetString(PyExc_NotImplementedError,
+                        "Berkeley DB replication manager requires SignalObjectAndWait");
+        return NULL;
+    }
+#endif
     MYDB_BEGIN_ALLOW_THREADS;
     err = self->db_env->repmgr_start(self->db_env, nthreads, flags);
     MYDB_END_ALLOW_THREADS;

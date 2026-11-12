@@ -166,6 +166,18 @@ PyLocale_setlocale(PyObject* self, PyObject* args)
 #endif
 
     if (locale) {
+#if defined(Py_LEGACY_WINDOWS) || (defined(_MSC_VER) && _MSC_VER <= 1200)
+        const char *codepage = locale;
+        /* The old Windows CRT can crash on a code-page name of 9 bytes. */
+        while ((codepage = strchr(codepage, '.')) != NULL) {
+            size_t length = strcspn(codepage + 1, ";");
+            if (length >= 9) {
+                PyErr_SetString(Error, "unsupported locale setting");
+                return NULL;
+            }
+            codepage += length + 1;
+        }
+#endif
         /* set locale */
         result = setlocale(category, locale);
         if (!result) {

@@ -546,7 +546,12 @@ def bind_port(sock, host=HOST):
                 # under an older kernel that does not support SO_REUSEPORT.
                 pass
         if hasattr(socket, 'SO_EXCLUSIVEADDRUSE'):
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            except socket.error as error:
+                # The SDK can expose the option when Winsock lacks it.
+                if error.errno != errno.WSAENOPROTOOPT:
+                    raise
 
     sock.bind((host, 0))
     port = sock.getsockname()[1]

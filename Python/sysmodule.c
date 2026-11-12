@@ -596,10 +596,33 @@ sys_getwindowsversion(PyObject *self)
 {
     PyObject *version;
     int pos = 0;
+#if defined(Py_LEGACY_WINDOWS) && defined(_MSC_VER) && _MSC_VER < 1300
+    /* The VC6 headers reserve the bytes later used for the suite and type. */
+    struct {
+        DWORD dwOSVersionInfoSize, dwMajorVersion, dwMinorVersion;
+        DWORD dwBuildNumber, dwPlatformId;
+        char szCSDVersion[128];
+        WORD wServicePackMajor, wServicePackMinor, wSuiteMask;
+        BYTE wProductType, wReserved;
+    } ver;
+#else
     OSVERSIONINFOEX ver;
+#endif
     ver.dwOSVersionInfoSize = sizeof(ver);
+#ifdef Py_LEGACY_WINDOWS
+    if (!GetVersionEx((OSVERSIONINFO*) &ver)) {
+        /* Windows 95 accepts the original structure size. */
+        memset(&ver, 0, sizeof(ver));
+        ver.dwOSVersionInfoSize = sizeof(OSVERSIONINFO);
+        if (!GetVersionEx((OSVERSIONINFO*) &ver))
+            return PyErr_SetFromWindowsErr(0);
+    }
+    if (ver.dwPlatformId == VER_PLATFORM_WIN32_WINDOWS)
+        ver.dwBuildNumber = LOWORD(ver.dwBuildNumber);
+#else
     if (!GetVersionEx((OSVERSIONINFO*) &ver))
         return PyErr_SetFromWindowsErr(0);
+#endif
 
     version = PyStructSequence_New(&WindowsVersionType);
     if (version == NULL)

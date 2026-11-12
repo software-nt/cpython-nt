@@ -22,6 +22,11 @@
 #  define CLOSE(h) close(h)
 #endif
 
+#ifdef Py_LEGACY_WINDOWS
+/* Large buffers can fail with WSAENOBUFS on Windows 9x. */
+#  define MAX_WINSOCK_IO_9X (16 * 1024)
+#endif
+
 /*
  * Wrapper for PyErr_CheckSignals() which can be called without the GIL
  */
@@ -46,9 +51,17 @@ _conn_sendall(HANDLE h, char *string, size_t length)
 {
     char *p = string;
     Py_ssize_t res;
+#ifdef Py_LEGACY_WINDOWS
+    size_t max_chunk = _Py_IsWin9x() ? MAX_WINSOCK_IO_9X : length;
+#endif
 
     while (length > 0) {
-        res = WRITE(h, p, length);
+        size_t chunk = length;
+#ifdef Py_LEGACY_WINDOWS
+        if (chunk > max_chunk)
+            chunk = max_chunk;
+#endif
+        res = WRITE(h, p, chunk);
         if (res < 0) {
             if (errno == EINTR) {
                 if (check_signals() < 0)
@@ -74,9 +87,17 @@ _conn_recvall(HANDLE h, char *buffer, size_t length)
     size_t remaining = length;
     Py_ssize_t temp;
     char *p = buffer;
+#ifdef Py_LEGACY_WINDOWS
+    size_t max_chunk = _Py_IsWin9x() ? MAX_WINSOCK_IO_9X : length;
+#endif
 
     while (remaining > 0) {
-        temp = READ(h, p, remaining);
+        size_t chunk = remaining;
+#ifdef Py_LEGACY_WINDOWS
+        if (chunk > max_chunk)
+            chunk = max_chunk;
+#endif
+        temp = READ(h, p, chunk);
         if (temp < 0) {
             if (errno == EINTR) {
                 if (check_signals() < 0)
@@ -129,8 +150,9 @@ conn_send_string(ConnectionObject *conn, char *string, size_t length)
 
         lenbuff = htonl((UINT32)length);
         Py_BEGIN_ALLOW_THREADS
-        res = _conn_sendall(conn->handle, (char*)&lenbuff, 4) ||
-            _conn_sendall(conn->handle, string, length);
+        res = _conn_sendall(conn->handle, (char*)&lenbuff, 4);
+        if (res == MP_SUCCESS)
+            res = _conn_sendall(conn->handle, string, length);
         Py_END_ALLOW_THREADS
     }
     return res;

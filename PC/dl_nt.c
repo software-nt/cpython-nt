@@ -31,8 +31,8 @@ const char *PyWin_DLLVersionString = dllVersionBuffer;
 // See bug 4566 (http://python.org/sf/4566) for more details.
 
 typedef BOOL (WINAPI * PFN_GETCURRENTACTCTX)(HANDLE *);
-typedef BOOL (WINAPI * PFN_ACTIVATEACTCTX)(HANDLE, ULONG_PTR *);
-typedef BOOL (WINAPI * PFN_DEACTIVATEACTCTX)(DWORD, ULONG_PTR);
+typedef BOOL (WINAPI * PFN_ACTIVATEACTCTX)(HANDLE, Py_uintptr_t *);
+typedef BOOL (WINAPI * PFN_DEACTIVATEACTCTX)(DWORD, Py_uintptr_t);
 typedef void (WINAPI * PFN_ADDREFACTCTX)(HANDLE);
 typedef void (WINAPI * PFN_RELEASEACTCTX)(HANDLE);
 
@@ -58,9 +58,9 @@ void _LoadActCtxPointers()
     }
 }
 
-ULONG_PTR _Py_ActivateActCtx()
+Py_uintptr_t _Py_ActivateActCtx(void)
 {
-    ULONG_PTR ret = 0;
+    Py_uintptr_t ret = 0;
     if (PyWin_DLLhActivationContext && pfnActivateActCtx)
         if (!(*pfnActivateActCtx)(PyWin_DLLhActivationContext, &ret)) {
             OutputDebugString("Python failed to activate the activation context before loading a DLL\n");
@@ -69,7 +69,7 @@ ULONG_PTR _Py_ActivateActCtx()
     return ret;
 }
 
-void _Py_DeactivateActCtx(ULONG_PTR cookie)
+void _Py_DeactivateActCtx(Py_uintptr_t cookie)
 {
     if (cookie && pfnDeactivateActCtx)
         if (!(*pfnDeactivateActCtx)(0, cookie))

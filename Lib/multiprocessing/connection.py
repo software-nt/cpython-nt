@@ -45,7 +45,7 @@ import itertools
 import _multiprocessing
 from multiprocessing import current_process, AuthenticationError
 from multiprocessing.util import get_temp_dir, Finalize, sub_debug, debug
-from multiprocessing.forking import duplicate, close
+from multiprocessing.forking import duplicate, close, _win9x
 
 
 #
@@ -65,7 +65,7 @@ if hasattr(socket, 'AF_UNIX'):
     default_family = 'AF_UNIX'
     families += ['AF_UNIX']
 
-if sys.platform == 'win32':
+if sys.platform == 'win32' and not _win9x:
     default_family = 'AF_PIPE'
     families += ['AF_PIPE']
 
@@ -85,7 +85,7 @@ def arbitrary_address(family):
     Return an arbitrary free address for the given family
     '''
     if family == 'AF_INET':
-        return ('localhost', 0)
+        return ('127.0.0.1' if _win9x else 'localhost', 0)
     elif family == 'AF_UNIX':
         return tempfile.mktemp(prefix='listener-', dir=get_temp_dir())
     elif family == 'AF_PIPE':
@@ -202,10 +202,31 @@ if sys.platform != 'win32':
 else:
     from _multiprocessing import win32
 
+    def _anonymous_pipe(duplex):
+        import _subprocess
+
+        def connection(handle, write_handle, readable, writable):
+            conn = _multiprocessing.PipeConnection(
+                int(handle), readable, writable, int(write_handle)
+                )
+            handle.Detach()
+            if write_handle is not handle:
+                write_handle.Detach()
+            return conn
+
+        # Duplicated Winsock sockets can lose EOF if the parent closes first.
+        r1, w1 = _subprocess.CreatePipe(None, BUFSIZE)
+        if duplex:
+            r2, w2 = _subprocess.CreatePipe(None, BUFSIZE)
+            return connection(r1, w2, True, True), connection(r2, w1, True, True)
+        return connection(r1, r1, True, False), connection(w1, w1, False, True)
+
     def Pipe(duplex=True):
         '''
         Returns pair of connection objects at either end of a pipe
         '''
+        if _win9x:
+            return _anonymous_pipe(duplex)
         address = arbitrary_address('AF_PIPE')
         if duplex:
             openmode = win32.PIPE_ACCESS_DUPLEX
@@ -244,6 +265,16 @@ else:
 # Definitions for connections based on sockets
 #
 
+def _socket_connection(sock, readable=True, writable=True):
+    try:
+        if _win9x:
+            info = win32.DuplicateSocket(sock.fileno(), os.getpid())
+            return win32.SocketConnection(info, readable, writable)
+        return _multiprocessing.Connection(duplicate(sock.fileno()),
+                                           readable, writable)
+    finally:
+        sock.close()
+
 class SocketListener(object):
     '''
     Representation of a socket which is bound to an address and listening
@@ -279,10 +310,7 @@ class SocketListener(object):
             else:
                 break
         s.setblocking(True)
-        fd = duplicate(s.fileno())
-        conn = _multiprocessing.Connection(fd)
-        s.close()
-        return conn
+        return _socket_connection(s)
 
     def close(self):
         try:
@@ -317,10 +345,7 @@ def SocketClient(address):
     else:
         raise
 
-    fd = duplicate(s.fileno())
-    conn = _multiprocessing.Connection(fd)
-    s.close()
-    return conn
+    return _socket_connection(s)
 
 #
 # Definitions for connections based on named pipes

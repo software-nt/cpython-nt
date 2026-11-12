@@ -19,6 +19,12 @@ PyAPI_FUNC(time_t) _PyTime_DoubleToTimet(double x);
 /* Get the current time since the epoch in seconds */
 PyAPI_FUNC(double) _PyTime_FloatTime(void);
 
+#ifdef Py_LEGACY_WINDOWS
+/* Convert Unix seconds to UTC without passing through the CRT's time_t. */
+struct tm;
+extern int _PyTime_Win32UTC(double seconds, struct tm *result);
+extern int _PyTime_Win32Local(double seconds, struct tm *result);
+#endif
 
 #ifdef __cplusplus
 }

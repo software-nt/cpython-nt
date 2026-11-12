@@ -41,6 +41,8 @@ from multiprocessing import util, process
 
 __all__ = ['Popen', 'assert_spawning', 'exit', 'duplicate', 'close', 'ForkingPickler']
 
+_win9x = False
+
 #
 # Check that the current thread is spawning a child process
 #
@@ -202,6 +204,7 @@ else:
     #
     #
 
+    _win9x = sys.getwindowsversion()[3] == 1 and hasattr(win32, 'DuplicateSocket')
     TERMINATE = 0x10000
     WINEXE = (sys.platform == 'win32' and getattr(sys, 'frozen', False))
     WINSERVICE = sys.executable.lower().endswith("pythonservice.exe")
@@ -272,11 +275,15 @@ else:
             prep_data = get_preparation_data(process_obj._name)
             to_child = os.fdopen(wfd, 'wb')
             Popen._tls.process_handle = int(hp)
+            if _win9x:
+                Popen._tls.process_id = pid
             try:
                 dump(prep_data, to_child, HIGHEST_PROTOCOL)
                 dump(process_obj, to_child, HIGHEST_PROTOCOL)
             finally:
                 del Popen._tls.process_handle
+                if _win9x:
+                    del Popen._tls.process_id
                 to_child.close()
 
         @staticmethod
@@ -422,12 +429,26 @@ else:
     # Make (Pipe)Connection picklable
     #
 
+    def _rebuild_socket_connection(info, readable, writable):
+        from multiprocessing import connection
+        return connection.win32.SocketConnection(info, readable, writable)
+
     def reduce_connection(conn):
         if not Popen.thread_is_spawning():
             raise RuntimeError(
                 'By default %s objects can only be shared between processes\n'
                 'using inheritance' % type(conn).__name__
                 )
+        if _win9x and type(conn) is Connection:
+            info = win32.DuplicateSocket(conn.fileno(), Popen._tls.process_id)
+            return _rebuild_socket_connection, (info, conn.readable, conn.writable)
+        if _win9x and conn._write_handle is not None:
+            handle = conn.fileno()
+            child_handle = Popen.duplicate_for_child(handle)
+            child_writer = child_handle if handle == conn._write_handle else \
+                Popen.duplicate_for_child(conn._write_handle)
+            return type(conn), (child_handle, conn.readable, conn.writable,
+                                child_writer)
         return type(conn), (Popen.duplicate_for_child(conn.fileno()),
                             conn.readable, conn.writable)
 

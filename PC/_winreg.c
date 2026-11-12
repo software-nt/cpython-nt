@@ -1102,7 +1102,11 @@ PyDeleteKeyEx(PyObject *self, PyObject *args)
     char *subKey;
     long rc;
     int res = 0;
+#ifdef KEY_WOW64_64KEY
     REGSAM sam = KEY_WOW64_64KEY;
+#else
+    REGSAM sam = 0x0100; /* KEY_WOW64_64KEY on older SDKs */
+#endif
 
     if (!PyArg_ParseTuple(args, "Os|ii:DeleteKeyEx",
                                               &obKey, &subKey, &sam, &res))

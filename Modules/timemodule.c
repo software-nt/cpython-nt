@@ -291,6 +291,209 @@ time_convert(double when, struct tm * (*function)(const time_t *))
     return tmtotuple(p);
 }
 
+#ifdef Py_LEGACY_WINDOWS
+static const PY_LONG_LONG win32_epoch = 11644473600;
+static const long win32_ticks_per_second = 10000000;
+
+static int
+win32_leap_year(int year)
+{
+    return year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+}
+
+int
+_PyTime_Win32UTC(double seconds, struct tm *result)
+{
+    static const int month_starts[] = {0, 31, 59, 90, 120, 151,
+                                      181, 212, 243, 273, 304, 334};
+    const PY_LONG_LONG max_seconds = PY_LLONG_MAX / win32_ticks_per_second
+                                   - win32_epoch;
+    PY_LONG_LONG ticks;
+    FILETIME filetime;
+    SYSTEMTIME utc;
+    int year;
+
+    if (!(seconds >= -win32_epoch && seconds < max_seconds + 1.0))
+        goto invalid;
+    ticks = ((PY_LONG_LONG)seconds + win32_epoch) * win32_ticks_per_second;
+    filetime.dwLowDateTime = (DWORD)ticks;
+    filetime.dwHighDateTime = (DWORD)(ticks >> 32);
+    if (!FileTimeToSystemTime(&filetime, &utc))
+        goto invalid;
+
+    year = utc.wYear;
+    result->tm_year = year - 1900;
+    result->tm_mon = utc.wMonth - 1;
+    result->tm_mday = utc.wDay;
+    result->tm_hour = utc.wHour;
+    result->tm_min = utc.wMinute;
+    result->tm_sec = utc.wSecond;
+    result->tm_wday = utc.wDayOfWeek;
+    result->tm_yday = month_starts[result->tm_mon] + utc.wDay - 1
+                     + (utc.wMonth > 2 && win32_leap_year(year));
+    result->tm_isdst = 0;
+    return 0;
+
+invalid:
+    PyErr_SetString(PyExc_ValueError, "timestamp out of range for Win32 UTC conversion");
+    return -1;
+}
+
+static int
+win32_systemtime_seconds(const SYSTEMTIME *time, double *seconds)
+{
+    FILETIME filetime;
+    unsigned PY_LONG_LONG ticks;
+
+    if (!SystemTimeToFileTime(time, &filetime))
+        return -1;
+    ticks = ((unsigned PY_LONG_LONG)filetime.dwHighDateTime << 32) | filetime.dwLowDateTime;
+    if (ticks > PY_LLONG_MAX)
+        return -1;
+    *seconds = (double)((PY_LONG_LONG)ticks / win32_ticks_per_second - win32_epoch);
+    return 0;
+}
+
+/* Windows can specify a recurring transition as the nth weekday of a
+   month. The fifth occurrence denotes the last matching weekday. */
+static int
+win32_transition(SYSTEMTIME rule, int year, double *seconds)
+{
+    static const int days_in_month[] = {31, 28, 31, 30, 31, 30,
+                                       31, 31, 30, 31, 30, 31};
+    struct tm first;
+    int week = rule.wDay;
+    int limit;
+
+    if (rule.wYear != 0)
+        return win32_systemtime_seconds(&rule, seconds);
+    rule.wYear = year;
+    rule.wDay = 1;
+    if (win32_systemtime_seconds(&rule, seconds) < 0 ||
+        _PyTime_Win32UTC(*seconds, &first) < 0)
+        return -1;
+    rule.wDay = 1 + (rule.wDayOfWeek + 7 - first.tm_wday) % 7 + 7 * (week - 1);
+    limit = days_in_month[rule.wMonth - 1];
+    if (rule.wMonth == 2 && win32_leap_year(year))
+        ++limit;
+    if (rule.wDay > limit)
+        rule.wDay -= 7;
+    return win32_systemtime_seconds(&rule, seconds);
+}
+
+static int
+win32_has_dst(const TIME_ZONE_INFORMATION *zone, int year)
+{
+    return zone->DaylightDate.wMonth != 0 && zone->StandardDate.wMonth != 0 &&
+        (zone->DaylightDate.wYear == 0 || zone->DaylightDate.wYear == year) &&
+        (zone->StandardDate.wYear == 0 || zone->StandardDate.wYear == year);
+}
+
+static int
+win32_is_daylight(const TIME_ZONE_INFORMATION *zone, double seconds, int year)
+{
+    double start, end;
+    if (!win32_has_dst(zone, year))
+        return 0;
+    if (win32_transition(zone->DaylightDate, year, &start) < 0 ||
+        win32_transition(zone->StandardDate, year, &end) < 0)
+        return -1;
+    start += 60.0 * (zone->Bias + zone->StandardBias);
+    end += 60.0 * (zone->Bias + zone->DaylightBias);
+    if (start <= end)
+        return start <= seconds && seconds < end;
+    return seconds >= start || seconds < end;
+}
+
+int
+_PyTime_Win32Local(double seconds, struct tm *result)
+{
+    TIME_ZONE_INFORMATION zone;
+    time_t t = _PyTime_DoubleToTimet(seconds);
+    int daylight;
+    double standard, local;
+
+    if (t != (time_t)-1 || !PyErr_Occurred()) {
+        struct tm *crt_result = localtime(&t);
+        if (crt_result != NULL) {
+            *result = *crt_result;
+            return 0;
+        }
+    }
+    /* Preserve CRT TZ overrides where the CRT can represent the date. */
+    if (getenv("TZ") != NULL)
+        goto invalid;
+    PyErr_Clear();
+    if (GetTimeZoneInformation(&zone) == TIME_ZONE_ID_INVALID) {
+        PyErr_SetFromWindowsErr(0);
+        return -1;
+    }
+    seconds = seconds < 0 ? ceil(seconds) : floor(seconds);
+    standard = seconds - 60.0 * (zone.Bias + zone.StandardBias);
+    if (_PyTime_Win32UTC(standard, result) < 0)
+        return -1;
+    daylight = win32_is_daylight(&zone, seconds, result->tm_year + 1900);
+    if (daylight < 0)
+        goto invalid;
+    if (daylight) {
+        local = seconds - 60.0 * (zone.Bias + zone.DaylightBias);
+        if (_PyTime_Win32UTC(local, result) < 0)
+            return -1;
+    }
+    result->tm_isdst = daylight;
+    return 0;
+
+invalid:
+    if (!PyErr_Occurred())
+        PyErr_SetString(PyExc_ValueError, "timestamp out of range for local time conversion");
+    return -1;
+}
+
+static int
+win32_mktime(const struct tm *value, double *seconds)
+{
+    TIME_ZONE_INFORMATION zone;
+    SYSTEMTIME date = {0};
+    struct tm normalized;
+    PY_LONG_LONG year = (PY_LONG_LONG)value->tm_year + 1900;
+    int month = value->tm_mon % 12;
+    int daylight = value->tm_isdst;
+    double local, standard, summer;
+
+    if (getenv("TZ") != NULL || GetTimeZoneInformation(&zone) == TIME_ZONE_ID_INVALID)
+        return -1;
+    year += value->tm_mon / 12;
+    if (month < 0) {
+        month += 12;
+        --year;
+    }
+    if (year < 1601 || year > 30827)
+        return -1;
+    date.wYear = (WORD)year;
+    date.wMonth = month + 1;
+    date.wDay = 1;
+    if (win32_systemtime_seconds(&date, &local) < 0)
+        return -1;
+    local += (value->tm_mday - 1.0) * 86400 + value->tm_hour * 3600.0 +
+             value->tm_min * 60.0 + value->tm_sec;
+    if (_PyTime_Win32UTC(local, &normalized) < 0)
+        return -1;
+    year = normalized.tm_year + 1900;
+    standard = local + 60.0 * (zone.Bias + zone.StandardBias);
+    summer = local + 60.0 * (zone.Bias + zone.DaylightBias);
+    if (daylight < 0 && win32_has_dst(&zone, (int)year)) {
+        int standard_dst = win32_is_daylight(&zone, standard, (int)year);
+        int summer_dst = win32_is_daylight(&zone, summer, (int)year);
+        if (standard_dst < 0 || summer_dst < 0)
+            return -1;
+        /* Prefer standard time for ambiguous times and skipped times. */
+        daylight = standard_dst && summer_dst;
+    }
+    *seconds = daylight > 0 && win32_has_dst(&zone, (int)year) ? summer : standard;
+    return _PyTime_Win32UTC(*seconds, &normalized);
+}
+#endif
+
 /* Parse arg tuple that can contain an optional float-or-None value;
    format needs to be "|O:name".
    Returns non-zero on success (parallels PyArg_ParseTuple).
@@ -317,9 +520,18 @@ static PyObject *
 time_gmtime(PyObject *self, PyObject *args)
 {
     double when;
+#ifdef Py_LEGACY_WINDOWS
+    struct tm utc;
+#endif
     if (!parse_time_double_args(args, "|O:gmtime", &when))
         return NULL;
+#ifdef Py_LEGACY_WINDOWS
+    if (_PyTime_Win32UTC(when, &utc) < 0)
+        return NULL;
+    return tmtotuple(&utc);
+#else
     return time_convert(when, gmtime);
+#endif
 }
 
 PyDoc_STRVAR(gmtime_doc,
@@ -333,9 +545,18 @@ static PyObject *
 time_localtime(PyObject *self, PyObject *args)
 {
     double when;
+#ifdef Py_LEGACY_WINDOWS
+    struct tm local;
+#endif
     if (!parse_time_double_args(args, "|O:localtime", &when))
         return NULL;
+#ifdef Py_LEGACY_WINDOWS
+    if (_PyTime_Win32Local(when, &local) < 0)
+        return NULL;
+    return tmtotuple(&local);
+#else
     return time_convert(when, localtime);
+#endif
 }
 
 PyDoc_STRVAR(localtime_doc,
@@ -475,8 +696,13 @@ time_strftime(PyObject *self, PyObject *args)
         return NULL;
 
     if (tup == NULL) {
+#ifdef Py_LEGACY_WINDOWS
+        if (_PyTime_Win32Local(floattime(), &buf) < 0)
+            return NULL;
+#else
         time_t tt = time(NULL);
         buf = *localtime(&tt);
+#endif
     } else if (!gettmarg(tup, &buf)
                || !checktm(&buf)) {
         return NULL;
@@ -668,8 +894,13 @@ time_asctime(PyObject *self, PyObject *args)
     if (!PyArg_UnpackTuple(args, "asctime", 0, 1, &tup))
         return NULL;
     if (tup == NULL) {
+#ifdef Py_LEGACY_WINDOWS
+        if (_PyTime_Win32Local(floattime(), &buf) < 0)
+            return NULL;
+#else
         time_t tt = time(NULL);
         buf = *localtime(&tt);
+#endif
     } else if (!gettmarg(tup, &buf)
                || !checktm(&buf)) {
         return NULL;
@@ -687,6 +918,15 @@ is used.");
 static PyObject *
 time_ctime(PyObject *self, PyObject *args)
 {
+#ifdef Py_LEGACY_WINDOWS
+    double when;
+    struct tm local;
+
+    if (!parse_time_double_args(args, "|O:ctime", &when) ||
+        _PyTime_Win32Local(when, &local) < 0)
+        return NULL;
+    return _asctime(&local);
+#else
     PyObject *ot = NULL;
     time_t tt;
     struct tm *buf;
@@ -713,6 +953,7 @@ time_ctime(PyObject *self, PyObject *args)
         return PyErr_SetFromErrno(PyExc_ValueError);
     }
     return _asctime(buf);
+#endif
 }
 
 PyDoc_STRVAR(ctime_doc,
@@ -728,13 +969,24 @@ time_mktime(PyObject *self, PyObject *tup)
 {
     struct tm buf;
     time_t tt;
+#ifdef Py_LEGACY_WINDOWS
+    struct tm original;
+    double wide;
+#endif
     if (!gettmarg(tup, &buf))
         return NULL;
+#ifdef Py_LEGACY_WINDOWS
+    original = buf;
+#endif
     buf.tm_wday = -1;  /* sentinel; original value ignored */
     tt = mktime(&buf);
     /* Return value of -1 does not necessarily mean an error, but tm_wday
      * cannot remain set to -1 if mktime succeeded. */
     if (tt == (time_t)(-1) && buf.tm_wday == -1) {
+#ifdef Py_LEGACY_WINDOWS
+        if (win32_mktime(&original, &wide) == 0)
+            return PyFloat_FromDouble(wide);
+#endif
         PyErr_SetString(PyExc_OverflowError,
                         "mktime argument out of range");
         return NULL;
@@ -992,6 +1244,18 @@ inittime(void)
 static double
 floattime(void)
 {
+#ifdef Py_LEGACY_WINDOWS
+    SYSTEMTIME now;
+    FILETIME filetime;
+
+    GetSystemTime(&now);
+    if (SystemTimeToFileTime(&now, &filetime)) {
+        PY_LONG_LONG ticks = ((PY_LONG_LONG)filetime.dwHighDateTime << 32)
+                             | filetime.dwLowDateTime;
+        return (double)(ticks - win32_epoch * win32_ticks_per_second)
+               / win32_ticks_per_second;
+    }
+#endif
     /* There are three ways to get the time:
       (1) gettimeofday() -- resolution in microseconds
       (2) ftime() -- resolution in milliseconds

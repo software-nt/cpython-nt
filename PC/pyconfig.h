@@ -70,6 +70,9 @@ WIN32 is still required for the locale module.
 
 #define HAVE_HYPOT
 #define HAVE_STRFTIME
+#if defined(_MSC_VER) && _MSC_VER < 1400 && defined(_M_IX86)
+#define HAVE_MSVC_ASM_FOR_X87
+#endif
 #define DONT_HAVE_SIG_ALARM
 #define DONT_HAVE_SIG_PAUSE
 #define LONG_BIT	32
@@ -79,6 +82,9 @@ WIN32 is still required for the locale module.
 
 #define MS_WIN32 /* only support win32 and greater. */
 #define MS_WINDOWS
+#ifdef Py_LEGACY_WINDOWS
+#define _Py_IsWin9x() ((GetVersion() & 0x80000000UL) != 0)
+#endif
 #ifndef PYTHONPATH
 #	define PYTHONPATH ".\\DLLs;.\\lib;.\\lib\\plat-win;.\\lib\\lib-tk"
 #endif

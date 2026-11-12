@@ -12,8 +12,8 @@
 #include <windows.h>
 
 // "activation context" magic - see dl_nt.c...
-extern ULONG_PTR _Py_ActivateActCtx();
-void _Py_DeactivateActCtx(ULONG_PTR cookie);
+extern Py_uintptr_t _Py_ActivateActCtx(void);
+void _Py_DeactivateActCtx(Py_uintptr_t cookie);
 
 const struct filedescr _PyImport_DynLoadFiletab[] = {
 #ifdef _DEBUG
@@ -28,7 +28,7 @@ const struct filedescr _PyImport_DynLoadFiletab[] = {
 /* Case insensitive string compare, to avoid any dependencies on particular
    C RTL implementations */
 
-static int strcasecmp (char *string1, char *string2)
+static int compare_import_names(char *string1, char *string2)
 {
     int first, second;
 
@@ -176,7 +176,6 @@ dl_funcptr _PyImport_GetDynLoadFunc(const char *fqname, const char *shortname,
         char pathbuf[260];
         LPTSTR dummy;
         unsigned int old_mode;
-        ULONG_PTR cookie = 0;
         /* We use LoadLibraryEx so Windows looks for dependent DLLs
             in directory of pathname first.  However, Windows95
             can sometimes not work correctly unless the absolute
@@ -190,7 +189,7 @@ dl_funcptr _PyImport_GetDynLoadFunc(const char *fqname, const char *shortname,
                             sizeof(pathbuf),
                             pathbuf,
                             &dummy)) {
-            ULONG_PTR cookie = _Py_ActivateActCtx();
+            Py_uintptr_t cookie = _Py_ActivateActCtx();
             /* XXX This call doesn't exist in Windows CE */
             hDLL = LoadLibraryEx(pathname, NULL,
                                  LOAD_WITH_ALTERED_SEARCH_PATH);
@@ -257,7 +256,7 @@ dl_funcptr _PyImport_GetDynLoadFunc(const char *fqname, const char *shortname,
             import_python = GetPythonImport(hDLL);
 
             if (import_python &&
-                strcasecmp(buffer,import_python)) {
+                compare_import_names(buffer,import_python)) {
                 PyOS_snprintf(buffer, sizeof(buffer),
                               "Module use of %.150s conflicts "
                               "with this version of Python.",

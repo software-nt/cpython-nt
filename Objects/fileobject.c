@@ -360,6 +360,19 @@ open_the_file(PyFileObject *f, char *name, char *mode)
     errno = 0;
 
 #ifdef MS_WINDOWS
+#ifdef Py_LEGACY_WINDOWS
+    if (PyUnicode_Check(f->f_name) && _Py_IsWin9x()) {
+        PyObject *path = _Py_EncodeWin9xPath(f->f_name);
+        if (path == NULL) {
+            f = NULL;
+            goto cleanup;
+        }
+        FILE_BEGIN_ALLOW_THREADS(f)
+        f->f_fp = fopen(PyString_AS_STRING(path), newmode);
+        FILE_END_ALLOW_THREADS(f)
+        Py_DECREF(path);
+    } else
+#endif
     if (PyUnicode_Check(f->f_name)) {
         PyObject *wmode;
         wmode = PyUnicode_DecodeASCII(newmode, strlen(newmode), NULL);

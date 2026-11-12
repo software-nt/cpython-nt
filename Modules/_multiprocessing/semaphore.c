@@ -38,7 +38,7 @@ typedef struct {
 #define SEM_UNLINK(name) 0
 
 static int
-_GetSemaphoreValue(HANDLE handle, long *value)
+_GetSemaphoreValue(HANDLE handle, int *value)
 {
     long previous;
 
@@ -171,12 +171,18 @@ semlock_release(SemLockObject *self, PyObject *args)
     }
 
     if (!ReleaseSemaphore(self->handle, 1, NULL)) {
-        if (GetLastError() == ERROR_TOO_MANY_POSTS) {
+        DWORD error = GetLastError();
+        if (error == ERROR_TOO_MANY_POSTS
+#ifdef Py_LEGACY_WINDOWS
+            /* Windows 9x reports this for a release above the limit. */
+            || (error == ERROR_INVALID_PARAMETER && _Py_IsWin9x())
+#endif
+            ) {
             PyErr_SetString(PyExc_ValueError, "semaphore or lock "
                             "released too many times");
             return NULL;
         } else {
-            return PyErr_SetFromWindowsErr(0);
+            return PyErr_SetFromWindowsErr(error);
         }
     }
 

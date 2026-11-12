@@ -2322,6 +2322,13 @@ date_new(PyTypeObject *type, PyObject *args, PyObject *kw)
 static PyObject *
 date_local_from_time_t(PyObject *cls, double ts)
 {
+#ifdef Py_LEGACY_WINDOWS
+    struct tm local;
+    if (_PyTime_Win32Local(ts, &local) < 0)
+        return NULL;
+    return PyObject_CallFunction(cls, "iii", local.tm_year + 1900,
+                                 local.tm_mon + 1, local.tm_mday);
+#else
     struct tm *tm;
     time_t t;
     PyObject *result = NULL;
@@ -2340,6 +2347,7 @@ date_local_from_time_t(PyObject *cls, double ts)
                         "timestamp out of range for "
                         "platform localtime() function");
     return result;
+#endif
 }
 
 /* Return new date from current time.
@@ -3739,6 +3747,16 @@ datetime_new(PyTypeObject *type, PyObject *args, PyObject *kw)
 /* TM_FUNC is the shared type of localtime() and gmtime(). */
 typedef struct tm *(*TM_FUNC)(const time_t *timer);
 
+static PyObject *
+datetime_from_tm(PyObject *cls, const struct tm *tm, int us, PyObject *tzinfo)
+{
+    /* Clamp leap seconds reported by some platform time functions. */
+    int second = tm->tm_sec > 59 ? 59 : tm->tm_sec;
+    return PyObject_CallFunction(cls, "iiiiiiiO", tm->tm_year + 1900,
+                                 tm->tm_mon + 1, tm->tm_mday, tm->tm_hour,
+                                 tm->tm_min, second, us, tzinfo);
+}
+
 /* Internal helper.
  * Build datetime from a time_t and a distinct count of microseconds.
  * Pass localtime or gmtime for f, to control the interpretation of timet.
@@ -3747,34 +3765,13 @@ static PyObject *
 datetime_from_timet_and_us(PyObject *cls, TM_FUNC f, time_t timet, int us,
                            PyObject *tzinfo)
 {
-    struct tm *tm;
-    PyObject *result = NULL;
-
-    tm = f(&timet);
-    if (tm) {
-        /* The platform localtime/gmtime may insert leap seconds,
-         * indicated by tm->tm_sec > 59.  We don't care about them,
-         * except to the extent that passing them on to the datetime
-         * constructor would raise ValueError for a reason that
-         * made no sense to the user.
-         */
-        if (tm->tm_sec > 59)
-            tm->tm_sec = 59;
-        result = PyObject_CallFunction(cls, "iiiiiiiO",
-                                       tm->tm_year + 1900,
-                                       tm->tm_mon + 1,
-                                       tm->tm_mday,
-                                       tm->tm_hour,
-                                       tm->tm_min,
-                                       tm->tm_sec,
-                                       us,
-                                       tzinfo);
-    }
-    else
-        PyErr_SetString(PyExc_ValueError,
-                        "timestamp out of range for "
-                        "platform localtime()/gmtime() function");
-    return result;
+    struct tm *tm = f(&timet);
+    if (tm)
+        return datetime_from_tm(cls, tm, us, tzinfo);
+    PyErr_SetString(PyExc_ValueError,
+                    "timestamp out of range for "
+                    "platform localtime()/gmtime() function");
+    return NULL;
 }
 
 /* Internal helper.
@@ -3791,6 +3788,31 @@ datetime_from_timestamp(PyObject *cls, TM_FUNC f, double timestamp,
     time_t timet;
     double fraction;
     int us;
+
+#ifdef Py_LEGACY_WINDOWS
+    {
+        struct tm converted;
+        double whole;
+        if (!Py_IS_FINITE(timestamp)) {
+            PyErr_SetString(PyExc_ValueError, "timestamp out of range for Windows time conversion");
+            return NULL;
+        }
+        fraction = modf(timestamp, &whole);
+        us = (int)round_to_long(fraction * 1e6);
+        if (us < 0) {
+            whole -= 1.0;
+            us += 1000000;
+        }
+        if (us == 1000000) {
+            whole += 1.0;
+            us = 0;
+        }
+        if ((f == gmtime ? _PyTime_Win32UTC(whole, &converted) :
+                          _PyTime_Win32Local(whole, &converted)) < 0)
+            return NULL;
+        return datetime_from_tm(cls, &converted, us, tzinfo);
+    }
+#endif
 
     timet = _PyTime_DoubleToTimet(timestamp);
     if (timet == (time_t)-1 && PyErr_Occurred())

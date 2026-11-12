@@ -126,7 +126,7 @@ corresponding Unix manual entries for more information on calls.");
 #define HAVE_SYSTEM     1
 #define HAVE_WAIT       1
 #else
-#ifdef _MSC_VER         /* Microsoft compiler */
+#if defined(_MSC_VER) || defined(__MINGW32__)
 #define HAVE_GETCWD     1
 #define HAVE_SPAWNV     1
 #define HAVE_EXECV      1
@@ -167,7 +167,7 @@ corresponding Unix manual entries for more information on calls.");
 #endif  /* ! __WATCOMC__ || __QNX__ */
 #endif /* ! __IBMC__ */
 
-#ifndef _MSC_VER
+#if !defined(_MSC_VER) && !defined(__MINGW32__)
 
 #if defined(__sgi)&&_COMPILER_VERSION>=700
 /* declare ctermid_r if compiling with MIPSPro 7.x in ANSI C mode
@@ -264,7 +264,7 @@ extern int lstat(const char *, struct stat *);
 #endif
 #endif
 
-#ifdef _MSC_VER
+#if defined(_MSC_VER) || defined(__MINGW32__)
 #ifdef HAVE_DIRECT_H
 #include <direct.h>
 #endif
@@ -661,7 +661,7 @@ _PyVerify_fd_dup2(int fd1, int fd2)
 */
 #include <crt_externs.h>
 static char **environ;
-#elif !defined(_MSC_VER) && ( !defined(__WATCOMC__) || defined(__QNX__) )
+#elif !defined(_MSC_VER) && !defined(__MINGW32__) && ( !defined(__WATCOMC__) || defined(__QNX__) )
 extern char **environ;
 #endif /* !_MSC_VER */
 
@@ -799,6 +799,19 @@ convert_to_unicode(PyObject **param)
                                              "strict");
     return (*param) != NULL;
 }
+
+#ifdef Py_LEGACY_WINDOWS
+#define WIN32_WIDE_PATHS() (!_Py_IsWin9x())
+/* The narrow argument parsers use the filesystem encoding on Windows. */
+static int
+win9x_check_path(PyObject *args, const char *path)
+{
+    return !_Py_IsWin9x() ||
+        _Py_CheckWin9xPathEncoding(PyTuple_GET_ITEM(args, 0), path, strlen(path));
+}
+#else
+#define WIN32_WIDE_PATHS() 1
+#endif
 
 #endif /* MS_WINDOWS */
 
@@ -945,7 +958,7 @@ posix_2str(PyObject *args,
 static PyObject*
 win32_1str(PyObject* args, char* func,
            char* format, BOOL (__stdcall *funcA)(LPCSTR),
-           char* wformat, BOOL (__stdcall *funcW)(LPWSTR))
+           char* wformat, BOOL (__stdcall *funcW)(LPCWSTR))
 {
     PyObject *uni;
     char *ansi;
@@ -954,6 +967,22 @@ win32_1str(PyObject* args, char* func,
     if (!PyArg_ParseTuple(args, wformat, &uni))
         PyErr_Clear();
     else {
+#ifdef Py_LEGACY_WINDOWS
+        if (_Py_IsWin9x()) {
+            PyObject *encoded = _Py_EncodeWin9xPath(uni);
+            if (encoded == NULL)
+                return NULL;
+            Py_BEGIN_ALLOW_THREADS
+            result = funcA(PyString_AS_STRING(encoded));
+            Py_END_ALLOW_THREADS
+            if (!result)
+                win32_error_unicode(func, PyUnicode_AsUnicode(uni));
+            Py_DECREF(encoded);
+            if (!result)
+                return NULL;
+            Py_RETURN_NONE;
+        }
+#endif
         Py_BEGIN_ALLOW_THREADS
         result = funcW(PyUnicode_AsUnicode(uni));
         Py_END_ALLOW_THREADS
@@ -1049,15 +1078,18 @@ win32_wchdir(LPCWSTR path)
 #       define STAT win32_stat
 #       define FSTAT win32_fstat
 #       define STRUCT_STAT struct win32_stat
+typedef PY_LONG_LONG stat_time_t;
 #else
 #       define STAT stat
 #       define FSTAT fstat
 #       define STRUCT_STAT struct stat
+typedef time_t stat_time_t;
 #endif
 
 #ifdef MS_WINDOWS
 /* The CRT of Windows has a number of flaws wrt. its stat() implementation:
    - time stamps are restricted to second resolution
+   - time stamps must fit in time_t
    - file modification times suffer from forth-and-back conversions between
      UTC and local time
    Therefore, we implement our own stat, based on the Win32 API directly.
@@ -1073,36 +1105,69 @@ struct win32_stat{
     int st_gid;
     int st_rdev;
     __int64 st_size;
-    time_t st_atime;
+    stat_time_t st_atime;
     int st_atime_nsec;
-    time_t st_mtime;
+    stat_time_t st_mtime;
     int st_mtime_nsec;
-    time_t st_ctime;
+    stat_time_t st_ctime;
     int st_ctime_nsec;
 };
 
-static __int64 secs_between_epochs = 11644473600; /* Seconds between 1.1.1601 and 1.1.1970 */
+/* FILETIME counts 100 ns intervals since 1601-01-01 UTC. */
+static const long filetime_ticks_per_second = 10000000;
+static const stat_time_t secs_between_epochs = 11644473600;
 
 static void
-FILE_TIME_to_time_t_nsec(FILETIME *in_ptr, time_t *time_out, int* nsec_out)
+filetime_to_stat_time(const FILETIME *in, stat_time_t *sec, int *nsec)
 {
-    /* XXX endianness. Shouldn't matter, as all Windows implementations are little-endian */
-    /* Cannot simply cast and dereference in_ptr,
-       since it might not be aligned properly */
-    __int64 in;
-    memcpy(&in, in_ptr, sizeof(in));
-    *nsec_out = (int)(in % 10000000) * 100; /* FILETIME is in units of 100 nsec. */
-    *time_out = Py_SAFE_DOWNCAST((in / 10000000) - secs_between_epochs, __int64, time_t);
+    unsigned PY_LONG_LONG ticks = ((unsigned PY_LONG_LONG)in->dwHighDateTime << 32)
+                                | in->dwLowDateTime;
+    *sec = (stat_time_t)(ticks / filetime_ticks_per_second) - secs_between_epochs;
+    *nsec = (int)(ticks % filetime_ticks_per_second) * 100;
 }
 
-static void
-time_t_to_FILE_TIME(time_t time_in, int nsec_in, FILETIME *out_ptr)
+static int
+filetime_from_object(PyObject *obj, FILETIME *out)
 {
-    /* XXX endianness */
-    __int64 out;
-    out = time_in + secs_between_epochs;
-    out = out * 10000000 + nsec_in / 100;
-    memcpy(out_ptr, &out, sizeof(out));
+    /* FileTimeToSystemTime requires the high bit to be clear. */
+    const stat_time_t min_sec = -secs_between_epochs;
+    const stat_time_t max_sec = PY_LLONG_MAX / filetime_ticks_per_second
+                              - secs_between_epochs;
+    stat_time_t sec, ticks;
+    long fraction = 0;
+
+    if (PyFloat_Check(obj)) {
+        double value = PyFloat_AS_DOUBLE(obj);
+        double whole;
+        if (Py_IS_NAN(value)) {
+            PyErr_SetString(PyExc_ValueError, "cannot convert float NaN to integer");
+            return -1;
+        }
+        if (value < min_sec || value >= max_sec + 1.0)
+            goto overflow;
+        whole = floor(value);
+        sec = (stat_time_t)whole;
+        fraction = (long)((value - whole) * filetime_ticks_per_second);
+    }
+    else {
+        sec = PyLong_AsLongLong(obj);
+        if (sec == -1 && PyErr_Occurred())
+            return -1;
+        if (sec < min_sec || sec > max_sec)
+            goto overflow;
+    }
+
+    ticks = (sec + secs_between_epochs) * filetime_ticks_per_second;
+    if (ticks > PY_LLONG_MAX - fraction)
+        goto overflow;
+    ticks += fraction;
+    out->dwLowDateTime = (DWORD)ticks;
+    out->dwHighDateTime = (DWORD)(ticks >> 32);
+    return 0;
+
+overflow:
+    PyErr_SetString(PyExc_OverflowError, "timestamp out of range for FILETIME");
+    return -1;
 }
 
 /* Below, we *know* that ugo+r is 0444 */
@@ -1130,9 +1195,9 @@ attribute_data_to_stat(WIN32_FILE_ATTRIBUTE_DATA *info, struct win32_stat *resul
     memset(result, 0, sizeof(*result));
     result->st_mode = attributes_to_mode(info->dwFileAttributes);
     result->st_size = (((__int64)info->nFileSizeHigh)<<32) + info->nFileSizeLow;
-    FILE_TIME_to_time_t_nsec(&info->ftCreationTime, &result->st_ctime, &result->st_ctime_nsec);
-    FILE_TIME_to_time_t_nsec(&info->ftLastWriteTime, &result->st_mtime, &result->st_mtime_nsec);
-    FILE_TIME_to_time_t_nsec(&info->ftLastAccessTime, &result->st_atime, &result->st_atime_nsec);
+    filetime_to_stat_time(&info->ftCreationTime, &result->st_ctime, &result->st_ctime_nsec);
+    filetime_to_stat_time(&info->ftLastWriteTime, &result->st_mtime, &result->st_mtime_nsec);
+    filetime_to_stat_time(&info->ftLastAccessTime, &result->st_atime, &result->st_atime_nsec);
 
     return 0;
 }
@@ -1179,7 +1244,37 @@ win32_stat(const char* path, struct win32_stat *result)
     WIN32_FILE_ATTRIBUTE_DATA info;
     int code;
     char *dot;
+#ifdef Py_LEGACY_WINDOWS
+    typedef BOOL (WINAPI *get_attributes_fn)(LPCSTR, GET_FILEEX_INFO_LEVELS, LPVOID);
+    get_attributes_fn get_attributes = (get_attributes_fn)GetProcAddress(
+        GetModuleHandleA("kernel32.dll"), "GetFileAttributesExA");
+
+    if (get_attributes == NULL) {
+        DWORD attributes = GetFileAttributesA(path);
+        /* FindFirstFile accepts wildcards. Validate the exact path first. */
+        if (attributes == (DWORD)-1) {
+            errno = 0;
+            return -1;
+        }
+        if (!attributes_from_dir(path, &info)) {
+            DWORD error = GetLastError();
+            char full_path[4];
+            /* A FAT volume root has no directory entry to read. */
+            if ((attributes & FILE_ATTRIBUTE_DIRECTORY) &&
+                GetFullPathNameA(path, sizeof(full_path), full_path, NULL) == 3 &&
+                full_path[1] == ':' && full_path[2] == '\\') {
+                memset(result, 0, sizeof(*result));
+                result->st_mode = attributes_to_mode(attributes);
+                return 0;
+            }
+            SetLastError(error);
+            errno = 0;
+            return -1;
+        }
+    } else if (!get_attributes(path, GetFileExInfoStandard, &info)) {
+#else
     if (!GetFileAttributesExA(path, GetFileExInfoStandard, &info)) {
+#endif
         if (GetLastError() != ERROR_SHARING_VIOLATION) {
             /* Protocol violation: we explicitly clear errno, instead of
                setting it to a POSIX error. Callers should use GetLastError. */
@@ -1216,7 +1311,20 @@ win32_wstat(const wchar_t* path, struct win32_stat *result)
     int code;
     const wchar_t *dot;
     WIN32_FILE_ATTRIBUTE_DATA info;
+#ifdef Py_LEGACY_WINDOWS
+    typedef BOOL (WINAPI *get_attributes_fn)(LPCWSTR, GET_FILEEX_INFO_LEVELS, LPVOID);
+    get_attributes_fn get_attributes = (get_attributes_fn)GetProcAddress(
+        GetModuleHandleA("kernel32.dll"), "GetFileAttributesExW");
+
+    if (get_attributes == NULL) {
+        SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
+        errno = 0;
+        return -1;
+    }
+    if (!get_attributes(path, GetFileExInfoStandard, &info)) {
+#else
     if (!GetFileAttributesExW(path, GetFileExInfoStandard, &info)) {
+#endif
         if (GetLastError() != ERROR_SHARING_VIOLATION) {
             /* Protocol violation: we explicitly clear errno, instead of
                setting it to a POSIX error. Callers should use GetLastError. */
@@ -1292,9 +1400,9 @@ win32_fstat(int file_number, struct win32_stat *result)
     /* similar to stat() */
     result->st_mode = attributes_to_mode(info.dwFileAttributes);
     result->st_size = (((__int64)info.nFileSizeHigh)<<32) + info.nFileSizeLow;
-    FILE_TIME_to_time_t_nsec(&info.ftCreationTime, &result->st_ctime, &result->st_ctime_nsec);
-    FILE_TIME_to_time_t_nsec(&info.ftLastWriteTime, &result->st_mtime, &result->st_mtime_nsec);
-    FILE_TIME_to_time_t_nsec(&info.ftLastAccessTime, &result->st_atime, &result->st_atime_nsec);
+    filetime_to_stat_time(&info.ftCreationTime, &result->st_ctime, &result->st_ctime_nsec);
+    filetime_to_stat_time(&info.ftLastWriteTime, &result->st_mtime, &result->st_mtime_nsec);
+    filetime_to_stat_time(&info.ftLastAccessTime, &result->st_atime, &result->st_atime_nsec);
     /* specific to fstat() */
     result->st_nlink = info.nNumberOfLinks;
     result->st_ino = (((__int64)info.nFileIndexHigh)<<32) + info.nFileIndexLow;
@@ -1476,11 +1584,16 @@ stat_float_times(PyObject* self, PyObject *args)
 }
 
 static void
-fill_time(PyObject *v, int index, time_t sec, unsigned long nsec)
+fill_time(PyObject *v, int index, stat_time_t sec, unsigned long nsec)
 {
     PyObject *fval,*ival;
 #if SIZEOF_TIME_T > SIZEOF_LONG
     ival = PyLong_FromLongLong((PY_LONG_LONG)sec);
+#elif defined(MS_WINDOWS)
+    if (sec < LONG_MIN || sec > LONG_MAX)
+        ival = PyLong_FromLongLong(sec);
+    else
+        ival = PyInt_FromLong((long)sec);
 #else
     ival = PyInt_FromLong((long)sec);
 #endif
@@ -1680,6 +1793,20 @@ posix_do_stat(PyObject *self, PyObject *args,
 #ifdef MS_WINDOWS
     Py_UNICODE *wpath;
     if (PyArg_ParseTuple(args, wformat, &wpath)) {
+#ifdef Py_LEGACY_WINDOWS
+        if (_Py_IsWin9x()) {
+            PyObject *encoded = _Py_EncodeWin9xPath(PyTuple_GET_ITEM(args, 0));
+            if (encoded == NULL)
+                return NULL;
+            Py_BEGIN_ALLOW_THREADS
+            res = statfunc(PyString_AS_STRING(encoded), &st);
+            Py_END_ALLOW_THREADS
+            result = res == 0 ? _pystat_fromstructstat(&st) :
+                                win32_error_unicode("stat", wpath);
+            Py_DECREF(encoded);
+            return result;
+        }
+#endif
         Py_BEGIN_ALLOW_THREADS
         res = wstatfunc(wpath, &st);
         Py_END_ALLOW_THREADS
@@ -1735,7 +1862,7 @@ posix_access(PyObject *self, PyObject *args)
 #ifdef MS_WINDOWS
     DWORD attr;
     Py_UNICODE *wpath;
-    if (PyArg_ParseTuple(args, "ui:access", &wpath, &mode)) {
+    if (WIN32_WIDE_PATHS() && PyArg_ParseTuple(args, "ui:access", &wpath, &mode)) {
         Py_BEGIN_ALLOW_THREADS
         attr = GetFileAttributesW(wpath);
         Py_END_ALLOW_THREADS
@@ -1747,6 +1874,12 @@ posix_access(PyObject *self, PyObject *args)
     if (!PyArg_ParseTuple(args, "eti:access",
                           Py_FileSystemDefaultEncoding, &path, &mode))
         return NULL;
+#ifdef Py_LEGACY_WINDOWS
+    if (!win9x_check_path(args, path)) {
+        PyMem_Free(path);
+        return NULL;
+    }
+#endif
     Py_BEGIN_ALLOW_THREADS
     attr = GetFileAttributesA(path);
     Py_END_ALLOW_THREADS
@@ -1885,7 +2018,7 @@ posix_chmod(PyObject *self, PyObject *args)
 #ifdef MS_WINDOWS
     DWORD attr;
     Py_UNICODE *wpath;
-    if (PyArg_ParseTuple(args, "ui|:chmod", &wpath, &i)) {
+    if (WIN32_WIDE_PATHS() && PyArg_ParseTuple(args, "ui|:chmod", &wpath, &i)) {
         Py_BEGIN_ALLOW_THREADS
         attr = GetFileAttributesW(wpath);
         if (attr != 0xFFFFFFFF) {
@@ -1910,6 +2043,12 @@ posix_chmod(PyObject *self, PyObject *args)
     if (!PyArg_ParseTuple(args, "eti:chmod", Py_FileSystemDefaultEncoding,
                           &path, &i))
         return NULL;
+#ifdef Py_LEGACY_WINDOWS
+    if (!win9x_check_path(args, path)) {
+        PyMem_Free(path);
+        return NULL;
+    }
+#endif
     Py_BEGIN_ALLOW_THREADS
     attr = GetFileAttributesA(path);
     if (attr != 0xFFFFFFFF) {
@@ -2249,6 +2388,17 @@ posix_getcwdu(PyObject *self, PyObject *noargs)
     wchar_t wbuf[1026];
     wchar_t *wbuf2 = wbuf;
     PyObject *resobj;
+#ifdef Py_LEGACY_WINDOWS
+    if (_Py_IsWin9x()) {
+        PyObject *cwd = posix_getcwd(self, noargs);
+        if (cwd == NULL)
+            return NULL;
+        resobj = PyUnicode_DecodeMBCS(PyString_AS_STRING(cwd),
+                                      PyString_GET_SIZE(cwd), "strict");
+        Py_DECREF(cwd);
+        return resobj;
+    }
+#endif
     Py_BEGIN_ALLOW_THREADS
     len = GetCurrentDirectoryW(sizeof wbuf/ sizeof wbuf[0], wbuf);
     /* If the buffer is large enough, len does not include the
@@ -2326,6 +2476,29 @@ posix_listdir(PyObject *self, PyObject *args)
     Py_ssize_t len = sizeof(namebuf)-5; /* only claim to have space for MAX_PATH */
 
     Py_UNICODE *wpath;
+#ifdef Py_LEGACY_WINDOWS
+    int unicode_names = 0;
+    if (_Py_IsWin9x()) {
+        PyObject *path, *encoded;
+        if (!PyArg_ParseTuple(args, "O:listdir", &path))
+            return NULL;
+        if (PyUnicode_Check(path)) {
+            encoded = _Py_EncodeWin9xPath(path);
+            if (encoded == NULL)
+                return NULL;
+            len = PyString_GET_SIZE(encoded);
+            if (len >= MAX_PATH) {
+                Py_DECREF(encoded);
+                PyErr_SetString(PyExc_ValueError, "directory path is too long");
+                return NULL;
+            }
+            memcpy(namebuf, PyString_AS_STRING(encoded), len + 1);
+            Py_DECREF(encoded);
+            unicode_names = 1;
+            goto listdir_ansi;
+        }
+    }
+#endif
     if (PyArg_ParseTuple(args, "u:listdir", &wpath)) {
         WIN32_FIND_DATAW wFileData;
         Py_UNICODE *wnamebuf;
@@ -2409,8 +2582,17 @@ posix_listdir(PyObject *self, PyObject *args)
     if (!PyArg_ParseTuple(args, "et#:listdir",
                           Py_FileSystemDefaultEncoding, &bufptr, &len))
         return NULL;
+#ifdef Py_LEGACY_WINDOWS
+listdir_ansi:
+#endif
     if (len > 0) {
         char ch = namebuf[len-1];
+#ifdef Py_LEGACY_WINDOWS
+        /* A DBCS trail byte can have the same value as a backslash. */
+        if (_Py_IsWin9x() && ch == SEP &&
+            CharPrevA(namebuf, namebuf + len) != namebuf + len - 1)
+            ch = '\0';
+#endif
         if (ch != SEP && ch != ALTSEP && ch != ':')
             namebuf[len++] = SEP;
         strcpy(namebuf + len, "*.*");
@@ -2433,6 +2615,12 @@ posix_listdir(PyObject *self, PyObject *args)
         /* Skip over . and .. */
         if (strcmp(FileData.cFileName, ".") != 0 &&
             strcmp(FileData.cFileName, "..") != 0) {
+#ifdef Py_LEGACY_WINDOWS
+            if (unicode_names)
+                v = PyUnicode_DecodeMBCS(FileData.cFileName,
+                                         strlen(FileData.cFileName), "strict");
+            else
+#endif
             v = PyString_FromString(FileData.cFileName);
             if (v == NULL) {
                 Py_DECREF(d);
@@ -2641,7 +2829,7 @@ posix__getfullpathname(PyObject *self, PyObject *args)
     char *temp;
 
     Py_UNICODE *wpath;
-    if (PyArg_ParseTuple(args, "u|:_getfullpathname", &wpath)) {
+    if (WIN32_WIDE_PATHS() && PyArg_ParseTuple(args, "u|:_getfullpathname", &wpath)) {
         Py_UNICODE woutbuf[MAX_PATH*2], *woutbufp = woutbuf;
         Py_UNICODE *wtemp;
         DWORD result;
@@ -2671,6 +2859,11 @@ posix__getfullpathname(PyObject *self, PyObject *args)
                            Py_FileSystemDefaultEncoding, &inbufp,
                            &insize))
         return NULL;
+#ifdef Py_LEGACY_WINDOWS
+    if (_Py_IsWin9x() &&
+        !_Py_CheckWin9xPathEncoding(PyTuple_GET_ITEM(args, 0), inbuf, insize))
+        return NULL;
+#endif
     if (!GetFullPathName(inbuf, sizeof(outbuf)/sizeof(outbuf[0]),
                          outbuf, &temp))
         return win32_error("GetFullPathName", inbuf);
@@ -2695,7 +2888,7 @@ posix_mkdir(PyObject *self, PyObject *args)
 
 #ifdef MS_WINDOWS
     Py_UNICODE *wpath;
-    if (PyArg_ParseTuple(args, "u|i:mkdir", &wpath, &mode)) {
+    if (WIN32_WIDE_PATHS() && PyArg_ParseTuple(args, "u|i:mkdir", &wpath, &mode)) {
         Py_BEGIN_ALLOW_THREADS
         res = CreateDirectoryW(wpath, NULL);
         Py_END_ALLOW_THREADS
@@ -2710,6 +2903,12 @@ posix_mkdir(PyObject *self, PyObject *args)
     if (!PyArg_ParseTuple(args, "et|i:mkdir",
                           Py_FileSystemDefaultEncoding, &path, &mode))
         return NULL;
+#ifdef Py_LEGACY_WINDOWS
+    if (!win9x_check_path(args, path)) {
+        PyMem_Free(path);
+        return NULL;
+    }
+#endif
     Py_BEGIN_ALLOW_THREADS
     res = CreateDirectoryA(path, NULL);
     Py_END_ALLOW_THREADS
@@ -2797,6 +2996,32 @@ posix_rename(PyObject *self, PyObject *args)
     BOOL result;
     if (!PyArg_ParseTuple(args, "OO:rename", &o1, &o2))
         goto error;
+#ifdef Py_LEGACY_WINDOWS
+    if (_Py_IsWin9x()) {
+        PyObject *source = _Py_EncodeWin9xPath(o1);
+        PyObject *destination;
+        PyObject *value;
+        if (source == NULL)
+            return NULL;
+        destination = _Py_EncodeWin9xPath(o2);
+        if (destination == NULL) {
+            Py_DECREF(source);
+            return NULL;
+        }
+        Py_BEGIN_ALLOW_THREADS
+        result = MoveFileA(PyString_AS_STRING(source),
+                           PyString_AS_STRING(destination));
+        Py_END_ALLOW_THREADS
+        if (result) {
+            value = Py_None;
+            Py_INCREF(value);
+        } else
+            value = win32_error("rename", NULL);
+        Py_DECREF(source);
+        Py_DECREF(destination);
+        return value;
+    }
+#endif
     if (!convert_to_unicode(&o1))
         goto error;
     if (!convert_to_unicode(&o2)) {
@@ -2941,6 +3166,7 @@ posix_uname(PyObject *self, PyObject *noargs)
 }
 #endif /* HAVE_UNAME */
 
+#ifndef MS_WINDOWS
 static int
 extract_time(PyObject *t, time_t* sec, long* usec)
 {
@@ -2977,6 +3203,7 @@ extract_time(PyObject *t, time_t* sec, long* usec)
     *usec = 0;
     return 0;
 }
+#endif
 
 PyDoc_STRVAR(posix_utime__doc__,
 "utime(path, (atime, mtime))\n\
@@ -2992,12 +3219,10 @@ posix_utime(PyObject *self, PyObject *args)
     wchar_t *wpath = NULL;
     char *apath = NULL;
     HANDLE hFile;
-    time_t atimesec, mtimesec;
-    long ausec, musec;
     FILETIME atime, mtime;
     PyObject *result = NULL;
 
-    if (PyArg_ParseTuple(args, "uO|:utime", &wpath, &arg)) {
+    if (WIN32_WIDE_PATHS() && PyArg_ParseTuple(args, "uO|:utime", &wpath, &arg)) {
         Py_BEGIN_ALLOW_THREADS
         hFile = CreateFileW(wpath, FILE_WRITE_ATTRIBUTES, 0,
                             NULL, OPEN_EXISTING,
@@ -3014,6 +3239,12 @@ posix_utime(PyObject *self, PyObject *args)
         if (!PyArg_ParseTuple(args, "etO:utime",
                               Py_FileSystemDefaultEncoding, &apath, &arg))
             return NULL;
+#ifdef Py_LEGACY_WINDOWS
+        if (!win9x_check_path(args, apath)) {
+            PyMem_Free(apath);
+            return NULL;
+        }
+#endif
         Py_BEGIN_ALLOW_THREADS
         hFile = CreateFileA(apath, FILE_WRITE_ATTRIBUTES, 0,
                             NULL, OPEN_EXISTING,
@@ -3042,14 +3273,9 @@ posix_utime(PyObject *self, PyObject *args)
         goto done;
     }
     else {
-        if (extract_time(PyTuple_GET_ITEM(arg, 0),
-                         &atimesec, &ausec) == -1)
+        if (filetime_from_object(PyTuple_GET_ITEM(arg, 0), &atime) == -1 ||
+            filetime_from_object(PyTuple_GET_ITEM(arg, 1), &mtime) == -1)
             goto done;
-        time_t_to_FILE_TIME(atimesec, 1000*ausec, &atime);
-        if (extract_time(PyTuple_GET_ITEM(arg, 1),
-                         &mtimesec, &musec) == -1)
-            goto done;
-        time_t_to_FILE_TIME(mtimesec, 1000*musec, &mtime);
     }
     if (!SetFileTime(hFile, NULL, &atime, &mtime)) {
         /* Avoid putting the file name into the error here,
@@ -3463,7 +3689,11 @@ posix_spawnv(PyObject *self, PyObject *args)
         mode = _P_OVERLAY;
 
     Py_BEGIN_ALLOW_THREADS
+#ifdef __MINGW32__
+    spawnval = _spawnv(mode, path, (const char *const *)argvlist);
+#else
     spawnval = _spawnv(mode, path, argvlist);
+#endif
     Py_END_ALLOW_THREADS
 #endif
 
@@ -3614,7 +3844,12 @@ posix_spawnve(PyObject *self, PyObject *args)
         mode = _P_OVERLAY;
 
     Py_BEGIN_ALLOW_THREADS
+#ifdef __MINGW32__
+    spawnval = _spawnve(mode, path, (const char *const *)argvlist,
+                        (const char *const *)envlist);
+#else
     spawnval = _spawnve(mode, path, argvlist, envlist);
+#endif
     Py_END_ALLOW_THREADS
 #endif
 
@@ -4480,9 +4715,9 @@ posix__isdir(PyObject *self, PyObject *args)
     Py_UNICODE *wpath;
     DWORD attributes;
 
-    if (PyArg_ParseTuple(args, "u|:_isdir", &wpath)) {
+    if (WIN32_WIDE_PATHS() && PyArg_ParseTuple(args, "u|:_isdir", &wpath)) {
         attributes = GetFileAttributesW(wpath);
-        if (attributes == INVALID_FILE_ATTRIBUTES)
+        if (attributes == (DWORD)-1)
             Py_RETURN_FALSE;
         goto check;
     }
@@ -4493,10 +4728,16 @@ posix__isdir(PyObject *self, PyObject *args)
     if (!PyArg_ParseTuple(args, "et:_isdir",
                           Py_FileSystemDefaultEncoding, &path))
         return NULL;
+#ifdef Py_LEGACY_WINDOWS
+    if (!win9x_check_path(args, path)) {
+        PyMem_Free(path);
+        return NULL;
+    }
+#endif
 
     attributes = GetFileAttributesA(path);
     PyMem_Free(path);
-    if (attributes == INVALID_FILE_ATTRIBUTES)
+    if (attributes == (DWORD)-1)
         Py_RETURN_FALSE;
 
 check:
@@ -6637,7 +6878,7 @@ posix_open(PyObject *self, PyObject *args)
 
 #ifdef MS_WINDOWS
     Py_UNICODE *wpath;
-    if (PyArg_ParseTuple(args, "ui|i:mkdir", &wpath, &flag, &mode)) {
+    if (WIN32_WIDE_PATHS() && PyArg_ParseTuple(args, "ui|i:open", &wpath, &flag, &mode)) {
         Py_BEGIN_ALLOW_THREADS
         fd = _wopen(wpath, flag, mode);
         Py_END_ALLOW_THREADS
@@ -6654,6 +6895,12 @@ posix_open(PyObject *self, PyObject *args)
                           Py_FileSystemDefaultEncoding, &file,
                           &flag, &mode))
         return NULL;
+#if defined(MS_WINDOWS) && defined(Py_LEGACY_WINDOWS)
+    if (!win9x_check_path(args, file)) {
+        PyMem_Free(file);
+        return NULL;
+    }
+#endif
 
     Py_BEGIN_ALLOW_THREADS
     fd = open(file, flag, mode);
@@ -7239,6 +7486,9 @@ posix_putenv(PyObject *self, PyObject *args)
     /* XXX This can leak memory -- not easy to fix :-( */
     len = strlen(s1) + strlen(s2) + 2;
 #ifdef MS_WINDOWS
+#ifndef _MAX_ENV
+#define _MAX_ENV 32767
+#endif
     if (_MAX_ENV < (len - 1)) {
         PyErr_Format(PyExc_ValueError,
                      "the environment variable is longer than %u bytes",
@@ -8710,7 +8960,8 @@ win32_startfile(PyObject *self, PyObject *args)
     HINSTANCE rc;
 
     PyObject *woperation = NULL;
-    if (!PyArg_ParseTuple(args, "u|s:startfile",
+    if (!WIN32_WIDE_PATHS() ||
+        !PyArg_ParseTuple(args, "u|s:startfile",
                           &wpath, &operation)) {
         PyErr_Clear();
         goto normal;
@@ -8745,6 +8996,12 @@ normal:
                           Py_FileSystemDefaultEncoding, &filepath,
                           &operation))
         return NULL;
+#ifdef Py_LEGACY_WINDOWS
+    if (!win9x_check_path(args, filepath)) {
+        PyMem_Free(filepath);
+        return NULL;
+    }
+#endif
     Py_BEGIN_ALLOW_THREADS
     rc = ShellExecute((HWND)0, operation, filepath,
                       NULL, NULL, SW_SHOWNORMAL);
@@ -9490,7 +9747,7 @@ all_ins(PyObject *d)
 }
 
 
-#if (defined(_MSC_VER) || defined(__WATCOMC__) || defined(__BORLANDC__)) && !defined(__QNX__)
+#if (defined(_MSC_VER) || defined(__MINGW32__) || defined(__WATCOMC__) || defined(__BORLANDC__)) && !defined(__QNX__)
 #define INITFUNC initnt
 #define MODNAME "nt"
 

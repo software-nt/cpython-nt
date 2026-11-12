@@ -242,10 +242,13 @@ class TclTest(unittest.TestCase):
         # Something like
         #   \\%COMPUTERNAME%\c$\python27\python.exe
 
+        computername = os.environ.get('COMPUTERNAME')
+        if not computername:
+            self.skipTest('COMPUTERNAME is unavailable')
         fullname = os.path.abspath(sys.executable)
         if fullname[1] != ':':
             self.skipTest('unusable path: %r' % fullname)
-        unc_name = r'\\%s\%s$\%s' % (os.environ['COMPUTERNAME'],
+        unc_name = r'\\%s\%s$\%s' % (computername,
                                     fullname[0],
                                     fullname[3:])
 
@@ -504,6 +507,11 @@ class TclTest(unittest.TestCase):
         def float_eq(actual, expected):
             self.assertAlmostEqual(float(actual), expected,
                                    delta=abs(expected) * 1e-10)
+        def inf_eq(actual, expected):
+            if sys.platform == 'win32' and tcl_version < (8, 5):
+                # Tcl 8.4 uses the Microsoft CRT spelling in callbacks.
+                actual = {'1.#INF': 'inf', '-1.#INF': '-inf'}.get(actual, actual)
+            self.assertEqual(float(actual), expected)
 
         check(True, '1')
         check(False, '0')
@@ -529,8 +537,8 @@ class TclTest(unittest.TestCase):
         for f in (1/3.0, sys.float_info.min, sys.float_info.max,
                   -sys.float_info.min, -sys.float_info.max):
             check(f, eq=float_eq)
-        check(float('inf'), eq=float_eq)
-        check(-float('inf'), eq=float_eq)
+        check(float('inf'), eq=inf_eq)
+        check(-float('inf'), eq=inf_eq)
         # XXX NaN representation can be not parsable by float()
         check((), '')
         check((1, (2,), (3, 4), '5 6', ()), '1 2 {3 4} {5 6} {}')

@@ -1101,6 +1101,13 @@ PyAPI_FUNC(PyObject*) PyUnicode_EncodeMBCS(
     const char *errors          /* error handling */
     );
 
+#ifdef Py_LEGACY_WINDOWS
+/* Return a filesystem path that survives conversion to the ANSI code page. */
+PyObject *_Py_EncodeWin9xPath(PyObject *path);
+int _Py_CheckWin9xPathEncoding(PyObject *path, const char *encoded,
+                             Py_ssize_t size);
+#endif
+
 #endif /* MS_WIN32 */
 
 /* --- Decimal Encoder ---------------------------------------------------- */
