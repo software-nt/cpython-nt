@@ -12,6 +12,7 @@
 #include "pycore_pythread.h"      // PyThread_start_joinable_thread()
 #include "pycore_pystate.h"       // _PyInterpreterState_GuardCountdown
 #include "pycore_import.h"        // _PyImport_FrozenBootstrap
+#include "pycore_pyarena.h"       // _PyArena_New()
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>               // putenv()
@@ -3225,6 +3226,62 @@ test_concurrent_finalization_stress(void)
 #undef NUM_THREADS
 
 
+#if SIZEOF_VOID_P == 4
+static PyMemAllocatorEx arena_allocator;
+static void *arena_block;
+static char *arena_unaligned_block;
+static size_t arena_block_size;
+
+static void *
+arena_test_malloc(void *ctx, size_t size)
+{
+    arena_block = arena_allocator.malloc(ctx, size + 8);
+    if (arena_block == NULL) {
+        return NULL;
+    }
+    /* Preserve the header's alignment while forcing payload padding. */
+    arena_unaligned_block = (char *)_Py_ALIGN_UP(arena_block, 8) + 4;
+    arena_block_size = size;
+    return arena_unaligned_block;
+}
+
+static void
+arena_test_free(void *ctx, void *ptr)
+{
+    arena_allocator.free(ctx, ptr == arena_unaligned_block ? arena_block : ptr);
+}
+
+static int
+test_arena_alignment(void)
+{
+    _testembed_initialize();
+    PyArena *arena = _PyArena_New();
+    assert(arena != NULL);
+
+    /* Only the next arena block needs the allocator hook. */
+    PyMem_GetAllocator(PYMEM_DOMAIN_MEM, &arena_allocator);
+    PyMemAllocatorEx hook = arena_allocator;
+    hook.malloc = arena_test_malloc;
+    hook.free = arena_test_free;
+    PyMem_SetAllocator(PYMEM_DOMAIN_MEM, &hook);
+
+    const size_t size = 16384;
+    void *payload = _PyArena_Malloc(arena, size);
+    int fits = payload != NULL && _Py_IS_ALIGNED(payload, 8) &&
+               arena_block_size >= size &&
+               (uintptr_t)payload - (uintptr_t)arena_unaligned_block <=
+                   arena_block_size - size;
+    _PyArena_Free(arena);
+    PyMem_SetAllocator(PYMEM_DOMAIN_MEM, &arena_allocator);
+    Py_Finalize();
+    if (!fits) {
+        fputs("Aligned payload exceeds the parser arena block\n", stderr);
+        return 1;
+    }
+    return 0;
+}
+#endif
+
 /* *********************************************************
  * List of test cases and the function that implements it.
  *
@@ -3244,6 +3301,9 @@ struct TestCase
 };
 
 static struct TestCase TestCases[] = {
+#if SIZEOF_VOID_P == 4
+    {"test_arena_alignment", test_arena_alignment},
+#endif
     // Python initialization
     {"test_repeated_init_exec", test_repeated_init_exec},
     {"test_interpreter_clear_and_delete", test_interpreter_clear_and_delete},

@@ -429,6 +429,10 @@ class EmbeddingTests(EmbeddingTestsMixin, unittest.TestCase):
         self.assertEqual(out, '')
         self.assertEqual(err, '')
 
+    @unittest.skipUnless(sys.maxsize == 2**31 - 1, "requires a 32-bit build")
+    def test_arena_alignment(self):
+        self.run_embedded_interpreter("test_arena_alignment")
+
     def test_initialize_pymain(self):
         """
         bpo-34008: Calling Py_Main() after Py_Initialize() must not fail.
