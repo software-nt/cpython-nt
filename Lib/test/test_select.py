@@ -1,5 +1,6 @@
 import errno
 import select
+import socket
 import subprocess
 import sys
 import textwrap
@@ -96,6 +97,34 @@ class SelectTestCase(unittest.TestCase):
 
         if hasattr(select, 'devpoll'):
             support.check_disallow_instantiation(self, type(select.devpoll()))
+
+
+@unittest.skipUnless(sys.platform == 'win32', 'requires Winsock')
+class WinsockSelectTests(unittest.TestCase):
+    def setUp(self):
+        min_handle = 512  # CPython's default Winsock FD_SETSIZE
+        # Keep earlier sockets open so their handles cannot be reused.
+        for _ in range(min_handle):
+            sock = self.enterContext(
+                socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            )
+            if sock.fileno() >= min_handle:
+                break
+        else:
+            self.skipTest(f'could not allocate a socket handle >= {min_handle}')
+        sock.bind(('127.0.0.1', 0))
+        self.sock = sock
+
+    def test_select_large_socket_handle(self):
+        self.assertEqual(
+            select.select([], [self.sock], [], 0), ([], [self.sock], [])
+        )
+
+    def test_recv_timeout_large_socket_handle(self):
+        self.sock.settimeout(0.01)
+        with self.assertRaises(TimeoutError):
+            self.sock.recv(1)
+
 
 def tearDownModule():
     support.reap_children()

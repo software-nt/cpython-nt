@@ -163,9 +163,9 @@ seq2set(PyObject *seq, fd_set *set, pylist fd2obj[FD_SETSIZE + 1])
         v = PyObject_AsFileDescriptor( o );
         if (v == -1) goto finally;
 
-#if defined(_MSC_VER)
-        max = 0;                             /* not used for Win32 */
-#else  /* !_MSC_VER */
+#ifdef MS_WINDOWS
+        max = 0;                             /* Winsock ignores nfds */
+#else
         if (!_PyIsSelectable_fd(v)) {
             PyErr_SetString(PyExc_ValueError,
                         "filedescriptor out of range in select()");
@@ -173,7 +173,7 @@ seq2set(PyObject *seq, fd_set *set, pylist fd2obj[FD_SETSIZE + 1])
         }
         if (v > max)
             max = v;
-#endif /* _MSC_VER */
+#endif
         FD_SET(v, set);
 
         /* add object and its file descriptor to the list */
