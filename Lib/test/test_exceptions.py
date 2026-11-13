@@ -18,7 +18,7 @@ from test.support import (captured_stderr, check_impl_detail,
                           SuppressCrashReport,
                           force_not_colorized)
 from test.support.import_helper import import_module
-from test.support.os_helper import TESTFN, unlink
+from test.support.os_helper import TESTFN, TESTFN_ASCII, unlink
 from test.support.warnings_helper import check_warnings
 from test import support
 
@@ -478,6 +478,42 @@ class ExceptionTests(unittest.TestCase):
         code = 3765269347
         with self.assertRaisesRegex(OSError, f'Windows Error 0x{code:x}'):
             PyErr_SetFromWindowsErr(code)
+
+    @unittest.skipUnless(sys.platform == 'win32', 'test specific to Windows')
+    def test_windows_file_not_found_message(self):
+        filename = TESTFN_ASCII + '.missing'
+        with self.assertRaises(FileNotFoundError) as cm:
+            os.stat(filename)
+        error = cm.exception
+        self.assertEqual(error.errno, errno.ENOENT)
+        self.assertEqual(error.winerror, 2)
+        self.assertEqual(error.filename, filename)
+        self.assertTrue(error.strerror)
+        self.assertFalse(error.strerror.startswith('Windows Error'), error.strerror)
+
+    @unittest.skipUnless(sys.platform == 'win32', 'test specific to Windows')
+    def test_windows_winsock_messages(self):
+        ctypes = import_module('ctypes')
+        import ctypes.util  # noqa: F811
+
+        @ctypes.util.wrap_dll_function(ctypes.pythonapi)
+        def PyErr_SetFromWindowsErr(ierr: ctypes.c_int) -> ctypes.py_object:
+            pass
+
+        for code, exc in (
+            (errno.WSAECONNABORTED, ConnectionAbortedError),
+            (errno.WSAECONNRESET, ConnectionResetError),
+            (errno.WSAECONNREFUSED, ConnectionRefusedError),
+        ):
+            with self.subTest(code=code):
+                with self.assertRaises(exc) as cm:
+                    PyErr_SetFromWindowsErr(code)
+                error = cm.exception
+                self.assertEqual(error.errno, code)
+                self.assertEqual(error.winerror, code)
+                self.assertTrue(error.strerror)
+                self.assertFalse(error.strerror.startswith('Windows Error'),
+                                 error.strerror)
 
     def testAttributes(self):
         # test that exception attributes are happy

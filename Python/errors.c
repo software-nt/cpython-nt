@@ -822,6 +822,149 @@ PyErr_SetFromErrnoWithFilenameObject(PyObject *exc, PyObject *filenameObject)
     return PyErr_SetFromErrnoWithFilenameObjects(exc, filenameObject, NULL);
 }
 
+#ifdef MS_WINDOWS
+static PyObject *
+winerror_message(DWORD code)
+{
+    const DWORD flags = FORMAT_MESSAGE_ALLOCATE_BUFFER |
+                        FORMAT_MESSAGE_FROM_SYSTEM |
+                        FORMAT_MESSAGE_IGNORE_INSERTS;
+    const DWORD language = MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT);
+    WCHAR *wide = NULL;
+    DWORD length = FormatMessageW(flags, NULL, code, language,
+                                  (LPWSTR)&wide, 0, NULL);
+    if (length != 0) {
+        while (length > 0 && (wide[length - 1] <= L' ' ||
+                              wide[length - 1] == L'.')) {
+            length--;
+        }
+        PyObject *message = PyUnicode_FromWideChar(wide, length);
+        LocalFree(wide);
+        return message;
+    }
+
+    /* Windows 95 and 98 export FormatMessageW as an unimplemented stub. */
+    if (GetLastError() == ERROR_CALL_NOT_IMPLEMENTED) {
+        char *ansi = NULL;
+        length = FormatMessageA(flags, NULL, code, language,
+                                (LPSTR)&ansi, 0, NULL);
+        if (length != 0) {
+            while (length > 0 && ((unsigned char)ansi[length - 1] <= ' ' ||
+                                  ansi[length - 1] == '.')) {
+                length--;
+            }
+            PyObject *message = PyUnicode_DecodeMBCS(ansi, length, "replace");
+            LocalFree(ansi);
+            return message;
+        }
+    }
+
+    /* Some legacy Windows releases lack Winsock messages. These English
+       fallback descriptions are based on Lib/socket.py's errorTab. */
+    static const struct {
+        DWORD code;
+        const char *message;
+    } winsock_messages[] = {
+        {10004, "The operation was interrupted"},
+        {10009, "A bad file handle was passed"},
+        {10013, "Permission denied"},
+        {10014, "An invalid pointer was passed"},
+        {10022, "An invalid operation was attempted"},
+        {10024, "Too many open files"},
+        {10035, "The socket operation would block"},
+        {10036, "A blocking operation is already in progress"},
+        {10037, "Operation already in progress"},
+        {10038, "Socket operation on nonsocket"},
+        {10039, "Destination address required"},
+        {10040, "Message too long"},
+        {10041, "Protocol wrong type for socket"},
+        {10042, "Bad protocol option"},
+        {10043, "Protocol not supported"},
+        {10044, "Socket type not supported"},
+        {10045, "Operation not supported"},
+        {10046, "Protocol family not supported"},
+        {10047, "Address family not supported by protocol family"},
+        {10048, "The network address is in use"},
+        {10049, "Cannot assign requested address"},
+        {10050, "Network is down"},
+        {10051, "Network is unreachable"},
+        {10052, "Network dropped connection on reset"},
+        {10053, "Software caused connection abort"},
+        {10054, "Connection reset by peer"},
+        {10055, "No buffer space available"},
+        {10056, "Socket is already connected"},
+        {10057, "Socket is not connected"},
+        {10058, "The network has been shut down"},
+        {10059, "Too many references"},
+        {10060, "The operation timed out"},
+        {10061, "Connection refused"},
+        {10062, "Cannot translate name"},
+        {10063, "The name is too long"},
+        {10064, "The host is down"},
+        {10065, "The host is unreachable"},
+        {10066, "Directory not empty"},
+        {10067, "Too many processes"},
+        {10068, "User quota exceeded"},
+        {10069, "Disk quota exceeded"},
+        {10070, "Stale file handle reference"},
+        {10071, "Item is remote"},
+        {10091, "Network subsystem is unavailable"},
+        {10092, "Winsock.dll version out of range"},
+        {10093, "Successful WSAStartup not yet performed"},
+        {10101, "Graceful shutdown in progress"},
+        {10102, "No more results from WSALookupServiceNext"},
+        {10103, "Call has been canceled"},
+        {10104, "Procedure call table is invalid"},
+        {10105, "Service provider is invalid"},
+        {10106, "Service provider failed to initialize"},
+        {10107, "System call failure"},
+        {10108, "Service not found"},
+        {10109, "Class type not found"},
+        {10110, "No more results from WSALookupServiceNext"},
+        {10111, "Call was canceled"},
+        {10112, "Database query was refused"},
+        {11001, "Host not found"},
+        {11002, "Nonauthoritative host not found"},
+        {11003, "This is a nonrecoverable error"},
+        {11004, "Valid name, no data record of requested type"},
+        {11005, "QoS receivers"},
+        {11006, "QoS senders"},
+        {11007, "No QoS senders"},
+        {11008, "QoS no receivers"},
+        {11009, "QoS request confirmed"},
+        {11010, "QoS admission error"},
+        {11011, "QoS policy failure"},
+        {11012, "QoS bad style"},
+        {11013, "QoS bad object"},
+        {11014, "QoS traffic control error"},
+        {11015, "QoS generic error"},
+        {11016, "QoS service type error"},
+        {11017, "QoS flowspec error"},
+        {11018, "Invalid QoS provider buffer"},
+        {11019, "Invalid QoS filter style"},
+        {11020, "Invalid QoS filter type"},
+        {11021, "Incorrect QoS filter count"},
+        {11022, "Invalid QoS object length"},
+        {11023, "Incorrect QoS flow count"},
+        {11024, "Unrecognized QoS object"},
+        {11025, "Invalid QoS policy object"},
+        {11026, "Invalid QoS flow descriptor"},
+        {11027, "Invalid QoS provider-specific flowspec"},
+        {11028, "Invalid QoS provider-specific filterspec"},
+        {11029, "Invalid QoS shape discard mode object"},
+        {11030, "Invalid QoS shaping rate object"},
+        {11031, "Reserved policy QoS element type"},
+    };
+    for (size_t i = 0; i < Py_ARRAY_LENGTH(winsock_messages); i++) {
+        if (code == winsock_messages[i].code) {
+            return PyUnicode_FromString(winsock_messages[i].message);
+        }
+    }
+    return PyUnicode_FromFormat("Windows Error 0x%x", code);
+}
+#endif
+
+
 PyObject *
 PyErr_SetFromErrnoWithFilenameObjects(PyObject *exc, PyObject *filenameObject, PyObject *filenameObject2)
 {
@@ -829,9 +972,6 @@ PyErr_SetFromErrnoWithFilenameObjects(PyObject *exc, PyObject *filenameObject, P
     PyObject *message;
     PyObject *v, *args;
     int i = errno;
-#ifdef MS_WINDOWS
-    WCHAR *s_buf = NULL;
-#endif /* Unix/Windows */
 
 #ifdef EINTR
     if (i == EINTR && PyErr_CheckSignals())
@@ -860,38 +1000,13 @@ PyErr_SetFromErrnoWithFilenameObjects(PyObject *exc, PyObject *filenameObject, P
             message = PyUnicode_FromString(_sys_errlist[i]);
         }
         else {
-            int len = FormatMessageW(
-                FORMAT_MESSAGE_ALLOCATE_BUFFER |
-                FORMAT_MESSAGE_FROM_SYSTEM |
-                FORMAT_MESSAGE_IGNORE_INSERTS,
-                NULL,                   /* no message source */
-                i,
-                MAKELANGID(LANG_NEUTRAL,
-                           SUBLANG_DEFAULT),
-                           /* Default language */
-                (LPWSTR) &s_buf,
-                0,                      /* size not used */
-                NULL);                  /* no args */
-            if (len==0) {
-                /* Only ever seen this in out-of-mem
-                   situations */
-                s_buf = NULL;
-                message = PyUnicode_FromFormat("Windows Error 0x%x", i);
-            } else {
-                /* remove trailing cr/lf and dots */
-                while (len > 0 && (s_buf[len-1] <= L' ' || s_buf[len-1] == L'.'))
-                    s_buf[--len] = L'\0';
-                message = PyUnicode_FromWideChar(s_buf, len);
-            }
+            message = winerror_message((DWORD)i);
         }
     }
 #endif /* Unix/Windows */
 
     if (message == NULL)
     {
-#ifdef MS_WINDOWS
-        LocalFree(s_buf);
-#endif
         return NULL;
     }
 
@@ -914,9 +1029,6 @@ PyErr_SetFromErrnoWithFilenameObjects(PyObject *exc, PyObject *filenameObject, P
             Py_DECREF(v);
         }
     }
-#ifdef MS_WINDOWS
-    LocalFree(s_buf);
-#endif
     return NULL;
 }
 
@@ -961,8 +1073,6 @@ PyObject *PyErr_SetExcFromWindowsErrWithFilenameObjects(
     PyObject *filenameObject2)
 {
     PyThreadState *tstate = _PyThreadState_GET();
-    int len;
-    WCHAR *s_buf = NULL; /* Free via LocalFree */
     PyObject *message;
     PyObject *args, *v;
 
@@ -971,32 +1081,10 @@ PyObject *PyErr_SetExcFromWindowsErrWithFilenameObjects(
         err = GetLastError();
     }
 
-    len = FormatMessageW(
-        /* Error API error */
-        FORMAT_MESSAGE_ALLOCATE_BUFFER |
-        FORMAT_MESSAGE_FROM_SYSTEM |
-        FORMAT_MESSAGE_IGNORE_INSERTS,
-        NULL,           /* no message source */
-        err,
-        MAKELANGID(LANG_NEUTRAL,
-        SUBLANG_DEFAULT), /* Default language */
-        (LPWSTR) &s_buf,
-        0,              /* size not used */
-        NULL);          /* no args */
-    if (len==0) {
-        /* Only seen this in out of mem situations */
-        message = PyUnicode_FromFormat("Windows Error 0x%x", err);
-        s_buf = NULL;
-    } else {
-        /* remove trailing cr/lf and dots */
-        while (len > 0 && (s_buf[len-1] <= L' ' || s_buf[len-1] == L'.'))
-            s_buf[--len] = L'\0';
-        message = PyUnicode_FromWideChar(s_buf, len);
-    }
+    message = winerror_message(err);
 
     if (message == NULL)
     {
-        LocalFree(s_buf);
         return NULL;
     }
 
@@ -1019,7 +1107,6 @@ PyObject *PyErr_SetExcFromWindowsErrWithFilenameObjects(
             Py_DECREF(v);
         }
     }
-    LocalFree(s_buf);
     return NULL;
 }
 
