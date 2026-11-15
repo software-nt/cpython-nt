@@ -292,8 +292,8 @@
 #  define HAVE_OPENDIR    1
 #  define HAVE_SYSTEM     1
 #  include <process.h>
-#elif defined( _MSC_VER)
-  /* Microsoft compiler */
+#elif defined(_MSC_VER) || defined(_Py_LEGACY_WINDOWS)
+  /* Microsoft CRT */
 #  if defined(MS_WINDOWS_DESKTOP) || defined(MS_WINDOWS_APP) || defined(MS_WINDOWS_SYSTEM)
 #    define HAVE_GETPPID    1
 #  endif /* MS_WINDOWS_DESKTOP | MS_WINDOWS_APP | MS_WINDOWS_SYSTEM */
@@ -5745,7 +5745,11 @@ os__path_splitroot_impl(PyObject *module, path_t *path)
 /*[clinic end generated code: output=ab7f1a88b654581c input=d356de1edb6050a2]*/
 {
     wchar_t *buffer;
+#ifdef _Py_LEGACY_WINDOWS
+    const wchar_t *end;
+#else
     wchar_t *end;
+#endif
     PyObject *result = NULL;
     HRESULT ret;
 

@@ -9,6 +9,8 @@ Quick Start Guide
 2.  Run "build.bat" to build Python in 64-bit Release configuration.
 3.  (Optional, but recommended) Run the test suite with "rt.bat -q".
 
+For the experimental NT 4 and Windows 2000 cross-build, see
+legacy-nt/README.md.
 
 Building Python using Microsoft Visual C++
 ------------------------------------------

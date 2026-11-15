@@ -554,6 +554,12 @@ done:
     PyMem_Free((void *)narrow);
     return r;
 #elif defined(MS_WINDOWS)
+#ifdef _Py_LEGACY_WINDOWS
+    if (!GetProcAddress(GetModuleHandleW(L"kernel32.dll"),
+                        "GetFinalPathNameByHandleW")) {
+        return Py_NewRef(pathobj);
+    }
+#endif
     HANDLE hFile;
     wchar_t resolved[MAXPATHLEN+1];
     int len = 0, err;
