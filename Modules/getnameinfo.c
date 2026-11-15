@@ -129,7 +129,7 @@ getnameinfo(const struct sockaddr *sa, size_t salen, char *host, size_t hostlen,
     if (serv == NULL || servlen == 0) {
         /* what we should do? */
     } else if (flags & NI_NUMERICSERV) {
-        sprintf(numserv, "%d", ntohs(port));
+        PyOS_snprintf(numserv, sizeof(numserv), "%d", ntohs(port));
         if (strlen(numserv) >= servlen)
             return ENI_MEMORY;
         strcpy(serv, numserv);

@@ -227,12 +227,15 @@ is_all_ascii(const char *str)
 static int
 locale_decode_monetary(PyObject *dict, struct lconv *lc)
 {
-#ifndef MS_WINDOWS
+#if !defined(MS_WINDOWS) || defined(_Py_LEGACY_WINDOWS)
     int change_locale;
     change_locale = (!locale_is_ascii(lc->int_curr_symbol)
                      || !locale_is_ascii(lc->currency_symbol)
                      || !locale_is_ascii(lc->mon_decimal_point)
                      || !locale_is_ascii(lc->mon_thousands_sep));
+#ifdef _Py_LEGACY_WINDOWS
+    change_locale |= !is_all_ascii(lc->positive_sign) || !is_all_ascii(lc->negative_sign);
+#endif
 
     /* Keep a copy of the LC_CTYPE locale */
     char *oldloc = NULL, *loc = NULL;
@@ -289,13 +292,17 @@ locale_decode_monetary(PyObject *dict, struct lconv *lc)
     RESULT_STRING(currency_symbol);
     RESULT_STRING(mon_decimal_point);
     RESULT_STRING(mon_thousands_sep);
+#ifdef _Py_LEGACY_WINDOWS
+    RESULT_STRING(positive_sign);
+    RESULT_STRING(negative_sign);
+#endif
 #undef RESULT_STRING
 #undef GET_LOCALE_STRING
 
     res = 0;
 
 done:
-#ifndef MS_WINDOWS
+#if !defined(MS_WINDOWS) || defined(_Py_LEGACY_WINDOWS)
     if (loc != NULL) {
         setlocale(LC_CTYPE, oldloc);
     }
@@ -365,8 +372,10 @@ _locale_localeconv_impl(PyObject *module)
     x = copy_grouping(lc->mon_grouping);
     RESULT("mon_grouping", x);
 
+#ifndef _Py_LEGACY_WINDOWS
     RESULT_STRING(positive_sign);
     RESULT_STRING(negative_sign);
+#endif
     RESULT_INT(int_frac_digits);
     RESULT_INT(frac_digits);
     RESULT_INT(p_cs_precedes);

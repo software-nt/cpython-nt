@@ -83,6 +83,10 @@ class Popen(object):
                 raise
 
             # set attributes of self
+            # Windows 9x PIDs can have the high bit set. Match the signed
+            # value returned by the legacy CRT's os.getpid().
+            if sys.getwindowsversion().platform == 1 and pid >= 2**31:
+                pid -= 2**32
             self.pid = pid
             self.returncode = None
             self._handle = hp

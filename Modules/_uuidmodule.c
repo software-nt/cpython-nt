@@ -85,6 +85,23 @@ py_uuid_generate_time_safe(PyObject *Py_UNUSED(context),
 
 #else /* MS_WINDOWS */
 
+static RPC_STATUS
+create_sequential_uuid(UUID *uuid)
+{
+#ifdef _Py_LEGACY_WINDOWS
+    typedef RPC_STATUS (RPC_ENTRY *CreateSequential)(UUID *);
+    CreateSequential native = (CreateSequential)GetProcAddress(
+        GetModuleHandleA("rpcrt4.dll"), "UuidCreateSequential");
+    if (native != NULL) {
+        return native(uuid);
+    }
+    /* Before UuidCreateSequential, UuidCreate generated time-based UUIDs. */
+    return UuidCreate(uuid);
+#else
+    return UuidCreateSequential(uuid);
+#endif
+}
+
 static PyObject *
 py_UuidCreate(PyObject *Py_UNUSED(context),
               PyObject *Py_UNUSED(ignored))
@@ -93,7 +110,7 @@ py_UuidCreate(PyObject *Py_UNUSED(context),
     RPC_STATUS res;
 
     Py_BEGIN_ALLOW_THREADS
-    res = UuidCreateSequential(&uuid);
+    res = create_sequential_uuid(&uuid);
     Py_END_ALLOW_THREADS
 
     switch (res) {
@@ -117,7 +134,7 @@ py_windows_has_stable_node(void)
     UUID uuid;
     RPC_STATUS res;
     Py_BEGIN_ALLOW_THREADS
-    res = UuidCreateSequential(&uuid);
+    res = create_sequential_uuid(&uuid);
     Py_END_ALLOW_THREADS
     return res == RPC_S_OK;
 }

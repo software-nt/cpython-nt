@@ -70,7 +70,7 @@ _GetSemaphoreValue(HANDLE handle, int *value)
 {
     long previous;
 
-    switch (WaitForSingleObjectEx(handle, 0, FALSE)) {
+    switch (WaitForSingleObject(handle, 0)) {
     case WAIT_OBJECT_0:
         if (!ReleaseSemaphore(handle, 1, &previous))
             return MP_STANDARD_ERROR;
@@ -130,7 +130,7 @@ _multiprocessing_SemLock_acquire_impl(SemLockObject *self, int blocking,
     }
 
     /* check whether we can acquire without releasing the GIL and blocking */
-    if (WaitForSingleObjectEx(self->handle, 0, FALSE) == WAIT_OBJECT_0) {
+    if (WaitForSingleObject(self->handle, 0) == WAIT_OBJECT_0) {
         self->last_tid = GetCurrentThreadId();
         ++self->count;
         Py_RETURN_TRUE;
@@ -152,7 +152,7 @@ _multiprocessing_SemLock_acquire_impl(SemLockObject *self, int blocking,
     Py_BEGIN_ALLOW_THREADS
     if (sigint_event != NULL)
         ResetEvent(sigint_event);
-    res = WaitForMultipleObjectsEx(nhandles, handles, FALSE, full_msecs, FALSE);
+    res = WaitForMultipleObjects(nhandles, handles, FALSE, full_msecs);
     Py_END_ALLOW_THREADS
 
     /* handle result */
@@ -202,12 +202,17 @@ _multiprocessing_SemLock_release_impl(SemLockObject *self)
     }
 
     if (!ReleaseSemaphore(self->handle, 1, NULL)) {
-        if (GetLastError() == ERROR_TOO_MANY_POSTS) {
+        DWORD error = GetLastError();
+        if (error == ERROR_TOO_MANY_POSTS
+#ifdef _Py_LEGACY_WIN9X
+            || (error == ERROR_INVALID_PARAMETER && (GetVersion() & 0x80000000UL))
+#endif
+        ) {
             PyErr_SetString(PyExc_ValueError, "semaphore or lock "
                             "released too many times");
             return NULL;
         } else {
-            return PyErr_SetFromWindowsErr(0);
+            return PyErr_SetFromWindowsErr(error);
         }
     }
 

@@ -149,7 +149,23 @@ static char *GetPythonImport (HINSTANCE hModule)
     return NULL;
 }
 
+#if defined(_Py_LEGACY_WINDOWS) && defined(MS_WINDOWS_DESKTOP)
+static HMODULE load_extension_legacy(const wchar_t *name, DWORD flags);
+#endif
+
 #ifdef Py_ENABLE_SHARED
+#if (defined(MS_WINDOWS_DESKTOP) && defined(PY3_DLLNAME)) || defined(ABI3T_DLLNAME)
+static HMODULE
+load_stable_abi_dll(const wchar_t *path)
+{
+#if defined(_Py_LEGACY_WINDOWS) && defined(MS_WINDOWS_DESKTOP)
+    return load_extension_legacy(path, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+#else
+    return LoadLibraryExW(path, NULL, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+#endif
+}
+#endif
+
 /* Load python3.dll before loading any extension module that might refer
    to it. That way, we can be sure that always the python3.dll corresponding
    to this python DLL is loaded, not a python3.dll that might be on the path
@@ -185,7 +201,7 @@ _Py_CheckPython3(void)
 
         if (p) {
             wcscpy(p + 1, PY3_DLLNAME L".dll");
-            hPython3 = LoadLibraryExW(py3path, NULL, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+            hPython3 = load_stable_abi_dll(py3path);
             if (hPython3) {
                 return 1;
             }
@@ -207,7 +223,7 @@ _Py_CheckPython3(void)
     if (config->prefix) {
         wcscpy_s(py3path, MAXPATHLEN, config->prefix);
         if (py3path[0] && _Py_add_relfile(py3path, L"DLLs\\" PY3_DLLNAME L".dll", MAXPATHLEN) >= 0) {
-            hPython3 = LoadLibraryExW(py3path, NULL, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+            hPython3 = load_stable_abi_dll(py3path);
         }
     }
 #endif
@@ -252,12 +268,12 @@ _Py_CheckPython3t(void)
         if (p) {
 #ifdef ABI3T_COMPAT_DLLNAME
             wcscpy(p + 1, ABI3T_COMPAT_DLLNAME);
-            hPython3t = LoadLibraryExW(py3path, NULL, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+            hPython3t = load_stable_abi_dll(py3path);
             if (hPython3t == NULL)
 #endif
             {
                 wcscpy(p + 1, ABI3T_DLLNAME L".dll");
-                hPython3t = LoadLibraryExW(py3path, NULL, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+                hPython3t = load_stable_abi_dll(py3path);
             }
             if (hPython3t) {
                 return 1;
@@ -281,6 +297,32 @@ _Py_CheckPython3t(void)
 }
 
 #endif /* Py_ENABLE_SHARED */
+
+#if defined(_Py_LEGACY_WINDOWS) && defined(MS_WINDOWS_DESKTOP)
+static HMODULE
+load_extension_legacy(const wchar_t *name, DWORD flags)
+{
+    if (GetProcAddress(GetModuleHandleA("kernel32.dll"), "AddDllDirectory")) {
+        return LoadLibraryExW(name, NULL, flags);
+    }
+
+    /* LOAD_WITH_ALTERED_SEARCH_PATH requires an absolute path. */
+    wchar_t path[MAX_PATH];
+    DWORD length = GetFullPathNameW(name, Py_ARRAY_LENGTH(path), path, NULL);
+    if (length == 0) {
+        return NULL;
+    }
+    if (length >= Py_ARRAY_LENGTH(path)) {
+        SetLastError(ERROR_FILENAME_EXCED_RANGE);
+        return NULL;
+    }
+#ifdef _Py_LEGACY_WIN9X
+    return _Py_LegacyLoadLibraryA(path, LOAD_WITH_ALTERED_SEARCH_PATH);
+#else
+    return LoadLibraryExW(path, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
+#endif
+}
+#endif
 
 dl_funcptr _PyImport_FindSharedFuncptrWindows(const char *prefix,
                                               const char *shortname,
@@ -323,9 +365,14 @@ dl_funcptr _PyImport_FindSharedFuncptrWindows(const char *prefix,
            to avoid DLL preloading attacks and enable use of the
            AddDllDirectory function. We add SEARCH_DLL_LOAD_DIR to
            ensure DLLs adjacent to the PYD are preferred. */
+#ifdef _Py_LEGACY_WINDOWS
+        hDLL = load_extension_legacy(wpathname, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS |
+                                                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR);
+#else
         hDLL = LoadLibraryExW(wpathname, NULL,
                               LOAD_LIBRARY_SEARCH_DEFAULT_DIRS |
                               LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR);
+#endif
 #endif
         Py_END_ALLOW_THREADS
         PyMem_Free(wpathname);

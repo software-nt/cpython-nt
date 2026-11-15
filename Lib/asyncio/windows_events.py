@@ -5,7 +5,14 @@ import sys
 if sys.platform != 'win32':  # pragma: no cover
     raise ImportError('win32 only')
 
-import _overlapped
+# The proactor requires operating-system APIs absent before Vista.
+try:
+    import _overlapped
+except ImportError:
+    if sys.getwindowsversion()[:2] >= (6, 0):
+        raise
+    _overlapped = None
+
 import _winapi
 import errno
 import math
@@ -291,6 +298,9 @@ class ProactorEventLoop(proactor_events.BaseProactorEventLoop):
     """Windows version of proactor event loop using IOCP."""
 
     def __init__(self, proactor=None):
+        if _overlapped is None:
+            self._closed = True
+            raise NotImplementedError("the Windows proactor requires overlapped I/O support")
         if proactor is None:
             proactor = IocpProactor()
         super().__init__(proactor)
@@ -400,6 +410,9 @@ class IocpProactor:
     def __init__(self, concurrency=INFINITE):
         self._loop = None
         self._results = []
+        self._iocp = None
+        if _overlapped is None:
+            raise NotImplementedError("the Windows proactor requires overlapped I/O support")
         self._iocp = _overlapped.CreateIoCompletionPort(
             _overlapped.INVALID_HANDLE_VALUE, NULL, 0, concurrency)
         self._cache = {}
@@ -886,4 +899,8 @@ class _WindowsSubprocessTransport(base_subprocess.BaseSubprocessTransport):
 
 SelectorEventLoop = _WindowsSelectorEventLoop
 
-EventLoop = ProactorEventLoop
+if _overlapped is None:
+    __all__ = 'SelectorEventLoop', 'EventLoop'
+    EventLoop = SelectorEventLoop
+else:
+    EventLoop = ProactorEventLoop

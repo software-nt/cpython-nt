@@ -242,6 +242,10 @@ shutdown(how) -- shut down traffic in one or both directions\n\
 #define PySocket_BUILDING_SOCKET
 #include "socketmodule.h"
 
+#if defined(MS_WINDOWS_DESKTOP) && !defined(_Py_LEGACY_WINDOWS)
+#define HAVE_WINDOWS_IF_INDEX
+#endif
+
 /* Addressing includes */
 
 #ifndef MS_WINDOWS
@@ -265,13 +269,16 @@ shutdown(how) -- shut down traffic in one or both directions\n\
 # endif
 
 /* Helpers needed for AF_HYPERV */
-# include <Rpc.h>
+# ifndef _Py_LEGACY_WINDOWS
+#  include <Rpc.h>
+# endif
 
 #ifndef RPC_S_OK
 #define RPC_S_OK 0L
 #endif
 
 /* Macros based on the IPPROTO enum, see: https://bugs.python.org/issue29515 */
+#ifndef __MINGW32__
 #define IPPROTO_ICMP IPPROTO_ICMP
 #define IPPROTO_IGMP IPPROTO_IGMP
 #define IPPROTO_GGP IPPROTO_GGP
@@ -302,7 +309,9 @@ shutdown(how) -- shut down traffic in one or both directions\n\
 #define IPPROTO_PGM IPPROTO_PGM  // WinSock2 only
 #define IPPROTO_L2TP IPPROTO_L2TP  // WinSock2 only
 #define IPPROTO_SCTP IPPROTO_SCTP  // WinSock2 only
+#endif
 
+#ifndef _Py_LEGACY_WINDOWS
 /* Provides the IsWindows7SP1OrGreater() function */
 #include <versionhelpers.h>
 // For if_nametoindex() and if_indextoname()
@@ -386,6 +395,8 @@ remove_unusable_flags(PyObject *m)
     return 0;
 }
 
+#endif /* !_Py_LEGACY_WINDOWS */
+
 #endif
 
 #include <stddef.h>
@@ -398,7 +409,21 @@ remove_unusable_flags(PyObject *m)
 /* Do not include addrinfo.h for MSVC. 'addrinfo' and
  * EAI_* constants are defined in (the already included) ws2tcpip.h.
  */
-#if !defined(_MSC_VER)
+#ifdef _Py_LEGACY_WINDOWS
+#  include "socketmodule_legacy.h"
+#  define HAVE_NETDB_H 1
+#  define EAI_ADDRFAMILY 1  /* Replace the SDK error codes in addrinfo.h. */
+#  undef gai_strerror
+#  define h_errno WSAGetLastError()
+#elif defined(MS_WINDOWS)
+typedef WSAPROTOCOL_INFOW WinSocketProtocolInfo;
+#  define win_socket_duplicate WSADuplicateSocketW
+#  define win_socket_create WSASocketW
+#  define win_socket_clear_inherit(fd) \
+    SetHandleInformation((HANDLE)(fd), HANDLE_FLAG_INHERIT, 0)
+#endif
+
+#if !defined(_MSC_VER) || defined(_Py_LEGACY_WINDOWS)
 #  include "addrinfo.h"
 #endif
 
@@ -606,14 +631,14 @@ _PyLong_##NAME##_Converter(PyObject *obj, void *ptr)                \
     return 1;                                                       \
 }
 
-#if defined(_Py_HAVE_IF_INDEXTONAME) || defined(MS_WINDOWS_DESKTOP)
+#if defined(_Py_HAVE_IF_INDEXTONAME) || defined(HAVE_WINDOWS_IF_INDEX)
 # ifdef MS_WINDOWS
     UNSIGNED_INT_CONVERTER(NetIfindex, NET_IFINDEX)
 # else
 #   define _PyLong_NetIfindex_Converter _PyLong_UnsignedInt_Converter
 #   define NET_IFINDEX unsigned int
 # endif
-#endif // defined(_Py_HAVE_IF_INDEXTONAME) || defined(MS_WINDOWS_DESKTOP)
+#endif // defined(_Py_HAVE_IF_INDEXTONAME) || defined(HAVE_WINDOWS_IF_INDEX)
 
 /*[python input]
 class NET_IFINDEX_converter(CConverter):
@@ -3114,7 +3139,7 @@ _socket_socket__accept_impl(PySocketSockObject *s)
 #ifndef HANDLE_FLAG_INHERIT
 #define HANDLE_FLAG_INHERIT 0x00000001
 #endif
-    if (!SetHandleInformation((HANDLE)newfd, HANDLE_FLAG_INHERIT, 0)) {
+    if (!win_socket_clear_inherit(newfd)) {
         PyErr_SetFromWindowsErr(0);
         SOCKETCLOSE(newfd);
         goto error;
@@ -5443,11 +5468,11 @@ static PyObject *
 _socket_socket_share_impl(PySocketSockObject *s, unsigned int processId)
 /*[clinic end generated code: output=446bfcc5fe3273c6 input=0a9d7536371bfe2d]*/
 {
-    WSAPROTOCOL_INFOW info;
+    WinSocketProtocolInfo info;
     int result;
 
     Py_BEGIN_ALLOW_THREADS
-    result = WSADuplicateSocketW(get_sock_fd(s), processId, &info);
+    result = win_socket_duplicate(get_sock_fd(s), processId, &info);
     Py_END_ALLOW_THREADS
     if (result == SOCKET_ERROR)
         return set_error();
@@ -5669,7 +5694,7 @@ sock_initobj_impl(PySocketSockObject *self, int family, int type, int proto,
 #ifdef MS_WINDOWS
         /* recreate a socket that was duplicated */
         if (PyBytes_Check(fdobj)) {
-            WSAPROTOCOL_INFOW info;
+            WinSocketProtocolInfo info;
             if (PyBytes_GET_SIZE(fdobj) != sizeof(info)) {
                 PyErr_Format(PyExc_ValueError,
                     "socket descriptor string has wrong size, "
@@ -5685,7 +5710,7 @@ sock_initobj_impl(PySocketSockObject *self, int family, int type, int proto,
             }
 
             Py_BEGIN_ALLOW_THREADS
-            fd = WSASocketW(FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO,
+            fd = win_socket_create(FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO,
                      FROM_PROTOCOL_INFO, &info, 0, WSA_FLAG_OVERLAPPED);
             Py_END_ALLOW_THREADS
             if (fd == INVALID_SOCKET) {
@@ -5693,7 +5718,7 @@ sock_initobj_impl(PySocketSockObject *self, int family, int type, int proto,
                 return -1;
             }
 
-            if (!SetHandleInformation((HANDLE)fd, HANDLE_FLAG_INHERIT, 0)) {
+            if (!win_socket_clear_inherit(fd)) {
                 PyErr_SetFromWindowsErr(0);
                 closesocket(fd);
                 return -1;
@@ -5790,7 +5815,7 @@ sock_initobj_impl(PySocketSockObject *self, int family, int type, int proto,
         }
 #ifdef MS_WINDOWS
         Py_BEGIN_ALLOW_THREADS
-        fd = WSASocketW(family, type, proto,
+        fd = win_socket_create(family, type, proto,
                         NULL, 0,
                         WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
         Py_END_ALLOW_THREADS
@@ -5888,7 +5913,14 @@ _socket_gethostname_impl(PyObject *module)
         return NULL;
     }
 
-#ifdef MS_WINDOWS
+#if defined(_Py_LEGACY_WINDOWS)
+    char name[256];
+    if (gethostname(name, sizeof(name)) == SOCKET_ERROR) {
+        return set_error();
+    }
+    name[sizeof(name) - 1] = '\0';
+    return PyUnicode_DecodeMBCS(name, strlen(name), "strict");
+#elif defined(MS_WINDOWS)
     /* Don't use winsock's gethostname, as this returns the ANSI
        version of the hostname, whereas we need a Unicode string.
        Otherwise, gethostname apparently also returns the DNS name. */
@@ -6581,7 +6613,7 @@ _socket_dup(PyObject *module, PyObject *fdobj)
     SOCKET_T fd, newfd;
     PyObject *newfdobj;
 #ifdef MS_WINDOWS
-    WSAPROTOCOL_INFOW info;
+    WinSocketProtocolInfo info;
 #endif
 
     fd = PyLong_AsSocket_t(fdobj);
@@ -6590,17 +6622,17 @@ _socket_dup(PyObject *module, PyObject *fdobj)
     }
 
 #ifdef MS_WINDOWS
-    if (WSADuplicateSocketW(fd, GetCurrentProcessId(), &info))
+    if (win_socket_duplicate(fd, GetCurrentProcessId(), &info))
         return set_error();
 
-    newfd = WSASocketW(FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO,
+    newfd = win_socket_create(FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO,
                       FROM_PROTOCOL_INFO,
                       &info, 0, WSA_FLAG_OVERLAPPED);
     if (newfd == INVALID_SOCKET) {
         return set_error();
     }
 
-    if (!SetHandleInformation((HANDLE)newfd, HANDLE_FLAG_INHERIT, 0)) {
+    if (!win_socket_clear_inherit(newfd)) {
         PyErr_SetFromWindowsErr(0);
         closesocket(newfd);
         return NULL;
@@ -7310,7 +7342,7 @@ _socket_setdefaulttimeout(PyObject *module, PyObject *arg)
 }
 
 
-#if defined(HAVE_IF_NAMEINDEX) || defined(MS_WINDOWS_DESKTOP)
+#if defined(HAVE_IF_NAMEINDEX) || defined(HAVE_WINDOWS_IF_INDEX)
 /* Python API for getting interface indices and names */
 
 /*[clinic input]
@@ -7401,9 +7433,9 @@ _socket_if_nameindex_impl(PyObject *module)
 #endif
 }
 
-#endif // defined(HAVE_IF_NAMEINDEX) || defined(MS_WINDOWS_DESKTOP)
+#endif // defined(HAVE_IF_NAMEINDEX) || defined(HAVE_WINDOWS_IF_INDEX)
 
-#if defined(_Py_HAVE_IF_NAMETOINDEX) || defined(MS_WINDOWS_DESKTOP)
+#if defined(_Py_HAVE_IF_NAMETOINDEX) || defined(HAVE_WINDOWS_IF_INDEX)
 
 /*[clinic input]
 _socket.if_nametoindex
@@ -7433,9 +7465,9 @@ _socket_if_nametoindex_impl(PyObject *module, PyObject *oname)
     return PyLong_FromUnsignedLong(index);
 }
 
-#endif // defined(_Py_HAVE_IF_NAMETOINDEX) || defined(MS_WINDOWS_DESKTOP)
+#endif // defined(_Py_HAVE_IF_NAMETOINDEX) || defined(HAVE_WINDOWS_IF_INDEX)
 
-#if defined(_Py_HAVE_IF_INDEXTONAME) || defined(MS_WINDOWS_DESKTOP)
+#if defined(_Py_HAVE_IF_INDEXTONAME) || defined(HAVE_WINDOWS_IF_INDEX)
 
 /*[clinic input]
 @permit_long_summary
@@ -7460,7 +7492,7 @@ _socket_if_indextoname_impl(PyObject *module, NET_IFINDEX index)
     return PyUnicode_DecodeFSDefault(name);
 }
 
-#endif // defined(_Py_HAVE_IF_INDEXTONAME) || defined(MS_WINDOWS_DESKTOP)
+#endif // defined(_Py_HAVE_IF_INDEXTONAME) || defined(HAVE_WINDOWS_IF_INDEX)
 
 
 #ifdef CMSG_LEN
@@ -8278,7 +8310,7 @@ socket_exec(PyObject *m)
 #ifdef  SO_REUSEADDR
     ADD_INT_MACRO(m, SO_REUSEADDR);
 #endif
-#ifdef SO_EXCLUSIVEADDRUSE
+#if defined(SO_EXCLUSIVEADDRUSE) && !defined(_Py_LEGACY_WIN9X)
     ADD_INT_MACRO(m, SO_EXCLUSIVEADDRUSE);
 #endif
 #ifdef SO_INCOMING_CPU
@@ -9363,7 +9395,7 @@ socket_exec(PyObject *m)
 #endif
 #endif /* _MSTCPIP_ */
 
-#ifdef MS_WINDOWS_DESKTOP
+#if defined(MS_WINDOWS_DESKTOP) && !defined(_Py_LEGACY_WINDOWS)
     /* remove some flags on older version Windows during run-time */
     if (remove_unusable_flags(m) < 0) {
         goto error;

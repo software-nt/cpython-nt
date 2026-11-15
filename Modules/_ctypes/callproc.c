@@ -96,6 +96,10 @@ module _ctypes
 #include "pycore_global_objects.h"// _Py_ID()
 #include "pycore_traceback.h"     // _PyTraceback_Add()
 
+#ifdef _Py_LEGACY_WIN9X
+#include "pycore_fileutils_windows.h" // _Py_LegacyLoadLibraryA()
+#endif
+
 #ifndef MS_WIN32
 #  if HAVE_DECL_RTLD_LOCAL
 #    define DLOPEN_DEFAULT_MODE (RTLD_NOW | RTLD_LOCAL)
@@ -307,19 +311,37 @@ _ctypes_set_last_error_impl(PyObject *module, int value)
 
 static WCHAR *FormatError(DWORD code)
 {
-    WCHAR *lpMsgBuf;
-    DWORD n;
-    n = FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER |
-                       FORMAT_MESSAGE_FROM_SYSTEM |
-                       FORMAT_MESSAGE_IGNORE_INSERTS,
-                       NULL,
-                       code,
-                       MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT), /* Default language */
-               (LPWSTR) &lpMsgBuf,
-               0,
-               NULL);
+    const DWORD flags = FORMAT_MESSAGE_ALLOCATE_BUFFER |
+                        FORMAT_MESSAGE_FROM_SYSTEM |
+                        FORMAT_MESSAGE_IGNORE_INSERTS;
+    const DWORD language = MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT);
+    WCHAR *lpMsgBuf = NULL;
+    DWORD n = FormatMessageW(flags, NULL, code, language,
+                             (LPWSTR)&lpMsgBuf, 0, NULL);
+#ifdef _Py_LEGACY_WIN9X
+    if (!n && GetLastError() == ERROR_CALL_NOT_IMPLEMENTED) {
+        char *ansi = NULL;
+        if (FormatMessageA(flags, NULL, code, language, (LPSTR)&ansi, 0, NULL)) {
+            int size = MultiByteToWideChar(CP_ACP, 0, ansi, -1, NULL, 0);
+            if (size > 0) {
+                lpMsgBuf = LocalAlloc(LMEM_FIXED, size * sizeof(WCHAR));
+                if (lpMsgBuf) {
+                    int count = MultiByteToWideChar(CP_ACP, 0, ansi, -1, lpMsgBuf, size);
+                    if (count > 0) {
+                        n = count - 1;
+                    }
+                    else {
+                        LocalFree(lpMsgBuf);
+                        lpMsgBuf = NULL;
+                    }
+                }
+            }
+            LocalFree(ansi);
+        }
+    }
+#endif
     if (n) {
-        while (iswspace(lpMsgBuf[n-1]))
+        while (n && iswspace(lpMsgBuf[n-1]))
             --n;
         lpMsgBuf[n] = L'\0'; /* rstrip() */
     }
@@ -1139,6 +1161,23 @@ error:
 
 
 #ifdef MS_WINDOWS_DESKTOP
+#ifdef _Py_LEGACY_WINDOWS
+static HRESULT
+legacy_get_error_info(IErrorInfo **info)
+{
+    typedef HRESULT (WINAPI *GetErrorInfoFunc)(ULONG, IErrorInfo **);
+    GetErrorInfoFunc get = (GetErrorInfoFunc)GetProcAddress(
+        GetModuleHandleA("oleaut32.dll"), "GetErrorInfo");
+    if (!get) {
+        HMODULE ole32 = GetModuleHandleA("ole32.dll");
+        if (ole32) {
+            get = (GetErrorInfoFunc)GetProcAddress(ole32, "GetErrorInfo");
+        }
+    }
+    return get ? get(0, info) : S_FALSE;
+}
+#endif
+
 static PyObject *
 GetComError(ctypes_state *st, HRESULT errcode, GUID *riid, IUnknown *pIunk)
 {
@@ -1146,7 +1185,7 @@ GetComError(ctypes_state *st, HRESULT errcode, GUID *riid, IUnknown *pIunk)
     ISupportErrorInfo *psei = NULL;
     IErrorInfo *pei = NULL;
     BSTR descr=NULL, helpfile=NULL, source=NULL;
-    GUID guid;
+    GUID guid = {0};
     DWORD helpcontext=0;
     LPOLESTR progid;
     PyObject *obj;
@@ -1166,7 +1205,11 @@ GetComError(ctypes_state *st, HRESULT errcode, GUID *riid, IUnknown *pIunk)
     if (FAILED(hr))
         goto failed;
 
+#ifdef _Py_LEGACY_WINDOWS
+    hr = legacy_get_error_info(&pei);
+#else
     hr = GetErrorInfo(0, &pei);
+#endif
     if (hr != S_OK)
         goto failed;
 
@@ -1455,6 +1498,122 @@ _ctypes_FormatError_impl(PyObject *module, int code)
     return result;
 }
 
+#ifdef _Py_LEGACY_WINDOWS
+static HMODULE
+legacy_load_library_file(const wchar_t *name, DWORD flags)
+{
+#ifdef _Py_LEGACY_WIN9X
+    if (GetVersion() & 0x80000000UL) {
+        HMODULE module = _Py_LegacyLoadLibraryA(name, flags);
+        if (!module && GetLastError() == ERROR_DLL_NOT_FOUND) {
+            SetLastError(ERROR_MOD_NOT_FOUND);
+        }
+        return module;
+    }
+#endif
+    return LoadLibraryExW(name, NULL, flags);
+}
+
+static HMODULE
+legacy_load_library_from(const wchar_t *name, DWORD flags, BOOL system,
+                         const wchar_t *subdir)
+{
+    wchar_t path[MAX_PATH];
+    DWORD length;
+#ifdef _Py_LEGACY_WIN9X
+    if (GetVersion() & 0x80000000UL) {
+        char narrow[MAX_PATH];
+        length = system ? GetSystemDirectoryA(narrow, MAX_PATH)
+                        : GetModuleFileNameA(NULL, narrow, MAX_PATH);
+        if (length && length < MAX_PATH) {
+            length = MultiByteToWideChar(CP_ACP, 0, narrow, -1, path, MAX_PATH);
+            if (length) {
+                --length;  // Exclude the terminator, as the W APIs do.
+            }
+        }
+    }
+    else
+#endif
+    {
+        length = system ? GetSystemDirectoryW(path, MAX_PATH)
+                        : GetModuleFileNameW(NULL, path, MAX_PATH);
+    }
+    if (!length || length >= MAX_PATH) {
+        SetLastError(ERROR_MOD_NOT_FOUND);
+        return NULL;
+    }
+    if (!system) {
+        wchar_t *separator = wcsrchr(path, L'\\');
+        if (!separator) {
+            SetLastError(ERROR_MOD_NOT_FOUND);
+            return NULL;
+        }
+        length = (DWORD)(separator - path);
+    }
+    if (length + wcslen(subdir) + wcslen(name) >= MAX_PATH) {
+        SetLastError(ERROR_FILENAME_EXCED_RANGE);
+        return NULL;
+    }
+    wcscpy(path + length, subdir);
+    wcscat(path + length, name);
+    return legacy_load_library_file(path, flags);
+}
+
+static HMODULE
+legacy_load_library(const wchar_t *name, DWORD flags)
+{
+    if (GetProcAddress(GetModuleHandleA("kernel32.dll"), "AddDllDirectory")) {
+        return LoadLibraryExW(name, NULL, flags);
+    }
+    const DWORD search_flags = LOAD_LIBRARY_SEARCH_DEFAULT_DIRS |
+                               LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR |
+                               LOAD_LIBRARY_SEARCH_SYSTEM32 |
+                               LOAD_LIBRARY_SEARCH_APPLICATION_DIR |
+                               LOAD_LIBRARY_SEARCH_USER_DIRS;
+    DWORD search = flags & search_flags;
+    if (!search) {
+        return legacy_load_library_file(name, flags);
+    }
+    if (flags & LOAD_WITH_ALTERED_SEARCH_PATH) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return NULL;
+    }
+    flags &= ~search_flags;
+    if ((name[0] && name[1] == L':' && (name[2] == L'\\' || name[2] == L'/')) ||
+        (name[0] == L'\\' && name[1] == L'\\')) {
+        // The old loader can find sibling DLLs of an absolute path.
+        if (search & LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR) {
+            flags |= LOAD_WITH_ALTERED_SEARCH_PATH;
+        }
+        return legacy_load_library_file(name, flags);
+    }
+    if ((search & LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR) || wcspbrk(name, L"\\/:")) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return NULL;
+    }
+
+    // Restrict the primary DLL to known directories. Its dependencies use
+    // the legacy loader's search rules.
+    if (search & (LOAD_LIBRARY_SEARCH_DEFAULT_DIRS | LOAD_LIBRARY_SEARCH_APPLICATION_DIR)) {
+        HMODULE module = legacy_load_library_from(name, flags, FALSE, L"\\");
+        if (module || GetLastError() != ERROR_MOD_NOT_FOUND) {
+            return module;
+        }
+    }
+    if (search & LOAD_LIBRARY_SEARCH_DEFAULT_DIRS) {
+        HMODULE module = legacy_load_library_from(name, flags, FALSE, L"\\DLLs\\");
+        if (module || GetLastError() != ERROR_MOD_NOT_FOUND) {
+            return module;
+        }
+    }
+    if (search & (LOAD_LIBRARY_SEARCH_DEFAULT_DIRS | LOAD_LIBRARY_SEARCH_SYSTEM32)) {
+        return legacy_load_library_from(name, flags, TRUE, L"\\");
+    }
+    SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
+    return NULL;
+}
+#endif
+
 /*[clinic input]
 _ctypes.LoadLibrary
 
@@ -1487,7 +1646,11 @@ _ctypes_LoadLibrary_impl(PyObject *module, PyObject *nameobj, int load_flags)
     /* bpo-36085: Limit DLL search directories to avoid pre-loading
      * attacks and enable use of the AddDllDirectory function.
      */
+#ifdef _Py_LEGACY_WINDOWS
+    hMod = legacy_load_library(name, (DWORD)load_flags);
+#else
     hMod = LoadLibraryExW(name, NULL, (DWORD)load_flags);
+#endif
     err = hMod ? 0 : GetLastError();
     Py_END_ALLOW_THREADS
 

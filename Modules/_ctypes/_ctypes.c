@@ -440,11 +440,8 @@ _ctypes_alloc_format_string_with_shape(int ndim, const Py_ssize_t *shape,
         /* Add the prefix "(shape[0],shape[1],...,shape[ndim-1])" */
         strcat(new_prefix, "(");
         for (k = 0; k < ndim; ++k) {
-            if (k < ndim-1) {
-                sprintf(buf, "%zd,", shape[k]);
-            } else {
-                sprintf(buf, "%zd)", shape[k]);
-            }
+            PyOS_snprintf(buf, sizeof(buf), "%zd%c", shape[k],
+                          k < ndim - 1 ? ',' : ')');
             strcat(new_prefix, buf);
         }
     }

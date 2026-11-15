@@ -3128,7 +3128,7 @@ exit:
     return return_value;
 }
 
-#if defined(_MSC_VER)
+#if (defined(_MSC_VER) || defined(_Py_LEGACY_WINDOWS))
 
 PyDoc_STRVAR(_ssl_enum_certificates__doc__,
 "enum_certificates($module, /, store_name)\n"
@@ -3203,9 +3203,9 @@ exit:
     return return_value;
 }
 
-#endif /* defined(_MSC_VER) */
+#endif /* (defined(_MSC_VER) || defined(_Py_LEGACY_WINDOWS)) */
 
-#if defined(_MSC_VER)
+#if (defined(_MSC_VER) || defined(_Py_LEGACY_WINDOWS))
 
 PyDoc_STRVAR(_ssl_enum_crls__doc__,
 "enum_crls($module, /, store_name)\n"
@@ -3279,7 +3279,7 @@ exit:
     return return_value;
 }
 
-#endif /* defined(_MSC_VER) */
+#endif /* (defined(_MSC_VER) || defined(_Py_LEGACY_WINDOWS)) */
 
 #ifndef _SSL__SSLSOCKET_GET_ECH_STATUS_METHODDEF
     #define _SSL__SSLSOCKET_GET_ECH_STATUS_METHODDEF
@@ -3364,4 +3364,4 @@ exit:
 
 #define _SSL_SSLSESSION_HAS_TICKET_GETSETDEF {"has_ticket", (getter)_ssl_SSLSession_has_ticket_get, (setter)NULL, _ssl_SSLSession_has_ticket__doc__},
 
-/*[clinic end generated code: output=80123f3849fe55ec input=a9049054013a1b77]*/
+/*[clinic end generated code: output=09a538c7a771c76c input=a9049054013a1b77]*/

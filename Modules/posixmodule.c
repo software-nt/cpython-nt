@@ -1822,9 +1822,92 @@ error:
 extern char **environ;
 #endif /* !_MSC_VER */
 
+#ifdef _Py_LEGACY_WINDOWS
+/* The old CRT can decode the ANSI environment using the OEM code page. */
+static PyObject *
+legacy_convertenviron(void)
+{
+    LPWCH wide;
+#ifdef _Py_LEGACY_WIN9X
+    extern BOOL legacy_win9x(void);
+    BOOL ansi = legacy_win9x();
+    if (ansi) {
+        LPCH block = GetEnvironmentStringsA();
+        if (block == NULL) {
+            return PyErr_SetFromWindowsErr(0);
+        }
+        const char *end = block;
+        while (*end != '\0') {
+            end += strlen(end) + 1;
+        }
+        int size = (int)(end - block + 1);
+        int count = MultiByteToWideChar(CP_ACP, 0, block, size, NULL, 0);
+        wide = NULL;
+        if (count != 0) {
+            wide = PyMem_New(wchar_t, count);
+            if (wide == NULL) {
+                FreeEnvironmentStringsA(block);
+                return PyErr_NoMemory();
+            }
+            if (MultiByteToWideChar(CP_ACP, 0, block, size, wide, count) == 0) {
+                PyMem_Free(wide);
+                wide = NULL;
+            }
+        }
+        DWORD error = GetLastError();
+        FreeEnvironmentStringsA(block);
+        if (wide == NULL) {
+            return PyErr_SetFromWindowsErr(error);
+        }
+    }
+    else
+#endif
+    {
+        wide = GetEnvironmentStringsW();
+        if (wide == NULL) {
+            return PyErr_SetFromWindowsErr(0);
+        }
+    }
+
+    PyObject *dict = PyDict_New();
+    for (const wchar_t *entry = wide;
+         dict != NULL && *entry != L'\0';
+         entry += wcslen(entry) + 1)
+    {
+        /* Preserve the leading '=' in hidden drive environment variables. */
+        const wchar_t *separator = wcschr(entry + (*entry == L'='), L'=');
+        if (separator == NULL) {
+            continue;
+        }
+        PyObject *key = PyUnicode_FromWideChar(entry, separator - entry);
+        PyObject *value = PyUnicode_FromWideChar(separator + 1, -1);
+        if (key == NULL || value == NULL ||
+            PyDict_SetDefaultRef(dict, key, value, NULL) < 0)
+        {
+            Py_CLEAR(dict);
+        }
+        Py_XDECREF(key);
+        Py_XDECREF(value);
+    }
+#ifdef _Py_LEGACY_WIN9X
+    if (ansi) {
+        PyMem_Free(wide);
+    }
+    else
+#endif
+    {
+        FreeEnvironmentStringsW(wide);
+    }
+    return dict;
+}
+#endif
+
 static PyObject *
 convertenviron(void)
 {
+#ifdef _Py_LEGACY_WINDOWS
+    return legacy_convertenviron();
+#else
     PyObject *d;
 #ifdef MS_WINDOWS
     wchar_t **e;
@@ -1889,6 +1972,7 @@ convertenviron(void)
         Py_DECREF(v);
     }
     return d;
+#endif
 }
 
 /* Set a POSIX-specific error from errno, and return NULL */
@@ -4153,6 +4237,13 @@ os_chmod_impl(PyObject *module, path_t *path, int mode, int dir_fd,
 
 #ifdef MS_WINDOWS
     result = 0;
+#ifdef _Py_LEGACY_WIN9X
+    extern BOOL legacy_win9x(void);
+    if (legacy_win9x()) {
+        /* Win9x has no reparse points and changes attributes by path. */
+        follow_symlinks = 0;
+    }
+#endif
     Py_BEGIN_ALLOW_THREADS
     if (path->is_fd) {
         result = win32_fchmod(path->fd, mode);
@@ -5846,6 +5937,14 @@ _testFileTypeByName(LPCWSTR path, int testedType)
            testedType == PY_IFLNK || testedType == PY_IFMNT ||
            testedType == PY_IFLRP || testedType == PY_IFRRP);
 
+#ifdef _Py_LEGACY_WIN9X
+    extern BOOL legacy_win9x(void);
+    extern BOOL legacy_win9x_isdir(LPCWSTR);
+    if (testedType == PY_IFDIR && legacy_win9x()) {
+        return legacy_win9x_isdir(path);
+    }
+#endif
+
     FILE_STAT_BASIC_INFORMATION info;
     if (_Py_GetFileInformationByName(path, FileStatBasicByNameInfo, &info,
                                      sizeof(info)))
@@ -6256,7 +6355,7 @@ os_mkdir_impl(PyObject *module, path_t *path, int mode, int dir_fd)
     Py_BEGIN_ALLOW_THREADS
     // For API sets that don't support these APIs, we have no choice
     // but to silently create a directory with default ACL.
-#if defined(MS_WINDOWS_APP) || defined(MS_WINDOWS_SYSTEM)
+#if (defined(MS_WINDOWS_APP) || defined(MS_WINDOWS_SYSTEM)) && !defined(_Py_LEGACY_WIN9X)
     if (mode == 0700 /* 0o700 */) {
         ULONG sdSize;
         pSecAttr = &secAttr;
@@ -11252,15 +11351,18 @@ _joinW(WCHAR *dest_path, const WCHAR *root, const WCHAR *rest)
         return wcscpy_s(dest_path, MAX_PATH, rest);
     }
 
-    if (wcscpy_s(dest_path, MAX_PATH, root)) {
-        return -1;
+    size_t root_length = wcslen(root);
+    size_t prefix_length = root_length + (root_length != 0);
+    size_t rest_length = wcslen(rest);
+    if (prefix_length >= MAX_PATH || rest_length >= MAX_PATH - prefix_length) {
+        return ERANGE;
     }
-
-    if (dest_path[0] && wcscat_s(dest_path, MAX_PATH, L"\\")) {
-        return -1;
+    wmemcpy(dest_path, root, root_length);
+    if (root_length != 0) {
+        dest_path[root_length] = L'\\';
     }
-
-    return wcscat_s(dest_path, MAX_PATH, rest);
+    wmemcpy(dest_path + prefix_length, rest, rest_length + 1);
+    return 0;
 }
 
 /* Return True if the path at src relative to dest is a directory */

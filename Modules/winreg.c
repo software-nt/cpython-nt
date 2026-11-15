@@ -1036,6 +1036,12 @@ winreg_DeleteKeyEx_impl(PyObject *module, HKEY key, const wchar_t *sub_key,
     Py_BEGIN_ALLOW_THREADS
     rc = RegDeleteKeyExW(key, sub_key, access, reserved);
     Py_END_ALLOW_THREADS
+#ifdef _Py_LEGACY_WINDOWS
+    if (rc == ERROR_CALL_NOT_IMPLEMENTED) {
+        PyErr_SetString(PyExc_NotImplementedError, "RegDeleteKeyEx is unavailable");
+        return NULL;
+    }
+#endif
     if (rc != ERROR_SUCCESS)
         return PyErr_SetFromWindowsErrWithFunction(rc, "RegDeleteKeyEx");
     Py_RETURN_NONE;

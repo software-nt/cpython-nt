@@ -66,6 +66,7 @@ _MIN_CANCELLED_TIMER_HANDLES_FRACTION = 0.5
 
 
 _HAS_IPv6 = hasattr(socket, 'AF_INET6')
+_IP_FAMILIES = (socket.AF_INET, socket.AF_INET6) if _HAS_IPv6 else (socket.AF_INET,)
 
 # Maximum timeout passed to select to avoid OS limitations
 MAXIMUM_SELECT_TIMEOUT = 24 * 3600
@@ -198,7 +199,7 @@ def _run_until_complete_cb(fut):
 
 if hasattr(socket, 'TCP_NODELAY'):
     def _set_nodelay(sock):
-        if (sock.family in {socket.AF_INET, socket.AF_INET6} and
+        if (sock.family in _IP_FAMILIES and
                 sock.type == socket.SOCK_STREAM and
                 sock.proto == socket.IPPROTO_TCP):
             try:
@@ -1661,7 +1662,7 @@ class BaseEventLoop(events.AbstractEventLoop):
                             socket.SOL_SOCKET, socket.SO_REUSEADDR, True)
                     # Since Linux 6.12.9, SO_REUSEPORT is not allowed
                     # on other address families than AF_INET/AF_INET6.
-                    if reuse_port and af in (socket.AF_INET, socket.AF_INET6):
+                    if reuse_port and af in _IP_FAMILIES:
                         _set_reuseport(sock)
                     if keep_alive:
                         sock.setsockopt(

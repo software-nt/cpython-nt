@@ -568,6 +568,16 @@ time_gmtime_impl(PyObject *module, PyObject *ot)
 }
 
 #ifndef HAVE_TIMEGM
+#ifdef _Py_LEGACY_WIN9X
+static long long
+timegm(struct tm *p)
+{
+    int days = _PyTime_DaysBeforeYear(p->tm_year + 1900) -
+               _PyTime_DaysBeforeYear(1970) + p->tm_yday;
+    return (long long)days * 86400 + p->tm_hour * 3600 +
+           p->tm_min * 60 + p->tm_sec;
+}
+#else
 static time_t
 timegm(struct tm *p)
 {
@@ -578,6 +588,7 @@ timegm(struct tm *p)
         (p->tm_year-70)*31536000 + ((p->tm_year-69)/4)*86400 -
         ((p->tm_year-1)/100)*86400 + ((p->tm_year+299)/400)*86400;
 }
+#endif
 #endif
 
 /*[clinic input]
@@ -798,6 +809,112 @@ the C library strftime function.\n"
 #define time_strlen strlen
 #endif
 
+#ifdef _Py_LEGACY_WINDOWS
+/* Expand the locale-independent directives missing from legacy MSVCRT.
+   Leave literals and locale-sensitive directives for the existing formatter. */
+static PyObject *
+legacy_strftime_format(PyObject *format, const struct tm *tm)
+{
+    PyUnicodeWriter *writer = NULL;
+    Py_ssize_t start = 0;
+    Py_ssize_t length = PyUnicode_GET_LENGTH(format);
+    long long year = (long long)tm->tm_year + 1900;
+    for (Py_ssize_t i = 0; i < length - 1; i++) {
+        if (PyUnicode_READ_CHAR(format, i) != '%') {
+            continue;
+        }
+        Py_ssize_t end = i + 1;
+        Py_UCS4 code = PyUnicode_READ_CHAR(format, end);
+        int no_padding = code == '#';
+        if (no_padding) {
+            if (++end == length) {
+                break;
+            }
+            code = PyUnicode_READ_CHAR(format, end);
+        }
+        char text[48];
+        int size = 0;
+        if (code == 'Y') {
+            size = PyOS_snprintf(text, sizeof(text), no_padding ? "%lld" : "%04lld", year);
+        }
+        else if (!no_padding) {
+            switch (code) {
+                case 'C':
+                    size = PyOS_snprintf(text, sizeof(text), "%02lld",
+                                         year / 100 - (year % 100 < 0));
+                    break;
+                case 'D':
+                    size = PyOS_snprintf(text, sizeof(text), "%02d/%02d/%02d",
+                                         tm->tm_mon + 1, tm->tm_mday,
+                                         (int)((year % 100 + 100) % 100));
+                    break;
+                case 'e':
+                    size = PyOS_snprintf(text, sizeof(text), "%2d", tm->tm_mday);
+                    break;
+                case 'F':
+                    size = PyOS_snprintf(text, sizeof(text), "%04lld-%02d-%02d",
+                                         year, tm->tm_mon + 1, tm->tm_mday);
+                    break;
+                case 'h':
+                    strcpy(text, "%b");
+                    size = 2;
+                    break;
+                case 'n':
+                    text[0] = '\n';
+                    size = 1;
+                    break;
+                case 'R':
+                    strcpy(text, "%H:%M");
+                    size = 5;
+                    break;
+                case 'T':
+                    strcpy(text, "%H:%M:%S");
+                    size = 8;
+                    break;
+                case 't':
+                    text[0] = '\t';
+                    size = 1;
+                    break;
+                case 'u':
+                    text[0] = '1' + (tm->tm_wday + 6) % 7;
+                    size = 1;
+                    break;
+            }
+        }
+        if (size < 0 || (size_t)size >= sizeof(text)) {
+            PyErr_SetString(PyExc_ValueError, "Invalid format string");
+            goto error;
+        }
+        if (size != 0) {
+            if (writer == NULL) {
+                writer = PyUnicodeWriter_Create(length);
+                if (writer == NULL) {
+                    return NULL;
+                }
+            }
+            if (PyUnicodeWriter_WriteSubstring(writer, format, start, i) < 0 ||
+                PyUnicodeWriter_WriteASCII(writer, text, size) < 0)
+            {
+                goto error;
+            }
+            start = end + 1;
+        }
+        i = end;
+    }
+    if (writer == NULL) {
+        return Py_NewRef(format);
+    }
+    if (PyUnicodeWriter_WriteSubstring(writer, format, start, length) < 0) {
+        goto error;
+    }
+    return PyUnicodeWriter_Finish(writer);
+
+error:
+    PyUnicodeWriter_Discard(writer);
+    return NULL;
+}
+#endif
+
 static PyObject *
 time_strftime1(time_char **outbuf, size_t *bufsize,
                time_char *format, size_t fmtlen,
@@ -890,6 +1007,7 @@ time_strftime(PyObject *module, PyObject *args)
     PyObject *tup = NULL;
     struct tm buf;
     PyObject *format_arg;
+    PyObject *owned_format = NULL;
     Py_ssize_t format_size;
     time_char *format, *outbuf = NULL;
     size_t fmtlen, bufsize = 1024;
@@ -933,13 +1051,22 @@ time_strftime(PyObject *module, PyObject *args)
     else if (buf.tm_isdst > 1)
         buf.tm_isdst = 1;
 
+#ifdef _Py_LEGACY_WINDOWS
+    owned_format = legacy_strftime_format(format_arg, &buf);
+    if (owned_format == NULL) {
+        return NULL;
+    }
+    format_arg = owned_format;
+#endif
     format_size = PyUnicode_GET_LENGTH(format_arg);
     if ((size_t)format_size > PY_SSIZE_T_MAX/sizeof(time_char) - 1) {
+        Py_XDECREF(owned_format);
         PyErr_NoMemory();
         return NULL;
     }
     format = PyMem_Malloc((format_size + 1)*sizeof(time_char));
     if (format == NULL) {
+        Py_XDECREF(owned_format);
         PyErr_NoMemory();
         return NULL;
     }
@@ -985,10 +1112,12 @@ time_strftime(PyObject *module, PyObject *args)
 
     PyMem_Free(outbuf);
     PyMem_Free(format);
+    Py_XDECREF(owned_format);
     return PyUnicodeWriter_Finish(writer);
 error:
     PyMem_Free(outbuf);
     PyMem_Free(format);
+    Py_XDECREF(owned_format);
     PyUnicodeWriter_Discard(writer);
     return NULL;
 }
@@ -1198,6 +1327,9 @@ time_mktime(PyObject *module, PyObject *tm_tuple)
     }
 #endif
 
+#ifdef _Py_LEGACY_WIN9X
+    struct tm original = tm;
+#endif
     tm.tm_wday = -1;  /* sentinel; original value ignored */
     tt = mktime(&tm);
 
@@ -1208,6 +1340,11 @@ time_mktime(PyObject *module, PyObject *tm_tuple)
          * tm_wday cannot remain set to -1 if mktime succeeded. */
         && tm.tm_wday == -1)
     {
+#ifdef _Py_LEGACY_WIN9X
+        if (_PyTime_LegacyMktime(&original, &tt)) {
+            return PyFloat_FromDouble((double)tt);
+        }
+#endif
         PyErr_SetString(PyExc_OverflowError,
                         "mktime argument out of range");
         return NULL;
@@ -2311,6 +2448,60 @@ PyInit_time(void)
 }
 
 
+#ifdef _Py_LEGACY_WIN9X
+/* Windows 95 lacks waitable timers. Keep a monotonic deadline across
+   millisecond waits and signal handling. */
+static int
+win9x_sleep(PyTime_t timeout)
+{
+    if (timeout == 0) {
+        Py_BEGIN_ALLOW_THREADS
+        Sleep(0);
+        Py_END_ALLOW_THREADS
+        return 0;
+    }
+
+    PyTime_t now;
+    if (PyTime_Monotonic(&now) < 0) {
+        return -1;
+    }
+    PyTime_t deadline = _PyTime_Add(now, timeout);
+    HANDLE interrupt = _PyOS_IsMainThread() ? _PyOS_SigintEvent() : NULL;
+    do {
+        PyTime_t millis = _PyTime_AsMilliseconds(deadline - now, _PyTime_ROUND_CEILING);
+        DWORD delay = (DWORD)Py_MIN(millis, (PyTime_t)(INFINITE - 1));
+        if (interrupt != NULL) {
+            if (PyErr_CheckSignals() < 0) {
+                return -1;
+            }
+            DWORD wait;
+            Py_BEGIN_ALLOW_THREADS
+            wait = WaitForSingleObject(interrupt, delay);
+            Py_END_ALLOW_THREADS
+            if (wait == WAIT_OBJECT_0) {
+                ResetEvent(interrupt);
+                if (PyErr_CheckSignals() < 0) {
+                    return -1;
+                }
+            }
+            else if (wait != WAIT_TIMEOUT) {
+                PyErr_SetFromWindowsErr(0);
+                return -1;
+            }
+        }
+        else {
+            Py_BEGIN_ALLOW_THREADS
+            Sleep(delay);
+            Py_END_ALLOW_THREADS
+        }
+        if (PyTime_Monotonic(&now) < 0) {
+            return -1;
+        }
+    } while (now < deadline);
+    return 0;
+}
+#endif
+
 // time.sleep() implementation.
 // On error, raise an exception and return -1.
 // On success, return 0.
@@ -2395,6 +2586,8 @@ pysleep(PyTime_t timeout)
     } while (1);
 
     return 0;
+#elif defined(_Py_LEGACY_WIN9X)
+    return win9x_sleep(timeout);
 #else  // MS_WINDOWS
     PyTime_t timeout_100ns = _PyTime_As100Nanoseconds(timeout,
                                                        _PyTime_ROUND_CEILING);

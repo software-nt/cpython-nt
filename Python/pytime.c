@@ -306,6 +306,166 @@ _PyTime_calc_yday(const SYSTEMTIME *st)
     return yday;
 }
 
+#ifdef _Py_LEGACY_WIN9X
+extern BOOL legacy_win9x(void);
+
+static BOOL
+legacy_time_zone(TIME_ZONE_INFORMATION *zone)
+{
+    DWORD status = GetTimeZoneInformation(zone);
+    if (status == TIME_ZONE_ID_INVALID) {
+        return FALSE;
+    }
+    if (status == TIME_ZONE_ID_UNKNOWN ||
+        !zone->StandardDate.wMonth || !zone->DaylightDate.wMonth)
+    {
+        zone->StandardDate.wMonth = 0;
+        zone->DaylightDate.wMonth = 0;
+        zone->StandardBias = 0;
+        zone->DaylightBias = 0;
+    }
+    return TRUE;
+}
+
+static BOOL
+legacy_transition_utc(SYSTEMTIME rule, int year, LONGLONG bias,
+                      LONGLONG *seconds)
+{
+    if (rule.wMonth < 1 || rule.wMonth > 12) {
+        return FALSE;
+    }
+    if (rule.wYear == 0) {
+        if (rule.wDay < 1 || rule.wDay > 5 || rule.wDayOfWeek > 6) {
+            return FALSE;
+        }
+        int week = rule.wDay;
+        rule.wYear = (WORD)year;
+        rule.wDay = 1;
+        int first = (_PyTime_Weekday(year, _PyTime_calc_yday(&rule) + 1) + 1) % 7;
+        rule.wDay = (WORD)(1 + (rule.wDayOfWeek - first + 7) % 7 + 7 * (week - 1));
+
+        static const int month_days[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+        int days = month_days[rule.wMonth - 1];
+        if (rule.wMonth == 2 && (year % 4 == 0) &&
+            (year % 100 != 0 || year % 400 == 0))
+        {
+            days++;
+        }
+        if (rule.wDay > days) {
+            rule.wDay -= 7;
+        }
+    }
+    FILETIME date;
+    if (!SystemTimeToFileTime(&rule, &date)) {
+        return FALSE;
+    }
+    LONGLONG ticks = (LONGLONG)(((ULONGLONG)date.dwHighDateTime << 32) | date.dwLowDateTime);
+    /* The transition is expressed in local time before the bias changes. */
+    *seconds = ticks / HUNDRED_NS_PER_SEC - SECS_BETWEEN_EPOCHS + bias * 60;
+    return TRUE;
+}
+
+/* Pick the most recent transition by UTC instant. Checking adjacent years
+   also covers southern-hemisphere seasons and transitions near New Year. */
+static BOOL
+legacy_time_is_dst(const TIME_ZONE_INFORMATION *zone, int year, LONGLONG utc,
+                   int *is_dst)
+{
+    *is_dst = 0;
+    if (!zone->DaylightDate.wMonth) {
+        return TRUE;
+    }
+    LONGLONG latest = LLONG_MIN;
+    const SYSTEMTIME rules[] = {zone->StandardDate, zone->DaylightDate};
+    const LONGLONG prior_bias[] = {
+        (LONGLONG)zone->Bias + zone->DaylightBias,
+        (LONGLONG)zone->Bias + zone->StandardBias,
+    };
+    for (int rule = 0; rule < 2; rule++) {
+        int first_year = rules[rule].wYear ? rules[rule].wYear : year - 1;
+        int last_year = rules[rule].wYear ? rules[rule].wYear : year + 1;
+        for (int y = first_year; y <= last_year; y++) {
+            LONGLONG transition;
+            if (!legacy_transition_utc(rules[rule], y, prior_bias[rule], &transition)) {
+                SetLastError(ERROR_INVALID_PARAMETER);
+                return FALSE;
+            }
+            if (latest < transition && transition <= utc) {
+                latest = transition;
+                *is_dst = rule;
+            }
+        }
+    }
+    return TRUE;
+}
+
+static BOOL
+legacy_local_time(time_t utc, int year, SYSTEMTIME *local, int *is_dst)
+{
+    TIME_ZONE_INFORMATION zone;
+    if (!legacy_time_zone(&zone) || !legacy_time_is_dst(&zone, year, utc, is_dst)) {
+        return FALSE;
+    }
+    LONGLONG bias = (LONGLONG)zone.Bias +
+        (*is_dst ? zone.DaylightBias : zone.StandardBias);
+    LONGLONG seconds = (LONGLONG)utc + SECS_BETWEEN_EPOCHS - bias * 60;
+    if (seconds < 0 || seconds > LLONG_MAX / HUNDRED_NS_PER_SEC) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    ULONGLONG ticks = (ULONGLONG)seconds * HUNDRED_NS_PER_SEC;
+    FILETIME date = {(DWORD)ticks, (DWORD)(ticks >> 32)};
+    return FileTimeToSystemTime(&date, local);
+}
+
+/* The old CRT does not accept negative results. Try the actual standard and
+   daylight offsets for a valid calendar date and confirm the UTC candidate. */
+int
+_PyTime_LegacyMktime(const struct tm *tm, time_t *result)
+{
+    if (!legacy_win9x() || tm->tm_year < 1 || tm->tm_year > 70 ||
+        tm->tm_mon < 0 || tm->tm_mon > 11 || tm->tm_mday < 1 || tm->tm_mday > 31 ||
+        tm->tm_hour < 0 || tm->tm_hour > 23 || tm->tm_min < 0 || tm->tm_min > 59 ||
+        tm->tm_sec < 0 || tm->tm_sec > 59)
+    {
+        return 0;
+    }
+    SYSTEMTIME local = {
+        .wYear = (WORD)(tm->tm_year + 1900),
+        .wMonth = (WORD)(tm->tm_mon + 1),
+        .wDay = (WORD)tm->tm_mday,
+        .wHour = (WORD)tm->tm_hour,
+        .wMinute = (WORD)tm->tm_min,
+        .wSecond = (WORD)tm->tm_sec,
+    };
+    TIME_ZONE_INFORMATION zone;
+    FILETIME date;
+    if (!SystemTimeToFileTime(&local, &date) || !legacy_time_zone(&zone)) {
+        return 0;
+    }
+    LONGLONG ticks = (LONGLONG)(((ULONGLONG)date.dwHighDateTime << 32) | date.dwLowDateTime);
+    LONGLONG seconds = ticks / HUNDRED_NS_PER_SEC - SECS_BETWEEN_EPOCHS;
+    for (int dst = 0; dst <= (zone.DaylightDate.wMonth != 0); dst++) {
+        if (tm->tm_isdst >= 0 && (tm->tm_isdst != 0) != dst) {
+            continue;
+        }
+        LONGLONG bias = (LONGLONG)zone.Bias + (dst ? zone.DaylightBias : zone.StandardBias);
+        LONGLONG candidate = seconds + bias * 60;
+        if (candidate < INT32_MIN || candidate >= 0) {
+            continue;
+        }
+        int actual_dst;
+        if (legacy_time_is_dst(&zone, local.wYear, candidate, &actual_dst) &&
+            actual_dst == dst)
+        {
+            *result = (time_t)candidate;
+            return 1;
+        }
+    }
+    return 0;
+}
+#endif
+
 // Convert time_t to struct tm using Windows FILETIME API.
 // If is_local is true, convert to local time.
 // Fallback for negative timestamps that localtime_s/gmtime_s cannot handle.
@@ -333,12 +493,22 @@ _PyTime_windows_filetime(time_t timer, struct tm *tm, int is_local)
     }
 
     SYSTEMTIME st_result;
+    int is_dst = is_local ? -1 : 0;
     if (is_local) {
         /* Convert UTC SYSTEMTIME to local SYSTEMTIME.
          * We use SystemTimeToTzSpecificLocalTime instead of
          * FileTimeToLocalFileTime because the latter always applies the
          * _current_ DST bias, whereas the former applies the correct
          * DST rules for the date being converted (gh-80620). */
+#ifdef _Py_LEGACY_WIN9X
+        if (legacy_win9x()) {
+            if (!legacy_local_time(timer, st_utc.wYear, &st_result, &is_dst)) {
+                PyErr_SetFromWindowsErr(0);
+                return -1;
+            }
+        }
+        else
+#endif
         if (!SystemTimeToTzSpecificLocalTime(NULL, &st_utc, &st_result)) {
             PyErr_SetFromWindowsErr(0);
             return -1;
@@ -360,8 +530,7 @@ _PyTime_windows_filetime(time_t timer, struct tm *tm, int is_local)
     // `time.gmtime` and `time.localtime` will return `struct_time` containing this
     tm->tm_yday = _PyTime_calc_yday(&st_result);
 
-    /* DST flag: -1 (unknown) for local time on historical dates, 0 for UTC */
-    tm->tm_isdst = is_local ? -1 : 0;
+    tm->tm_isdst = is_dst;
 
     return 0;
 }
@@ -1440,12 +1609,44 @@ _PyTime_TimeWithInfo(PyTime_t *t, _Py_clock_info_t *info)
 
 
 #ifdef MS_WINDOWS
+#ifdef _Py_LEGACY_WINDOWS
+static double
+legacy_tick_clock_resolution(DWORD version)
+{
+    typedef BOOL (WINAPI *GetTimeAdjustment)(PDWORD, PDWORD, PBOOL);
+    GetTimeAdjustment get_adjustment = (GetTimeAdjustment)GetProcAddress(
+        GetModuleHandleA("kernel32.dll"), "GetSystemTimeAdjustment");
+    DWORD adjustment, increment;
+    BOOL disabled;
+    if (get_adjustment != NULL &&
+        get_adjustment(&adjustment, &increment, &disabled) && increment != 0)
+    {
+        return increment * 1e-7;
+    }
+    return (version & 0x80000000UL) ? 0.055 : 0.016;
+}
+#endif
+
 static PyStatus
-py_win_perf_counter_frequency(_PyTimeFraction *base)
+py_win_perf_counter_frequency(struct _Py_time_runtime_state *state)
 {
     LARGE_INTEGER freq;
+#ifdef _Py_LEGACY_WINDOWS
+    DWORD version = GetVersion();
+    BOOL nt4 = !(version & 0x80000000UL) && LOBYTE(LOWORD(version)) == 4;
+    state->tick_clock_resolution = 0;
+    // NT 4's counter can run at a different rate than its reported frequency.
+    if (nt4 || !QueryPerformanceFrequency(&freq) || freq.QuadPart <= 0) {
+        state->tick_clock_resolution = legacy_tick_clock_resolution(version);
+        if (_PyTimeFraction_Set(&state->base, SEC_TO_NS, 1000) < 0) {
+            return _PyStatus_ERR("invalid tick clock conversion factor");
+        }
+        return PyStatus_Ok();
+    }
+#else
     // Since Windows XP, the function cannot fail.
     (void)QueryPerformanceFrequency(&freq);
+#endif
     LONGLONG frequency = freq.QuadPart;
 
     // Since Windows XP, frequency cannot be zero.
@@ -1458,7 +1659,7 @@ py_win_perf_counter_frequency(_PyTimeFraction *base)
     //
     // * 10,000,000 (10 MHz): 100 ns resolution
     // * 3,579,545 Hz (3.6 MHz): 279 ns resolution
-    if (_PyTimeFraction_Set(base, SEC_TO_NS, denom) < 0) {
+    if (_PyTimeFraction_Set(&state->base, SEC_TO_NS, denom) < 0) {
         return _PyStatus_ERR("invalid QueryPerformanceFrequency");
     }
     return PyStatus_Ok();
@@ -1470,6 +1671,19 @@ static int
 py_get_win_perf_counter(PyTime_t *tp, _Py_clock_info_t *info, int raise_exc)
 {
     assert(info == NULL || raise_exc);
+
+#ifdef _Py_LEGACY_WINDOWS
+    if (_PyRuntime.time.tick_clock_resolution != 0) {
+        *tp = _PyTimeFraction_Mul((PyTime_t)GetTickCount64(), &_PyRuntime.time.base);
+        if (info) {
+            info->implementation = "GetTickCount() with wrap tracking";
+            info->resolution = _PyRuntime.time.tick_clock_resolution;
+            info->monotonic = 1;
+            info->adjustable = 0;
+        }
+        return 0;
+    }
+#endif
 
     if (info) {
         info->implementation = "QueryPerformanceCounter()";
@@ -1529,7 +1743,7 @@ PyStatus
 _PyTime_Init(struct _Py_time_runtime_state *state)
 {
 #ifdef MS_WINDOWS
-    return py_win_perf_counter_frequency(&state->base);
+    return py_win_perf_counter_frequency(state);
 #elif defined(__APPLE__)
     return py_mach_timebase_info(&state->base);
 #else

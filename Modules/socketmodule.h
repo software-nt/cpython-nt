@@ -77,9 +77,11 @@ struct SOCKADDR_BTH_REDEF {
 #  include <mstcpip.h> /* for SIO_RCVALL */
 #  define HAVE_ADDRINFO
 #  define HAVE_SOCKADDR_STORAGE
+#  ifndef _Py_LEGACY_WINDOWS
 #  define HAVE_GETADDRINFO
 #  define HAVE_GETNAMEINFO
 #  define ENABLE_IPV6
+#  endif
 # else
 typedef int socklen_t;
 # endif /* IPPROTO_IPV6 */
@@ -270,7 +272,8 @@ typedef int SOCKET_T;
 #endif
 
 // AF_HYPERV is only supported on Windows
-#if defined(AF_HYPERV) && (defined(MS_WINDOWS_APP) || defined(MS_WINDOWS_SYSTEM))
+#if defined(AF_HYPERV) && !defined(_Py_LEGACY_WINDOWS) \
+    && (defined(MS_WINDOWS_APP) || defined(MS_WINDOWS_SYSTEM))
 #  define HAVE_AF_HYPERV
 #endif
 

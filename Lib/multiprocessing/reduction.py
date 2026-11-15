@@ -103,7 +103,11 @@ if sys.platform == 'win32':
 
     class DupHandle(object):
         '''Picklable wrapper for a handle.'''
-        def __init__(self, handle, access, pid=None):
+        _options = 0
+
+        def __init__(self, handle, access, pid=None, *, same_access=False):
+            if same_access:
+                self._options = _winapi.DUPLICATE_SAME_ACCESS
             if pid is None:
                 # We just duplicate the handle in the current process and
                 # let the receiving process steal the handle.
@@ -112,7 +116,7 @@ if sys.platform == 'win32':
             try:
                 self._handle = _winapi.DuplicateHandle(
                     _winapi.GetCurrentProcess(),
-                    handle, proc, access, False, 0)
+                    handle, proc, access, False, self._options)
             finally:
                 _winapi.CloseHandle(proc)
             self._access = access
@@ -130,7 +134,7 @@ if sys.platform == 'win32':
             try:
                 return _winapi.DuplicateHandle(
                     proc, self._handle, _winapi.GetCurrentProcess(),
-                    self._access, False, _winapi.DUPLICATE_CLOSE_SOURCE)
+                    self._access, False, self._options | _winapi.DUPLICATE_CLOSE_SOURCE)
             finally:
                 _winapi.CloseHandle(proc)
 

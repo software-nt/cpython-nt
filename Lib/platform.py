@@ -303,6 +303,9 @@ def _syscmd_ver(system='', release='', version='',
                                            text=True,
                                            encoding="locale",
                                            shell=True)
+        except NotImplementedError:
+            # Older Windows cannot restrict which handles the child inherits.
+            return system, release, version
         except (OSError, subprocess.CalledProcessError):
             continue
         else:

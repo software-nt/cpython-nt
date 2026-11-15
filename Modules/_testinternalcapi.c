@@ -278,11 +278,38 @@ static const char *
 classify_address(uintptr_t addr, int jit_enabled, PyInterpreterState *interp)
 {
     HMODULE module = NULL;
-    if (GetModuleHandleExW(
+#ifdef _Py_LEGACY_WINDOWS
+    MEMORY_BASIC_INFORMATION info;
+    if (VirtualQuery((const void *)addr, &info, sizeof(info))) {
+#ifdef _Py_LEGACY_WIN9X
+        /* Win9x reports loaded DLL regions as MEM_PRIVATE. The filename
+           lookup below checks whether the allocation base is a module. */
+        if (info.Type == MEM_IMAGE || info.Type == MEM_PRIVATE) {
+#else
+        if (info.Type == MEM_IMAGE) {
+#endif
+            module = info.AllocationBase;
+        }
+    }
+#else
+    GetModuleHandleExW(
             GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
             | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
             (LPCWSTR)addr,
-            &module)) {
+            &module);
+#endif
+    if (module) {
+#ifdef _Py_LEGACY_WIN9X
+        char path[MAX_PATH];
+        DWORD len = GetModuleFileNameA(module, path, Py_ARRAY_LENGTH(path));
+        if (len > 0 && len < Py_ARRAY_LENGTH(path)) {
+            const char *base = strrchr(path, '\\');
+            base = base ? base + 1 : path;
+            if (_strnicmp(base, "python", 6) == 0) {
+                return "python";
+            }
+        }
+#else
         wchar_t path[MAX_PATH];
         DWORD len = GetModuleFileNameW(module, path, Py_ARRAY_LENGTH(path));
         if (len > 0 && len < Py_ARRAY_LENGTH(path)) {
@@ -293,6 +320,7 @@ classify_address(uintptr_t addr, int jit_enabled, PyInterpreterState *interp)
             }
             return "other";
         }
+#endif
         /* Module resolved but path unavailable: treat as non-JIT. */
         return "other";
     }

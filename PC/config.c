@@ -145,7 +145,8 @@ struct _inittab _PyImport_Inittab[] = {
     {"_symtable", PyInit__symtable},
 #ifdef _Py_LEGACY_WINDOWS
     {"unicodedata", PyInit_unicodedata},
-#elif defined(MS_WINDOWS_DESKTOP) || defined(MS_WINDOWS_GAMES) || defined(MS_WINDOWS_APP)
+#endif
+#if defined(MS_WINDOWS_DESKTOP) || defined(MS_WINDOWS_GAMES) || defined(MS_WINDOWS_APP)
     {"mmap", PyInit_mmap},
 #endif
     {"_csv", PyInit__csv},

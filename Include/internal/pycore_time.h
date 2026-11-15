@@ -260,6 +260,9 @@ PyAPI_FUNC(int) _PyTime_MonotonicWithInfo(
 // Return 0 on success, raise an exception and return -1 on error.
 // Export for '_datetime' shared extension.
 PyAPI_FUNC(int) _PyTime_localtime(time_t t, struct tm *tm);
+#ifdef _Py_LEGACY_WIN9X
+extern int _PyTime_LegacyMktime(const struct tm *tm, time_t *result);
+#endif
 
 // Converts a timestamp to the Gregorian time, assuming UTC.
 // Return 0 on success, raise an exception and return -1 on error.

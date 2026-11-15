@@ -235,12 +235,17 @@ def _is_gui_available():
     reason = None
     if sys.platform.startswith('win') and platform.win32_is_iot():
         reason = "gui is not available on Windows IoT Core"
-    elif sys.platform.startswith('win'):
-        # if Python is running as a service (such as the buildbot service),
-        # gui interaction may be disallowed
-        import ctypes
-        import ctypes.util
-        import ctypes.wintypes
+    elif sys.platform.startswith('win') and sys.getwindowsversion().platform >= 2:
+        # On Windows NT, services can run in a non-interactive window station.
+        # Windows 9x goes straight to the Tk initialization check below.
+        try:
+            import ctypes
+            import ctypes.util
+            import ctypes.wintypes
+        except ImportError:
+            _is_gui_available.reason = "ctypes is required to check GUI availability"
+            _is_gui_available.result = False
+            return False
 
         UOI_FLAGS = 1
         WSF_VISIBLE = 0x0001

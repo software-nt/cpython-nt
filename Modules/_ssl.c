@@ -6964,7 +6964,14 @@ _ssl_nid2obj_impl(PyObject *module, int nid)
     return result;
 }
 
-#ifdef _MSC_VER
+#if defined(_MSC_VER) || defined(_Py_LEGACY_WINDOWS)
+
+#ifdef _Py_LEGACY_WINDOWS
+#include "_ssl/legacy_cert.h"
+#else
+typedef HMODULE ssl_cert_api;
+#define SSL_CERT_FN(name) ((void)api, name)
+#endif
 
 static PyObject*
 certEncodingType(DWORD encodingType)
@@ -6993,13 +7000,13 @@ certEncodingType(DWORD encodingType)
 }
 
 static PyObject*
-parseKeyUsage(PCCERT_CONTEXT pCertCtx, DWORD flags)
+parseKeyUsage(ssl_cert_api *api, PCCERT_CONTEXT pCertCtx, DWORD flags)
 {
     CERT_ENHKEY_USAGE *usage;
     DWORD size, error, i;
     PyObject *retval;
 
-    if (!CertGetEnhancedKeyUsage(pCertCtx, flags, NULL, &size)) {
+    if (!SSL_CERT_FN(CertGetEnhancedKeyUsage)(pCertCtx, flags, NULL, &size)) {
         error = GetLastError();
         if (error == CRYPT_E_NOT_FOUND) {
             Py_RETURN_TRUE;
@@ -7013,7 +7020,7 @@ parseKeyUsage(PCCERT_CONTEXT pCertCtx, DWORD flags)
     }
 
     /* Now get the actual enhanced usage property */
-    if (!CertGetEnhancedKeyUsage(pCertCtx, flags, usage, &size)) {
+    if (!SSL_CERT_FN(CertGetEnhancedKeyUsage)(pCertCtx, flags, usage, &size)) {
         PyMem_Free(usage);
         error = GetLastError();
         if (error == CRYPT_E_NOT_FOUND) {
@@ -7048,7 +7055,7 @@ parseKeyUsage(PCCERT_CONTEXT pCertCtx, DWORD flags)
 }
 
 static HCERTSTORE
-ssl_collect_certificates(const char *store_name)
+ssl_collect_certificates(ssl_cert_api *api, const char *store_name)
 {
 /* this function collects the system certificate stores listed in
  * system_stores into a collection certificate store for being
@@ -7067,33 +7074,64 @@ ssl_collect_certificates(const char *store_name)
         CERT_SYSTEM_STORE_USERS};
     size_t i, storesAdded;
     BOOL result;
+    DWORD error;
 
-    hCollectionStore = CertOpenStore(CERT_STORE_PROV_COLLECTION, 0,
-                                     (HCRYPTPROV)NULL, 0, NULL);
-    if (!hCollectionStore) {
+#ifdef _Py_LEGACY_WINDOWS
+    if (ssl_load_cert_api(api) < 0) {
         return NULL;
+    }
+#endif
+    hCollectionStore = SSL_CERT_FN(CertOpenStore)(
+        CERT_STORE_PROV_COLLECTION, 0, (HCRYPTPROV)NULL, 0, NULL);
+    if (!hCollectionStore) {
+        goto error;
     }
     storesAdded = 0;
     for (i = 0; i < sizeof(system_stores) / sizeof(DWORD); i++) {
-        hSystemStore = CertOpenStore(CERT_STORE_PROV_SYSTEM_A, 0,
-                                     (HCRYPTPROV)NULL,
-                                     CERT_STORE_READONLY_FLAG |
-                                     system_stores[i], store_name);
+        hSystemStore = SSL_CERT_FN(CertOpenStore)(
+            CERT_STORE_PROV_SYSTEM_A, 0, (HCRYPTPROV)NULL,
+            CERT_STORE_READONLY_FLAG | system_stores[i], store_name);
         if (hSystemStore) {
-            result = CertAddStoreToCollection(hCollectionStore, hSystemStore,
-                                     CERT_PHYSICAL_STORE_ADD_ENABLE_FLAG, 0);
+            result = SSL_CERT_FN(CertAddStoreToCollection)(
+                hCollectionStore, hSystemStore, CERT_PHYSICAL_STORE_ADD_ENABLE_FLAG, 0);
             if (result) {
                 ++storesAdded;
             }
-            CertCloseStore(hSystemStore, 0);  /* flag must be 0 */
+            SSL_CERT_FN(CertCloseStore)(hSystemStore, 0);
         }
     }
     if (storesAdded == 0) {
-        CertCloseStore(hCollectionStore, CERT_CLOSE_STORE_FORCE_FLAG);
-        return NULL;
+        error = GetLastError();
+        SSL_CERT_FN(CertCloseStore)(hCollectionStore, CERT_CLOSE_STORE_FORCE_FLAG);
+        SetLastError(error);
+        goto error;
     }
 
     return hCollectionStore;
+
+  error:
+    error = GetLastError();
+#ifdef _Py_LEGACY_WINDOWS
+    FreeLibrary(api->library);
+#endif
+    PyErr_SetFromWindowsErr(error);
+    return NULL;
+}
+
+static int
+ssl_close_certificates(ssl_cert_api *api, HCERTSTORE store)
+{
+    BOOL closed = SSL_CERT_FN(CertCloseStore)(store, CERT_CLOSE_STORE_FORCE_FLAG);
+    DWORD error = closed ? ERROR_SUCCESS : GetLastError();
+#ifdef _Py_LEGACY_WINDOWS
+    FreeLibrary(api->library);
+#endif
+    if (!closed) {
+        /* This error case might shadow another exception. */
+        PyErr_SetFromWindowsErr(error);
+        return -1;
+    }
+    return 0;
 }
 
 /*[clinic input]
@@ -7118,18 +7156,20 @@ _ssl_enum_certificates_impl(PyObject *module, const char *store_name)
     PCCERT_CONTEXT pCertCtx = NULL;
     PyObject *keyusage = NULL, *cert = NULL, *enc = NULL, *tup = NULL;
     PyObject *result = NULL;
+    ssl_cert_api api_storage;
+    ssl_cert_api *api = &api_storage;
 
     result = PySet_New(NULL);
     if (result == NULL) {
         return NULL;
     }
-    hCollectionStore = ssl_collect_certificates(store_name);
+    hCollectionStore = ssl_collect_certificates(api, store_name);
     if (hCollectionStore == NULL) {
         Py_DECREF(result);
-        return PyErr_SetFromWindowsErr(GetLastError());
+        return NULL;
     }
 
-    while ((pCertCtx = CertEnumCertificatesInStore(hCollectionStore, pCertCtx))) {
+    while ((pCertCtx = SSL_CERT_FN(CertEnumCertificatesInStore)(hCollectionStore, pCertCtx))) {
         cert = PyBytes_FromStringAndSize((const char*)pCertCtx->pbCertEncoded,
                                             pCertCtx->cbCertEncoded);
         if (!cert) {
@@ -7140,10 +7180,10 @@ _ssl_enum_certificates_impl(PyObject *module, const char *store_name)
             Py_CLEAR(result);
             break;
         }
-        keyusage = parseKeyUsage(pCertCtx, CERT_FIND_PROP_ONLY_ENHKEY_USAGE_FLAG);
+        keyusage = parseKeyUsage(api, pCertCtx, CERT_FIND_PROP_ONLY_ENHKEY_USAGE_FLAG);
         if (keyusage == Py_True) {
             Py_DECREF(keyusage);
-            keyusage = parseKeyUsage(pCertCtx, CERT_FIND_EXT_ONLY_ENHKEY_USAGE_FLAG);
+            keyusage = parseKeyUsage(api, pCertCtx, CERT_FIND_EXT_ONLY_ENHKEY_USAGE_FLAG);
         }
         if (keyusage == NULL) {
             Py_CLEAR(result);
@@ -7168,7 +7208,7 @@ _ssl_enum_certificates_impl(PyObject *module, const char *store_name)
     }
     if (pCertCtx) {
         /* loop ended with an error, need to clean up context manually */
-        CertFreeCertificateContext(pCertCtx);
+        SSL_CERT_FN(CertFreeCertificateContext)(pCertCtx);
     }
 
     /* In error cases cert, enc and tup may not be NULL */
@@ -7180,10 +7220,9 @@ _ssl_enum_certificates_impl(PyObject *module, const char *store_name)
     /* CERT_CLOSE_STORE_FORCE_FLAG forces freeing of memory for all contexts
        associated with the store, in this case our collection store and the
        associated system stores. */
-    if (!CertCloseStore(hCollectionStore, CERT_CLOSE_STORE_FORCE_FLAG)) {
-        /* This error case might shadow another exception.*/
+    if (ssl_close_certificates(api, hCollectionStore) < 0) {
         Py_XDECREF(result);
-        return PyErr_SetFromWindowsErr(GetLastError());
+        return NULL;
     }
 
     /* convert set to list */
@@ -7217,18 +7256,20 @@ _ssl_enum_crls_impl(PyObject *module, const char *store_name)
     PCCRL_CONTEXT pCrlCtx = NULL;
     PyObject *crl = NULL, *enc = NULL, *tup = NULL;
     PyObject *result = NULL;
+    ssl_cert_api api_storage;
+    ssl_cert_api *api = &api_storage;
 
     result = PySet_New(NULL);
     if (result == NULL) {
         return NULL;
     }
-    hCollectionStore = ssl_collect_certificates(store_name);
+    hCollectionStore = ssl_collect_certificates(api, store_name);
     if (hCollectionStore == NULL) {
         Py_DECREF(result);
-        return PyErr_SetFromWindowsErr(GetLastError());
+        return NULL;
     }
 
-    while ((pCrlCtx = CertEnumCRLsInStore(hCollectionStore, pCrlCtx))) {
+    while ((pCrlCtx = SSL_CERT_FN(CertEnumCRLsInStore)(hCollectionStore, pCrlCtx))) {
         crl = PyBytes_FromStringAndSize((const char*)pCrlCtx->pbCrlEncoded,
                                             pCrlCtx->cbCrlEncoded);
         if (!crl) {
@@ -7257,7 +7298,7 @@ _ssl_enum_crls_impl(PyObject *module, const char *store_name)
     }
     if (pCrlCtx) {
         /* loop ended with an error, need to clean up context manually */
-        CertFreeCRLContext(pCrlCtx);
+        SSL_CERT_FN(CertFreeCRLContext)(pCrlCtx);
     }
 
     /* In error cases cert, enc and tup may not be NULL */
@@ -7268,10 +7309,9 @@ _ssl_enum_crls_impl(PyObject *module, const char *store_name)
     /* CERT_CLOSE_STORE_FORCE_FLAG forces freeing of memory for all contexts
        associated with the store, in this case our collection store and the
        associated system stores. */
-    if (!CertCloseStore(hCollectionStore, CERT_CLOSE_STORE_FORCE_FLAG)) {
-        /* This error case might shadow another exception.*/
+    if (ssl_close_certificates(api, hCollectionStore) < 0) {
         Py_XDECREF(result);
-        return PyErr_SetFromWindowsErr(GetLastError());
+        return NULL;
     }
     /* convert set to list */
     if (result == NULL) {
@@ -7283,7 +7323,8 @@ _ssl_enum_crls_impl(PyObject *module, const char *store_name)
     }
 }
 
-#endif /* _MSC_VER */
+#undef SSL_CERT_FN
+#endif /* defined(_MSC_VER) || defined(_Py_LEGACY_WINDOWS) */
 
 /* List of functions exported by this module. */
 static PyMethodDef PySSL_methods[] = {

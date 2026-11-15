@@ -950,14 +950,18 @@ else:
             if not DefineDosDeviceW(flags, drive, path):
                 raise ctypes.WinError(ctypes.get_last_error())
 
-    @ctypes.util.wrap_dll_function(kernel32)
-    def GetProcessHandleCount(khProcess: ctypes.wintypes.HANDLE,
-                              pdwHandleCount: ctypes.wintypes.LPDWORD) -> ctypes.wintypes.BOOL:
-        pass
+    GetProcessHandleCount = getattr(kernel32, "GetProcessHandleCount", None)
+    if GetProcessHandleCount is not None:
+        GetProcessHandleCount.argtypes = (
+            ctypes.wintypes.HANDLE, ctypes.wintypes.LPDWORD
+        )
+        GetProcessHandleCount.restype = ctypes.wintypes.BOOL
 
     del kernel32
 
     def handle_count():
+        if GetProcessHandleCount is None:
+            raise NotImplementedError("GetProcessHandleCount is unavailable")
         # Pseudo-handle that doesn't need to be closed
         hproc = _winapi.GetCurrentProcess()
 

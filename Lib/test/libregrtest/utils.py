@@ -853,6 +853,8 @@ def _get_process_memory_info_windows(pid: int, meminfo_key: str) -> int | None:
         return None
     try:
         mem_info = _winapi.GetProcessMemoryInfo(handle)
+    except OSError:
+        return None
     finally:
         _winapi.CloseHandle(handle)
     return mem_info[meminfo_key]

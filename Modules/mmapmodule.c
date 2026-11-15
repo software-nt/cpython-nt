@@ -28,6 +28,9 @@
 #include "pycore_fileutils.h"     // _Py_stat_struct
 #include "pycore_mmap.h"          // _PyAnnotateMemoryMap()
 #include "pycore_weakref.h"       // FT_CLEAR_WEAKREFS()
+#ifdef _Py_LEGACY_WIN9X
+#include "pycore_lock.h"         // PyMutex_LockFlags()
+#endif
 
 #include <stddef.h>               // offsetof()
 #ifndef MS_WINDOWS
@@ -43,7 +46,9 @@
 
 #ifdef MS_WINDOWS
 #include <windows.h>
+#ifndef DONT_USE_SEH
 #include <ntsecapi.h> // LsaNtStatusToWinError
+#endif
 static int
 my_getpagesize(void)
 {
@@ -106,7 +111,7 @@ typedef enum
     ACCESS_COPY
 } access_mode;
 
-typedef struct {
+typedef struct mmap_object {
     PyObject_HEAD
     char *      data;
     Py_ssize_t  size;
@@ -122,6 +127,14 @@ typedef struct {
     HANDLE      map_handle;
     HANDLE      file_handle;
     wchar_t *   tagname;
+#ifdef _Py_LEGACY_WIN9X
+    struct mmap_object *legacy_next;
+    DWORD legacy_volume;
+    DWORD legacy_index_high, legacy_index_low;
+    DWORD legacy_protect;
+    ULONGLONG legacy_mapping_size;
+    BOOL legacy_has_identity;
+#endif
 #endif
 
 #ifdef UNIX
@@ -138,6 +151,144 @@ typedef struct {
 
 #include "clinic/mmapmodule.c.h"
 
+#ifdef _Py_LEGACY_WIN9X
+extern BOOL legacy_win9x(void);
+
+/* Track in-process file views across interpreters. Keep the lock held
+   through the Win32 calls, and release it before calling Python APIs. */
+static PyMutex legacy_mmap_lock;
+static mmap_object *legacy_mmap_views;
+
+static BOOL
+legacy_mmap_same_file(const mmap_object *a, const mmap_object *b)
+{
+    return a->legacy_has_identity && b->legacy_has_identity &&
+           a->legacy_volume == b->legacy_volume &&
+           a->legacy_index_high == b->legacy_index_high &&
+           a->legacy_index_low == b->legacy_index_low;
+}
+
+static HANDLE
+legacy_mmap_create_mapping(mmap_object *view, HANDLE file, DWORD protect,
+                           DWORD high, DWORD low)
+{
+    BY_HANDLE_FILE_INFORMATION info;
+    if (GetFileInformationByHandle(file, &info)) {
+        view->legacy_volume = info.dwVolumeSerialNumber;
+        view->legacy_index_high = info.nFileIndexHigh;
+        view->legacy_index_low = info.nFileIndexLow;
+        view->legacy_has_identity = info.nFileIndexHigh || info.nFileIndexLow;
+    }
+    ULARGE_INTEGER limit;
+    limit.HighPart = high;
+    limit.LowPart = low;
+    view->legacy_mapping_size = limit.QuadPart;
+    view->legacy_protect = protect;
+    if (view->tagname == NULL && (protect == PAGE_READWRITE || protect == PAGE_READONLY)) {
+        // On 9x, closing and resizing separate native mappings can
+        // invalidate the original file handle. Share compatible mappings.
+        for (mmap_object *other = legacy_mmap_views; other; other = other->legacy_next) {
+            if (other->map_handle == NULL || other->tagname != NULL ||
+                !legacy_mmap_same_file(view, other) ||
+                other->legacy_protect != protect ||
+                other->legacy_mapping_size < limit.QuadPart)
+            {
+                continue;
+            }
+            // Match the access checks of CreateFileMapping before sharing.
+            char unused;
+            DWORD transferred;
+            if (!ReadFile(file, &unused, 0, &transferred, NULL) ||
+                (protect == PAGE_READWRITE &&
+                 !WriteFile(file, &unused, 0, &transferred, NULL)))
+            {
+                return NULL;
+            }
+            HANDLE process = GetCurrentProcess();
+            HANDLE mapping;
+            if (!DuplicateHandle(process, other->map_handle, process, &mapping,
+                                 0, FALSE, DUPLICATE_SAME_ACCESS))
+            {
+                return NULL;
+            }
+            view->legacy_mapping_size = other->legacy_mapping_size;
+            return mapping;
+        }
+    }
+    return CreateFileMappingW(file, NULL, protect, high, low, view->tagname);
+}
+
+static void
+legacy_mmap_untrack(mmap_object *view)
+{
+    for (mmap_object **link = &legacy_mmap_views; *link; link = &(*link)->legacy_next) {
+        if (*link == view) {
+            *link = view->legacy_next;
+            view->legacy_next = NULL;
+            break;
+        }
+    }
+}
+
+static BOOL
+legacy_mmap_resize_allowed(mmap_object *view)
+{
+    for (mmap_object *other = legacy_mmap_views; other; other = other->legacy_next) {
+        if (other != view &&
+            (!view->legacy_has_identity || !other->legacy_has_identity ||
+             legacy_mmap_same_file(view, other)))
+        {
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+#endif
+
+#ifdef MS_WINDOWS
+static void
+mmap_close_handles(char *data, HANDLE map_handle, HANDLE file_handle)
+{
+    if (data != NULL) {
+        UnmapViewOfFile(data);
+    }
+    if (map_handle != NULL) {
+        CloseHandle(map_handle);
+    }
+    if (file_handle != INVALID_HANDLE_VALUE) {
+        CloseHandle(file_handle);
+    }
+}
+
+static void
+mmap_close_windows(mmap_object *self)
+{
+#ifdef _Py_LEGACY_WIN9X
+    BOOL legacy = legacy_win9x();
+    if (legacy) {
+        PyMutex_LockFlags(&legacy_mmap_lock, _Py_LOCK_DONT_DETACH);
+    }
+#endif
+    char *data = self->data;
+    HANDLE map_handle = self->map_handle;
+    HANDLE file_handle = self->file_handle;
+    self->data = NULL;
+    self->map_handle = NULL;
+    self->file_handle = INVALID_HANDLE_VALUE;
+#ifdef _Py_LEGACY_WIN9X
+    if (legacy) {
+        mmap_close_handles(data, map_handle, file_handle);
+        legacy_mmap_untrack(self);
+        PyMutex_Unlock(&legacy_mmap_lock);
+        return;
+    }
+#endif
+    Py_BEGIN_ALLOW_THREADS
+    mmap_close_handles(data, map_handle, file_handle);
+    Py_END_ALLOW_THREADS
+}
+#endif
+
 
 static void
 mmap_object_dealloc(PyObject *op)
@@ -147,14 +298,7 @@ mmap_object_dealloc(PyObject *op)
     PyObject_GC_UnTrack(m_obj);
 
 #ifdef MS_WINDOWS
-    Py_BEGIN_ALLOW_THREADS
-    if (m_obj->data != NULL)
-        UnmapViewOfFile (m_obj->data);
-    if (m_obj->map_handle != NULL)
-        CloseHandle (m_obj->map_handle);
-    if (m_obj->file_handle != INVALID_HANDLE_VALUE)
-        CloseHandle (m_obj->file_handle);
-    Py_END_ALLOW_THREADS
+    mmap_close_windows(m_obj);
     if (m_obj->tagname)
         PyMem_Free(m_obj->tagname);
 #endif /* MS_WINDOWS */
@@ -191,30 +335,7 @@ mmap_mmap_close_impl(mmap_object *self)
         return NULL;
     }
 #ifdef MS_WINDOWS
-    /* For each resource we maintain, we need to check
-       the value is valid, and if so, free the resource
-       and set the member value to an invalid value so
-       the dealloc does not attempt to resource clearing
-       again.
-       TODO - should we check for errors in the close operations???
-    */
-    HANDLE map_handle = self->map_handle;
-    HANDLE file_handle = self->file_handle;
-    char *data = self->data;
-    self->map_handle = NULL;
-    self->file_handle = INVALID_HANDLE_VALUE;
-    self->data = NULL;
-    Py_BEGIN_ALLOW_THREADS
-    if (data != NULL) {
-        UnmapViewOfFile(data);
-    }
-    if (map_handle != NULL) {
-        CloseHandle(map_handle);
-    }
-    if (file_handle != INVALID_HANDLE_VALUE) {
-        CloseHandle(file_handle);
-    }
-    Py_END_ALLOW_THREADS
+    mmap_close_windows(self);
 #endif /* MS_WINDOWS */
 
 #ifdef UNIX
@@ -854,6 +975,16 @@ mmap_mmap_resize_impl(mmap_object *self, Py_ssize_t new_size)
 
     {
 #ifdef MS_WINDOWS
+#ifdef _Py_LEGACY_WIN9X
+        BOOL legacy = legacy_win9x() && self->file_handle != INVALID_HANDLE_VALUE;
+        if (legacy) {
+            PyMutex_LockFlags(&legacy_mmap_lock, _Py_LOCK_DONT_DETACH);
+            if (!legacy_mmap_resize_allowed(self)) {
+                PyMutex_Unlock(&legacy_mmap_lock);
+                return PyErr_SetFromWindowsErr(ERROR_USER_MAPPED_FILE);
+            }
+        }
+#endif
         DWORD error = 0, file_resize_error = 0;
         char* old_data = self->data;
         LARGE_INTEGER offset, max_size;
@@ -866,8 +997,8 @@ mmap_mmap_resize_impl(mmap_object *self, Py_ssize_t new_size)
             self->map_handle = OpenFileMappingW(FILE_MAP_WRITE, FALSE,
                                     self->tagname);
             if (self->map_handle) {
-                PyErr_SetFromWindowsErr(ERROR_USER_MAPPED_FILE);
-                return NULL;
+                error = ERROR_USER_MAPPED_FILE;
+                goto resize_failed;
             }
         } else {
             self->map_handle = NULL;
@@ -876,7 +1007,8 @@ mmap_mmap_resize_impl(mmap_object *self, Py_ssize_t new_size)
         /* if it's not the paging file, unmap the view and resize the file */
         if (self->file_handle != INVALID_HANDLE_VALUE) {
             if (!UnmapViewOfFile(self->data)) {
-                return PyErr_SetFromWindowsErr(GetLastError());
+                error = GetLastError();
+                goto resize_failed;
             };
             self->data = NULL;
             /* resize the file */
@@ -926,6 +1058,11 @@ mmap_mmap_resize_impl(mmap_object *self, Py_ssize_t new_size)
                     }
                 }
                 self->size = new_size;
+#ifdef _Py_LEGACY_WIN9X
+                if (legacy) {
+                    self->legacy_mapping_size = (ULONGLONG)max_size.QuadPart;
+                }
+#endif
             }
             else {
                 error = GetLastError();
@@ -934,19 +1071,32 @@ mmap_mmap_resize_impl(mmap_object *self, Py_ssize_t new_size)
             }
         }
 
-        if (error) {
-            return PyErr_SetFromWindowsErr(error);
-        }
         /* It's possible for a resize to fail, typically because another mapping
         is still held against the same underlying file. Even if nothing has
         failed -- ie we're still returning a valid file mapping -- raise the
         error as an exception as the resize won't have happened
         */
-        if (file_resize_error) {
-            PyErr_SetFromWindowsErr(file_resize_error);
-            return NULL;
+        if (error || file_resize_error) {
+            error = error ? error : file_resize_error;
+            goto resize_failed;
         }
+#ifdef _Py_LEGACY_WIN9X
+        if (legacy) {
+            PyMutex_Unlock(&legacy_mmap_lock);
+        }
+#endif
         Py_RETURN_NONE;
+
+resize_failed:
+#ifdef _Py_LEGACY_WIN9X
+        if (legacy) {
+            if (self->data == NULL) {
+                legacy_mmap_untrack(self);
+            }
+            PyMutex_Unlock(&legacy_mmap_lock);
+        }
+#endif
+        return PyErr_SetFromWindowsErr(error);
 #endif /* MS_WINDOWS */
 
 #ifdef UNIX
@@ -2151,27 +2301,44 @@ new_mmap_object(PyTypeObject *type, PyObject *args, PyObject *kwdict)
     off_lo = (DWORD)(offset & 0xFFFFFFFF);
     /* For files, it would be sufficient to pass 0 as size.
        For anonymous maps, we have to pass the size explicitly. */
-    m_obj->map_handle = CreateFileMappingW(fh,
-                                           NULL,
-                                           flProtect,
-                                           size_hi,
-                                           size_lo,
-                                           m_obj->tagname);
+#ifdef _Py_LEGACY_WIN9X
+    BOOL legacy = legacy_win9x() && fh != INVALID_HANDLE_VALUE;
+    if (legacy) {
+        PyMutex_LockFlags(&legacy_mmap_lock, _Py_LOCK_DONT_DETACH);
+        m_obj->map_handle = legacy_mmap_create_mapping(
+            m_obj, fh, flProtect, size_hi, size_lo);
+    }
+    else
+#endif
+    {
+        m_obj->map_handle = CreateFileMappingW(fh, NULL, flProtect,
+                                               size_hi, size_lo, m_obj->tagname);
+    }
     if (m_obj->map_handle != NULL) {
         m_obj->data = (char *) MapViewOfFile(m_obj->map_handle,
                                              dwDesiredAccess,
                                              off_hi,
                                              off_lo,
                                              m_obj->size);
-        if (m_obj->data != NULL)
-            return (PyObject *)m_obj;
-        else {
+        if (m_obj->data == NULL) {
             dwErr = GetLastError();
             CloseHandle(m_obj->map_handle);
             m_obj->map_handle = NULL;
         }
     } else
         dwErr = GetLastError();
+#ifdef _Py_LEGACY_WIN9X
+    if (legacy) {
+        if (m_obj->data != NULL) {
+            m_obj->legacy_next = legacy_mmap_views;
+            legacy_mmap_views = m_obj;
+        }
+        PyMutex_Unlock(&legacy_mmap_lock);
+    }
+#endif
+    if (m_obj->data != NULL) {
+        return (PyObject *)m_obj;
+    }
     Py_DECREF(m_obj);
     PyErr_SetFromWindowsErr(dwErr);
     return NULL;

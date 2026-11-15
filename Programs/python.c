@@ -2,7 +2,47 @@
 
 #include "Python.h"
 
-#ifdef MS_WINDOWS
+#ifdef _Py_LEGACY_WIN9X
+#include <windows.h>
+
+int
+main(int argc, char **argv)
+{
+    /* The 9x CRT supplies argv in the ANSI code page. Py_BytesMain on
+       Windows normally interprets its input as UTF-8. */
+    wchar_t **wide = calloc((size_t)argc + 1, sizeof(*wide));
+    if (wide == NULL) {
+        fputs("python: could not allocate argument list\n", stderr);
+        return 1;
+    }
+
+    int ret = 1;
+    int i;
+    for (i = 0; i < argc; i++) {
+        int count = MultiByteToWideChar(CP_ACP, 0, argv[i], -1, NULL, 0);
+        if (count == 0) {
+            break;
+        }
+        wide[i] = malloc((size_t)count * sizeof(**wide));
+        if (wide[i] == NULL ||
+            MultiByteToWideChar(CP_ACP, 0, argv[i], -1, wide[i], count) == 0)
+        {
+            break;
+        }
+    }
+    if (i == argc) {
+        ret = Py_Main(argc, wide);
+    }
+    else {
+        fputs("python: could not decode command-line arguments\n", stderr);
+    }
+    for (int j = 0; j < argc; j++) {
+        free(wide[j]);
+    }
+    free(wide);
+    return ret;
+}
+#elif defined(MS_WINDOWS)
 int
 wmain(int argc, wchar_t **argv)
 {

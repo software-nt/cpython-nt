@@ -5,13 +5,15 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <wchar.h>
 #include <windows.h>
+#include <psapi.h>
 #include <shlwapi.h>
 #include <wincrypt.h>
 #include <winternl.h>
 
-typedef NTSTATUS (NTAPI *QueryFileInfo)(HANDLE, PIO_STATUS_BLOCK, void *, ULONG,
+typedef NTSTATUS (NTAPI *FileInfoOp)(HANDLE, PIO_STATUS_BLOCK, void *, ULONG,
                                         FILE_INFORMATION_CLASS);
 typedef ULONG (NTAPI *NtStatusToError)(NTSTATUS);
 
@@ -22,16 +24,103 @@ __declspec(noreturn) void legacy_unavailable(const char *name)
     ExitProcess(78);
 }
 
+BOOL WINAPI
+legacy_K32GetProcessMemoryInfo(HANDLE process, PPROCESS_MEMORY_COUNTERS counters,
+                               DWORD size)
+{
+    typedef BOOL (WINAPI *Query)(HANDLE, PPROCESS_MEMORY_COUNTERS, DWORD);
+    Query query = (Query)GetProcAddress(GetModuleHandleA("kernel32.dll"),
+                                       "K32GetProcessMemoryInfo");
+    if (query) {
+        return query(process, counters, size);
+    }
+
+    char path[MAX_PATH];
+    static const char suffix[] = "\\psapi.dll";
+    UINT length = GetSystemDirectoryA(path, MAX_PATH);
+    if (length == 0 || length > sizeof(path) - sizeof(suffix)) {
+        SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
+        return FALSE;
+    }
+    memcpy(path + length, suffix, sizeof(suffix));
+    HMODULE psapi = LoadLibraryA(path);
+    if (!psapi) {
+        SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
+        return FALSE;
+    }
+
+    query = (Query)GetProcAddress(psapi, "GetProcessMemoryInfo");
+    BOOL ok = query && query(process, counters, size);
+    DWORD error = query ? GetLastError() : ERROR_CALL_NOT_IMPLEMENTED;
+    FreeLibrary(psapi);
+    if (!ok) {
+        SetLastError(error);
+    }
+    return ok;
+}
+
+static CRITICAL_SECTION random_lock;
+static HCRYPTPROV random_provider;
+
+void legacy_random_attach(void)
+{
+    InitializeCriticalSection(&random_lock);
+}
+
+void legacy_random_detach(void)
+{
+    DeleteCriticalSection(&random_lock);
+}
+
+void legacy_random_release(void)
+{
+    EnterCriticalSection(&random_lock);
+    if (random_provider) {
+        CryptReleaseContext(random_provider, 0);
+        random_provider = 0;
+    }
+    LeaveCriticalSection(&random_lock);
+}
+
 LONG WINAPI legacy_BCryptGenRandom(void *algorithm, BYTE *data, ULONG size, ULONG flags)
 {
-    HCRYPTPROV provider;
     if (algorithm != NULL || flags != 2 || (size != 0 && data == NULL))
         return (LONG)0xc000000d;
-    if (!CryptAcquireContextA(&provider, NULL, NULL, PROV_RSA_FULL, CRYPT_VERIFYCONTEXT))
+
+    // Keep the provider loaded across requests. Repeatedly opening it is slow
+    // on NT 4, and the Windows 98 provider can fail to reopen.
+    EnterCriticalSection(&random_lock);
+    if (!random_provider &&
+        !CryptAcquireContextA(&random_provider, NULL, NULL,
+                              PROV_RSA_FULL, CRYPT_VERIFYCONTEXT)) {
+        DWORD error = GetLastError();
+        random_provider = 0;
+        LeaveCriticalSection(&random_lock);
+        SetLastError(error);
         return (LONG)0xc0000001;
-    BOOL ok = CryptGenRandom(provider, size, data);
+    }
+    BOOL ok = TRUE;
+    while (size != 0) {
+        ULONG chunk = size;
+#ifdef _Py_LEGACY_WIN9X
+        /* Large requests are disproportionately slow in the Win95 provider. */
+        if (chunk > 64 * 1024) {
+            chunk = 64 * 1024;
+        }
+#endif
+        ok = CryptGenRandom(random_provider, chunk, data);
+        if (!ok) {
+            break;
+        }
+        data += chunk;
+        size -= chunk;
+    }
     DWORD error = ok ? ERROR_SUCCESS : GetLastError();
-    CryptReleaseContext(provider, 0);
+    if (!ok) {
+        CryptReleaseContext(random_provider, 0);
+        random_provider = 0;
+    }
+    LeaveCriticalSection(&random_lock);
     if (!ok)
         SetLastError(error);
     return ok ? 0 : (LONG)0xc0000001;
@@ -45,6 +134,12 @@ void WINAPI legacy_GetCurrentThreadStackLimits(ULONG_PTR *low, ULONG_PTR *high)
         legacy_unavailable("VirtualQuery(current stack)");
     *low = (ULONG_PTR)info.AllocationBase;
     *high = (ULONG_PTR)tib->StackBase;
+#ifdef _Py_LEGACY_WIN9X
+    /* The Win9x stack may stop growing above its allocation base. */
+    if (*high > 384 * 1024 && *low < *high - 384 * 1024) {
+        *low = *high - 384 * 1024;
+    }
+#endif
 }
 
 BOOL WINAPI legacy_SetThreadStackGuarantee(ULONG *size)
@@ -57,6 +152,156 @@ BOOL WINAPI legacy_SetThreadStackGuarantee(ULONG *size)
 void WINAPI legacy_GetSystemTimePreciseAsFileTime(FILETIME *time)
 {
     GetSystemTimeAsFileTime(time);
+}
+
+UINT WINAPI legacy_GetErrorMode(void)
+{
+    typedef UINT (WINAPI *GetMode)(void);
+    GetMode native = (GetMode)GetProcAddress(
+        GetModuleHandleA("kernel32.dll"), "GetErrorMode");
+    if (native != NULL) {
+        return native();
+    }
+
+    /* SetErrorMode returns the prior flags. Suppress dialogs temporarily
+       while querying the process-wide setting on old systems. */
+    UINT mode = SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX |
+                             SEM_NOOPENFILEERRORBOX);
+    SetErrorMode(mode);
+    return mode;
+}
+
+BOOL WINAPI legacy_GetFileSizeEx(HANDLE file, PLARGE_INTEGER size)
+{
+    DWORD high;
+    SetLastError(ERROR_SUCCESS);
+    DWORD low = GetFileSize(file, &high);
+    if (low == INVALID_FILE_SIZE && GetLastError() != ERROR_SUCCESS) {
+        return FALSE;
+    }
+    size->LowPart = low;
+    size->HighPart = (LONG)high;
+    return TRUE;
+}
+
+BOOL WINAPI legacy_SetFilePointerEx(HANDLE file, LARGE_INTEGER distance,
+                                    PLARGE_INTEGER position, DWORD method)
+{
+    LONG high = distance.HighPart;
+    SetLastError(ERROR_SUCCESS);
+    DWORD low = SetFilePointer(file, (LONG)distance.LowPart, &high, method);
+    if (low == INVALID_SET_FILE_POINTER && GetLastError() != ERROR_SUCCESS) {
+        return FALSE;
+    }
+    if (position != NULL) {
+        position->LowPart = low;
+        position->HighPart = high;
+    }
+    return TRUE;
+}
+
+PVOID WINAPI legacy_AddVectoredExceptionHandler(
+    ULONG first, PVECTORED_EXCEPTION_HANDLER handler)
+{
+    typedef PVOID (WINAPI *AddHandler)(ULONG, PVECTORED_EXCEPTION_HANDLER);
+    AddHandler native = (AddHandler)GetProcAddress(
+        GetModuleHandleA("kernel32.dll"), "AddVectoredExceptionHandler");
+    if (native != NULL) {
+        return native(first, handler);
+    }
+    SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
+    return NULL;
+}
+
+ULONG WINAPI legacy_RemoveVectoredExceptionHandler(PVOID handle)
+{
+    typedef ULONG (WINAPI *RemoveHandler)(PVOID);
+    RemoveHandler native = (RemoveHandler)GetProcAddress(
+        GetModuleHandleA("kernel32.dll"), "RemoveVectoredExceptionHandler");
+    if (native != NULL) {
+        return native(handle);
+    }
+    SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
+    return 0;
+}
+
+DLL_DIRECTORY_COOKIE WINAPI legacy_AddDllDirectory(PCWSTR path)
+{
+    typedef DLL_DIRECTORY_COOKIE (WINAPI *AddDirectory)(PCWSTR);
+    AddDirectory native = (AddDirectory)GetProcAddress(
+        GetModuleHandleA("kernel32.dll"), "AddDllDirectory");
+    if (native != NULL) {
+        return native(path);
+    }
+    SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
+    return NULL;
+}
+
+BOOL WINAPI legacy_RemoveDllDirectory(DLL_DIRECTORY_COOKIE cookie)
+{
+    typedef BOOL (WINAPI *RemoveDirectory)(DLL_DIRECTORY_COOKIE);
+    RemoveDirectory native = (RemoveDirectory)GetProcAddress(
+        GetModuleHandleA("kernel32.dll"), "RemoveDllDirectory");
+    if (native != NULL) {
+        return native(cookie);
+    }
+    SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
+    return FALSE;
+}
+
+BOOL WINAPI legacy_InitializeProcThreadAttributeList(
+    LPPROC_THREAD_ATTRIBUTE_LIST list, DWORD count, DWORD flags, PSIZE_T size)
+{
+    typedef BOOL (WINAPI *Initialize)(LPPROC_THREAD_ATTRIBUTE_LIST, DWORD, DWORD, PSIZE_T);
+    Initialize native = (Initialize)GetProcAddress(
+        GetModuleHandleA("kernel32.dll"), "InitializeProcThreadAttributeList");
+    if (native != NULL) {
+        return native(list, count, flags, size);
+    }
+    SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
+    return FALSE;
+}
+
+BOOL WINAPI legacy_UpdateProcThreadAttribute(
+    LPPROC_THREAD_ATTRIBUTE_LIST list, DWORD flags, DWORD_PTR attribute,
+    PVOID value, SIZE_T size, PVOID previous, PSIZE_T returned_size)
+{
+    typedef BOOL (WINAPI *Update)(LPPROC_THREAD_ATTRIBUTE_LIST, DWORD, DWORD_PTR,
+                                  PVOID, SIZE_T, PVOID, PSIZE_T);
+    Update native = (Update)GetProcAddress(
+        GetModuleHandleA("kernel32.dll"), "UpdateProcThreadAttribute");
+    if (native != NULL) {
+        return native(list, flags, attribute, value, size, previous, returned_size);
+    }
+    SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
+    return FALSE;
+}
+
+void WINAPI legacy_DeleteProcThreadAttributeList(LPPROC_THREAD_ATTRIBUTE_LIST list)
+{
+    typedef VOID (WINAPI *Delete)(LPPROC_THREAD_ATTRIBUTE_LIST);
+    Delete native = (Delete)GetProcAddress(
+        GetModuleHandleA("kernel32.dll"), "DeleteProcThreadAttributeList");
+    if (native != NULL) {
+        native(list);
+    }
+}
+
+DWORD WINAPI legacy_GetActiveProcessorCount(WORD group)
+{
+    typedef DWORD (WINAPI *GetCount)(WORD);
+    GetCount native = (GetCount)GetProcAddress(
+        GetModuleHandleA("kernel32.dll"), "GetActiveProcessorCount");
+    if (native != NULL) {
+        return native(group);
+    }
+    if (group != 0 && group != ALL_PROCESSOR_GROUPS) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    SYSTEM_INFO info;
+    GetSystemInfo(&info);
+    return info.dwNumberOfProcessors;
 }
 
 ULONGLONG WINAPI legacy_GetTickCount64(void)
@@ -141,7 +386,7 @@ BOOL WINAPI legacy_GetFileInformationByHandleEx(HANDLE file, FILE_INFO_BY_HANDLE
                                                void *buffer, DWORD size)
 {
     HMODULE ntdll = GetModuleHandleA("ntdll.dll");
-    QueryFileInfo query = ntdll ? (QueryFileInfo)GetProcAddress(ntdll, "NtQueryInformationFile") : NULL;
+    FileInfoOp query = ntdll ? (FileInfoOp)GetProcAddress(ntdll, "NtQueryInformationFile") : NULL;
     NtStatusToError convert_error = ntdll ? (NtStatusToError)GetProcAddress(ntdll, "RtlNtStatusToDosError") : NULL;
     IO_STATUS_BLOCK io;
     NTSTATUS status;
@@ -178,9 +423,54 @@ BOOL WINAPI legacy_GetFileInformationByHandleEx(HANDLE file, FILE_INFO_BY_HANDLE
         legacy_unavailable("GetFileInformationByHandleEx (information class)");
     }
     if (!query || !convert_error) {
+#ifdef _Py_LEGACY_WIN9X
+        extern BOOL legacy_file_metadata(HANDLE, FILE_INFO_BY_HANDLE_CLASS, void *, DWORD);
+        return legacy_file_metadata(file, type, buffer, size);
+#else
         legacy_unavailable("NtQueryInformationFile or RtlNtStatusToDosError");
+#endif
     }
     status = query(file, &io, buffer, size, native_type);
+    if (status < 0) {
+        SetLastError(convert_error(status));
+        return FALSE;
+    }
+    return TRUE;
+}
+
+BOOL WINAPI
+legacy_SetFileInformationByHandle(HANDLE file, FILE_INFO_BY_HANDLE_CLASS type,
+                                  void *buffer, DWORD size)
+{
+    typedef BOOL (WINAPI *SetInfo)(HANDLE, FILE_INFO_BY_HANDLE_CLASS, void *, DWORD);
+    SetInfo set_info = (SetInfo)GetProcAddress(GetModuleHandleA("kernel32.dll"),
+                                             "SetFileInformationByHandle");
+    if (set_info) {
+        return set_info(file, type, buffer, size);
+    }
+    if (type != FileBasicInfo) {
+        SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
+        return FALSE;
+    }
+    if (size < sizeof(FILE_BASIC_INFO)) {
+        SetLastError(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+    HMODULE ntdll = GetModuleHandleA("ntdll.dll");
+    FileInfoOp set = ntdll ? (FileInfoOp)GetProcAddress(ntdll, "NtSetInformationFile") : NULL;
+    NtStatusToError convert_error = ntdll ? (NtStatusToError)GetProcAddress(ntdll, "RtlNtStatusToDosError") : NULL;
+    if (!set || !convert_error) {
+        SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
+        return FALSE;
+    }
+
+    const FILE_BASIC_INFO *basic = buffer;
+    FILE_BASIC_INFORMATION native = {
+        basic->CreationTime, basic->LastAccessTime, basic->LastWriteTime,
+        basic->ChangeTime, basic->FileAttributes,
+    };
+    IO_STATUS_BLOCK io;
+    NTSTATUS status = set(file, &io, &native, sizeof(native), FileBasicInformation);
     if (status < 0) {
         SetLastError(convert_error(status));
         return FALSE;
@@ -199,6 +489,244 @@ DWORD WINAPI legacy_GetFinalPathNameByHandleW(HANDLE file, LPWSTR path, DWORD ca
     return 0;
 }
 
+BOOL WINAPI
+legacy_GetVolumePathNameW(LPCWSTR path, LPWSTR volume, DWORD capacity)
+{
+    typedef BOOL (WINAPI *GetVolumePath)(LPCWSTR, LPWSTR, DWORD);
+    GetVolumePath get_path = (GetVolumePath)GetProcAddress(
+        GetModuleHandleA("kernel32.dll"), "GetVolumePathNameW");
+    if (get_path) {
+        return get_path(path, volume, capacity);
+    }
+
+    /* With no volume mount API, a DOS drive or UNC share is the root. */
+    if (wcslen(path) >= MAX_PATH) {
+        SetLastError(ERROR_FILENAME_EXCED_RANGE);
+        return FALSE;
+    }
+    wchar_t absolute[MAX_PATH];
+    const wchar_t *end = PathSkipRootW(path);
+    if (!end) {
+        DWORD length = GetFullPathNameW(path, MAX_PATH, absolute, NULL);
+        if (!length) {
+            return FALSE;
+        }
+        if (length >= MAX_PATH) {
+            SetLastError(ERROR_FILENAME_EXCED_RANGE);
+            return FALSE;
+        }
+        path = absolute;
+        end = PathSkipRootW(path);
+    }
+    if (!end || end == path) {
+        SetLastError(ERROR_INVALID_NAME);
+        return FALSE;
+    }
+    size_t length = (size_t)(end - path);
+    BOOL needs_separator = end[-1] != L'\\';
+    if (length + needs_separator >= capacity) {
+        SetLastError(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+    wmemcpy(volume, path, length);
+    if (needs_separator) {
+        volume[length++] = L'\\';
+    }
+    volume[length] = L'\0';
+    return TRUE;
+}
+
+DWORD WINAPI
+legacy_GetLongPathNameW(LPCWSTR path, LPWSTR buffer, DWORD capacity)
+{
+    typedef DWORD (WINAPI *GetLongPath)(LPCWSTR, LPWSTR, DWORD);
+    GetLongPath get_path = (GetLongPath)GetProcAddress(
+        GetModuleHandleA("kernel32.dll"), "GetLongPathNameW");
+    if (get_path) {
+        DWORD length = get_path(path, buffer, capacity);
+        if (length || GetLastError() != ERROR_CALL_NOT_IMPLEMENTED) {
+            return length;
+        }
+    }
+
+    size_t input_length = wcslen(path);
+    if (!input_length || input_length >= MAX_PATH) {
+        SetLastError(input_length ? ERROR_FILENAME_EXCED_RANGE : ERROR_INVALID_NAME);
+        return 0;
+    }
+    wchar_t search_path[MAX_PATH], long_path[MAX_PATH];
+    wmemcpy(search_path, path, input_length + 1);
+    for (wchar_t *p = search_path; *p; p++) {
+        if (*p == L'/') {
+            *p = L'\\';
+        }
+    }
+    wchar_t *part = PathSkipRootW(search_path);
+    if (!part) {
+        if (search_path[0] == L'\\' && search_path[1] == L'\\') {
+            SetLastError(ERROR_INVALID_NAME);
+            return 0;
+        }
+        part = search_path + (search_path[1] == L':' ? 2 : 0);
+    }
+    size_t length = (size_t)(part - search_path);
+    wmemcpy(long_path, search_path, length);
+    if (GetFileAttributesW(search_path) == INVALID_FILE_ATTRIBUTES) {
+        return 0;
+    }
+    while (*part) {
+        if (*part == L'\\') {
+            if (length == MAX_PATH - 1) {
+                SetLastError(ERROR_FILENAME_EXCED_RANGE);
+                return 0;
+            }
+            long_path[length++] = *part++;
+            continue;
+        }
+        wchar_t *end = wcschr(part, L'\\');
+        if (!end) {
+            end = search_path + input_length;
+        }
+        wchar_t separator = *end;
+        *end = L'\0';
+        const wchar_t *name = part;
+        WIN32_FIND_DATAW data;
+        if (wcscmp(part, L".") && wcscmp(part, L"..")) {
+            HANDLE find = FindFirstFileW(search_path, &data);
+            if (find == INVALID_HANDLE_VALUE) {
+                return 0;
+            }
+            FindClose(find);
+            if (*data.cAlternateFileName &&
+                _wcsicmp(data.cAlternateFileName, part) == 0)
+            {
+                name = data.cFileName;
+            }
+        }
+        size_t part_length = wcslen(name);
+        if (part_length >= MAX_PATH - length) {
+            SetLastError(ERROR_FILENAME_EXCED_RANGE);
+            return 0;
+        }
+        wmemcpy(long_path + length, name, part_length);
+        length += part_length;
+        *end = separator;
+        part = end;
+    }
+    if (capacity <= length) {
+        return (DWORD)length + 1;
+    }
+    long_path[length] = L'\0';
+    wmemcpy(buffer, long_path, length + 1);
+    return (DWORD)length;
+}
+
+HANDLE WINAPI
+legacy_FindFirstVolumeW(LPWSTR volume, DWORD capacity)
+{
+    typedef HANDLE (WINAPI *FindVolume)(LPWSTR, DWORD);
+    FindVolume find = (FindVolume)GetProcAddress(
+        GetModuleHandleA("kernel32.dll"), "FindFirstVolumeW");
+    if (find) {
+        return find(volume, capacity);
+    }
+    SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
+    return INVALID_HANDLE_VALUE;
+}
+
+BOOL WINAPI
+legacy_FindNextVolumeW(HANDLE search, LPWSTR volume, DWORD capacity)
+{
+    typedef BOOL (WINAPI *FindVolume)(HANDLE, LPWSTR, DWORD);
+    FindVolume find = (FindVolume)GetProcAddress(
+        GetModuleHandleA("kernel32.dll"), "FindNextVolumeW");
+    if (find) {
+        return find(search, volume, capacity);
+    }
+    SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
+    return FALSE;
+}
+
+BOOL WINAPI
+legacy_FindVolumeClose(HANDLE search)
+{
+    typedef BOOL (WINAPI *CloseSearch)(HANDLE);
+    CloseSearch finish = (CloseSearch)GetProcAddress(
+        GetModuleHandleA("kernel32.dll"), "FindVolumeClose");
+    if (finish) {
+        return finish(search);
+    }
+    SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
+    return FALSE;
+}
+
+BOOL WINAPI
+legacy_GetVolumePathNamesForVolumeNameW(LPCWSTR volume, LPWSTR paths,
+                                       DWORD capacity, LPDWORD needed)
+{
+    typedef BOOL (WINAPI *GetPaths)(LPCWSTR, LPWSTR, DWORD, LPDWORD);
+    GetPaths get_paths = (GetPaths)GetProcAddress(
+        GetModuleHandleA("kernel32.dll"), "GetVolumePathNamesForVolumeNameW");
+    if (get_paths) {
+        return get_paths(volume, paths, capacity, needed);
+    }
+    SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
+    return FALSE;
+}
+
+HRESULT WINAPI
+legacy_CopyFile2(LPCWSTR source, LPCWSTR target,
+                 COPYFILE2_EXTENDED_PARAMETERS *parameters)
+{
+    typedef HRESULT (WINAPI *Copy2)(LPCWSTR, LPCWSTR,
+                                    COPYFILE2_EXTENDED_PARAMETERS *);
+    typedef BOOL (WINAPI *CopyEx)(LPCWSTR, LPCWSTR, LPPROGRESS_ROUTINE,
+                                 void *, BOOL *, DWORD);
+    HMODULE kernel32 = GetModuleHandleA("kernel32.dll");
+    Copy2 copy2 = (Copy2)GetProcAddress(kernel32, "CopyFile2");
+    if (copy2) {
+        return copy2(source, target, parameters);
+    }
+
+    DWORD flags = parameters ? parameters->dwCopyFlags : 0;
+    DWORD version = GetVersion();
+    if (LOBYTE(LOWORD(version)) < 6) {
+        /* Native file symlinks were introduced with Vista. */
+        flags &= ~COPY_FILE_COPY_SYMLINK;
+    }
+#ifdef _Py_LEGACY_WIN9X
+    extern BOOL legacy_win9x(void);
+    extern BOOL legacy_copyfile_a(LPCWSTR, LPCWSTR, BOOL);
+    if (legacy_win9x()) {
+        flags &= ~COPY_FILE_ALLOW_DECRYPTED_DESTINATION;
+        if (flags & ~COPY_FILE_FAIL_IF_EXISTS) {
+            return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
+        }
+        BOOL ok = legacy_copyfile_a(source, target, flags & COPY_FILE_FAIL_IF_EXISTS);
+        return ok ? S_OK : HRESULT_FROM_WIN32(GetLastError());
+    }
+#endif
+    if (LOBYTE(LOWORD(version)) < 5 || LOWORD(version) == MAKEWORD(5, 0)) {
+        flags &= ~COPY_FILE_ALLOW_DECRYPTED_DESTINATION;
+    }
+    CopyEx copy_ex = (CopyEx)GetProcAddress(kernel32, "CopyFileExW");
+    if (!copy_ex) {
+        return HRESULT_FROM_WIN32(ERROR_CALL_NOT_IMPLEMENTED);
+    }
+    BOOL ok = copy_ex(source, target, NULL, NULL, NULL, flags);
+    return ok ? S_OK : HRESULT_FROM_WIN32(GetLastError());
+}
+
+LSTATUS WINAPI
+legacy_RegDeleteKeyExW(HKEY key, LPCWSTR sub_key, REGSAM access, DWORD reserved)
+{
+    typedef LSTATUS (WINAPI *DeleteKeyEx)(HKEY, LPCWSTR, REGSAM, DWORD);
+    HMODULE advapi = GetModuleHandleA("advapi32.dll");
+    DeleteKeyEx delete_key = (DeleteKeyEx)GetProcAddress(advapi, "RegDeleteKeyExW");
+    return delete_key ? delete_key(key, sub_key, access, reserved)
+                      : ERROR_CALL_NOT_IMPLEMENTED;
+}
+
 int WINAPI legacy_CompareStringOrdinal(LPCWSTR left, int left_length,
                                       LPCWSTR right, int right_length, BOOL ignore_case)
 {
@@ -209,6 +737,72 @@ int WINAPI legacy_CompareStringOrdinal(LPCWSTR left, int left_length,
         return compare(left, left_length, right, right_length, ignore_case);
     return CompareStringW(LOCALE_SYSTEM_DEFAULT, ignore_case ? NORM_IGNORECASE : 0,
                           left, left_length, right, right_length);
+}
+
+BOOL WINAPI
+legacy_CreateHardLinkW(LPCWSTR link, LPCWSTR target, LPSECURITY_ATTRIBUTES security)
+{
+    typedef BOOL (WINAPI *CreateLink)(LPCWSTR, LPCWSTR, LPSECURITY_ATTRIBUTES);
+    typedef BOOLEAN (NTAPI *GetNtPath)(PCWSTR, PUNICODE_STRING, PCWSTR *, void *);
+    typedef void (NTAPI *FreeNtPath)(PUNICODE_STRING);
+    HMODULE kernel32 = GetModuleHandleA("kernel32.dll");
+    CreateLink create_link = (CreateLink)GetProcAddress(kernel32, "CreateHardLinkW");
+    if (create_link) {
+        return create_link(link, target, security);
+    }
+    HMODULE ntdll = GetModuleHandleA("ntdll.dll");
+    if (!ntdll) {
+        SetLastError(ERROR_NOT_SUPPORTED);
+        return FALSE;
+    }
+    FileInfoOp set = (FileInfoOp)GetProcAddress(ntdll, "NtSetInformationFile");
+    NtStatusToError convert_error = (NtStatusToError)GetProcAddress(ntdll, "RtlNtStatusToDosError");
+    GetNtPath get_path = (GetNtPath)GetProcAddress(ntdll, "RtlDosPathNameToNtPathName_U");
+    FreeNtPath free_path = (FreeNtPath)GetProcAddress(ntdll, "RtlFreeUnicodeString");
+    if (!set || !convert_error || !get_path || !free_path) {
+        SetLastError(ERROR_NOT_SUPPORTED);
+        return FALSE;
+    }
+    if (security) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+
+    UNICODE_STRING path;
+    if (!get_path(link, &path, NULL, NULL)) {
+        SetLastError(ERROR_PATH_NOT_FOUND);
+        return FALSE;
+    }
+    ULONG size = sizeof(FILE_LINK_INFORMATION) + path.Length;
+    FILE_LINK_INFORMATION *info = calloc(1, size);
+    if (info) {
+        info->FileNameLength = path.Length;
+        memcpy(info->FileName, path.Buffer, path.Length);
+    }
+    free_path(&path);
+    if (!info) {
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+
+    HANDLE file = CreateFileW(target, 0,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                              NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) {
+        DWORD error = GetLastError();
+        free(info);
+        SetLastError(error);
+        return FALSE;
+    }
+    IO_STATUS_BLOCK io;
+    NTSTATUS status = set(file, &io, info, size, FileLinkInformation);
+    CloseHandle(file);
+    free(info);
+    if (status < 0) {
+        SetLastError(convert_error(status));
+        return FALSE;
+    }
+    return TRUE;
 }
 
 BOOLEAN WINAPI legacy_CreateSymbolicLinkW(LPCWSTR link, LPCWSTR target, DWORD flags)
@@ -325,7 +919,18 @@ HANDLE WINAPI legacy_CreateWaitableTimerExW(LPSECURITY_ATTRIBUTES security,
         SetLastError(ERROR_INVALID_PARAMETER);
         return NULL;
     }
+#ifdef _Py_LEGACY_WIN9X
+    typedef HANDLE (WINAPI *CreateTimer)(LPSECURITY_ATTRIBUTES, BOOL, LPCWSTR);
+    CreateTimer create = (CreateTimer)GetProcAddress(GetModuleHandleA("kernel32.dll"),
+                                                     "CreateWaitableTimerW");
+    if (create == NULL) {
+        SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
+        return NULL;
+    }
+    return create(security, !!(flags & CREATE_WAITABLE_TIMER_MANUAL_RESET), name);
+#else
     return CreateWaitableTimerW(security, !!(flags & CREATE_WAITABLE_TIMER_MANUAL_RESET), name);
+#endif
 }
 
 BOOL WINAPI legacy_SetWaitableTimerEx(HANDLE timer, const LARGE_INTEGER *due,
@@ -336,7 +941,19 @@ BOOL WINAPI legacy_SetWaitableTimerEx(HANDLE timer, const LARGE_INTEGER *due,
         SetLastError(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
+#ifdef _Py_LEGACY_WIN9X
+    typedef BOOL (WINAPI *SetTimer)(HANDLE, const LARGE_INTEGER *, LONG,
+                                   PTIMERAPCROUTINE, void *, BOOL);
+    SetTimer set = (SetTimer)GetProcAddress(GetModuleHandleA("kernel32.dll"),
+                                            "SetWaitableTimer");
+    if (set == NULL) {
+        SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
+        return FALSE;
+    }
+    return set(timer, due, period, callback, context, FALSE);
+#else
     return SetWaitableTimer(timer, due, period, callback, context, FALSE);
+#endif
 }
 
 int WINAPI legacy_LCMapStringEx(LPCWSTR locale, DWORD flags, LPCWSTR source,
@@ -355,6 +972,33 @@ int WINAPI legacy_LCMapStringEx(LPCWSTR locale, DWORD flags, LPCWSTR source,
     if (length == 0 && GetLastError() == ERROR_INVALID_PARAMETER)
         length = LCMapStringW(MAKELCID(MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US), SORT_DEFAULT),
                               flags, source, source_length, destination, capacity);
+#ifdef _Py_LEGACY_WIN9X
+    if (length == 0 && (GetLastError() == ERROR_CALL_NOT_IMPLEMENTED ||
+                        GetLastError() == ERROR_INVALID_PARAMETER)) {
+        extern unsigned int _PyUnicode_ToLowercase(unsigned int);
+        extern unsigned int _PyUnicode_ToUppercase(unsigned int);
+        if (source_length == -1) {
+            source_length = (int)wcslen(source) + 1;
+        }
+        if (source_length <= 0 || capacity < 0) {
+            SetLastError(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        if (capacity == 0) {
+            return source_length;
+        }
+        if (capacity < source_length) {
+            SetLastError(ERROR_INSUFFICIENT_BUFFER);
+            return 0;
+        }
+        for (int i = 0; i < source_length; i++) {
+            destination[i] = (wchar_t)(flags == LCMAP_LOWERCASE
+                ? _PyUnicode_ToLowercase(source[i])
+                : _PyUnicode_ToUppercase(source[i]));
+        }
+        return source_length;
+    }
+#endif
     return length;
 }
 
@@ -376,6 +1020,13 @@ HRESULT WINAPI legacy_PathCchCombineEx(wchar_t *out, size_t capacity,
     size_t length;
     if (out == NULL || capacity == 0 || (dir == NULL && part == NULL) || flags > 1)
         return E_INVALIDARG;
+#ifdef _Py_LEGACY_WIN9X
+    extern BOOL legacy_win9x(void);
+    extern HRESULT legacy_combine_path(wchar_t *, size_t, const wchar_t *, const wchar_t *);
+    if (legacy_win9x()) {
+        return legacy_combine_path(out, capacity, dir, part);
+    }
+#endif
     if (dir_length >= MAX_PATH || part_length >= MAX_PATH ||
         dir_length + part_length + 2 > MAX_PATH)
         return HRESULT_FROM_WIN32(ERROR_FILENAME_EXCED_RANGE);

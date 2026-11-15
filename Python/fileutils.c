@@ -1984,10 +1984,13 @@ Py_fopen(PyObject *path, const char *mode)
         return NULL;
     }
 
+    // The Windows 9x _wfopen replacement already uses _O_NOINHERIT.
+#ifndef _Py_LEGACY_WIN9X
     if (set_inheritable(fileno(f), 0, 1, NULL) < 0) {
         fclose(f);
         return NULL;
     }
+#endif
     return f;
 }
 
@@ -3082,7 +3085,7 @@ _Py_GetLocaleconvNumeric(struct lconv *lc,
     assert(decimal_point != NULL);
     assert(thousands_sep != NULL);
 
-#ifndef MS_WINDOWS
+#if !defined(MS_WINDOWS) || defined(_Py_LEGACY_WINDOWS)
     int change_locale = 0;
     if ((strlen(lc->decimal_point) > 1 || ((unsigned char)lc->decimal_point[0]) > 127)) {
         change_locale = 1;
@@ -3142,7 +3145,7 @@ _Py_GetLocaleconvNumeric(struct lconv *lc,
     res = 0;
 
 done:
-#ifndef MS_WINDOWS
+#if !defined(MS_WINDOWS) || defined(_Py_LEGACY_WINDOWS)
     if (loc != NULL) {
         setlocale(LC_CTYPE, oldloc);
     }

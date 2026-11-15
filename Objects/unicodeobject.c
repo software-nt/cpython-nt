@@ -7922,6 +7922,50 @@ encode_code_page_flags(UINT code_page, const char *errors)
     }
 }
 
+#ifdef _Py_LEGACY_WINDOWS
+/* Older Windows can reject WC_NO_BEST_FIT_CHARS. Check the reverse conversion
+   in that case so a best-fit mapping still counts as an encoding error. */
+static int
+legacy_encode_code_page(UINT code_page, DWORD flags, const wchar_t *input,
+                        int length, char *output, int capacity,
+                        const char *default_char, BOOL *used_default)
+{
+    int size = WideCharToMultiByte(code_page, flags, input, length,
+                                  output, capacity, default_char, used_default);
+    if (size != 0 || flags != WC_NO_BEST_FIT_CHARS ||
+        GetLastError() != ERROR_INVALID_FLAGS)
+    {
+        return size;
+    }
+
+    size = WideCharToMultiByte(code_page, 0, input, length, output, capacity,
+                              default_char, used_default);
+    if (size == 0 || output == NULL || *used_default) {
+        return size;
+    }
+
+    wchar_t local[128];
+    wchar_t *decoded = local;
+    if (length > (int)Py_ARRAY_LENGTH(local)) {
+        decoded = PyMem_RawMalloc((size_t)length * sizeof(*decoded));
+        if (decoded == NULL) {
+            SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+            return 0;
+        }
+    }
+    int count = MultiByteToWideChar(code_page, 0, output, size, decoded, length);
+    *used_default = count != length ||
+        memcmp(decoded, input, (size_t)length * sizeof(*decoded)) != 0;
+    if (decoded != local) {
+        PyMem_RawFree(decoded);
+    }
+    return size;
+}
+#  define encode_code_page_bytes legacy_encode_code_page
+#else
+#  define encode_code_page_bytes WideCharToMultiByte
+#endif
+
 /*
  * Encode a Unicode string to a Windows code page into a byte string in strict
  * mode.
@@ -7941,6 +7985,7 @@ encode_code_page_strict(UINT code_page, PyBytesWriter **writer,
     Py_ssize_t size;
     const DWORD flags = encode_code_page_flags(code_page, NULL);
     char *out;
+    Py_ssize_t written = 0;
     /* Create a substring so that we can get the UTF-16 representation
        of just the slice under consideration. */
     PyObject *substring;
@@ -7964,7 +8009,7 @@ encode_code_page_strict(UINT code_page, PyBytesWriter **writer,
     assert(size <= INT_MAX);
 
     /* First get the size of the result */
-    outsize = WideCharToMultiByte(code_page, flags,
+    outsize = encode_code_page_bytes(code_page, flags,
                                   p, (int)size,
                                   NULL, 0,
                                   NULL, pusedDefaultChar);
@@ -7986,21 +8031,25 @@ encode_code_page_strict(UINT code_page, PyBytesWriter **writer,
     }
     else {
         /* Extend string object */
-        Py_ssize_t n = PyBytesWriter_GetSize(*writer);
+        written = PyBytesWriter_GetSize(*writer);
         if (PyBytesWriter_Grow(*writer, outsize) < 0) {
             goto done;
         }
-        out = (char*)PyBytesWriter_GetData(*writer) + n;
+        out = (char*)PyBytesWriter_GetData(*writer) + written;
     }
 
     /* Do the conversion */
-    outsize = WideCharToMultiByte(code_page, flags,
+    outsize = encode_code_page_bytes(code_page, flags,
                                   p, (int)size,
                                   out, outsize,
                                   NULL, pusedDefaultChar);
     if (outsize <= 0)
         goto error;
     if (pusedDefaultChar && *pusedDefaultChar) {
+        // The error handler will replace this entire chunk.
+        if (PyBytesWriter_Resize(*writer, written) < 0) {
+            goto done;
+        }
         ret = -2;
         goto done;
     }
@@ -8112,7 +8161,7 @@ encode_code_page_errors(UINT code_page, PyBytesWriter **writer,
             charsize = 2;
         }
 
-        outsize = WideCharToMultiByte(code_page, flags,
+        outsize = encode_code_page_bytes(code_page, flags,
                                       chars, charsize,
                                       buffer, Py_ARRAY_LENGTH(buffer),
                                       NULL, pusedDefaultChar);
@@ -8267,6 +8316,7 @@ PyUnicode_AsMBCSString(PyObject *unicode)
     return PyUnicode_EncodeCodePage(CP_ACP, unicode, NULL);
 }
 
+#undef encode_code_page_bytes
 #undef NEED_RETRY
 
 #endif /* MS_WINDOWS */

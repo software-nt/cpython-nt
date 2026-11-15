@@ -40,7 +40,7 @@ class Queue(object):
         self._reader, self._writer = connection.Pipe(duplex=False)
         self._rlock = ctx.Lock()
         self._opid = os.getpid()
-        if sys.platform == 'win32':
+        if sys.platform == 'win32' and not connection._win9x:
             self._wlock = None
         else:
             self._wlock = ctx.Lock()
@@ -235,7 +235,7 @@ class Queue(object):
         nwait = notempty.wait
         bpopleft = buffer.popleft
         sentinel = _sentinel
-        if sys.platform != 'win32':
+        if writelock is not None:
             wacquire = writelock.acquire
             wrelease = writelock.release
         else:
@@ -360,7 +360,7 @@ class SimpleQueue(object):
         self._reader, self._writer = connection.Pipe(duplex=False)
         self._rlock = ctx.Lock()
         self._poll = self._reader.poll
-        if sys.platform == 'win32':
+        if sys.platform == 'win32' and not connection._win9x:
             self._wlock = None
         else:
             self._wlock = ctx.Lock()

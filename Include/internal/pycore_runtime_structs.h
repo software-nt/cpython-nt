@@ -82,6 +82,9 @@ typedef struct {
 struct _Py_time_runtime_state {
 #if defined(MS_WINDOWS) || defined(__APPLE__)
     _PyTimeFraction base;
+#ifdef _Py_LEGACY_WINDOWS
+    double tick_clock_resolution;  /* Zero when using the performance counter. */
+#endif
 #else
     char _unused;
 #endif

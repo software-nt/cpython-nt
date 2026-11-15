@@ -550,7 +550,7 @@ class SSLContext(_SSLContext):
                             self.load_verify_locations(cadata=cert)
                         except SSLError as exc:
                             warnings.warn(f"Bad certificate in Windows certificate store: {exc!s}")
-        except PermissionError:
+        except (PermissionError, NotImplementedError):
             warnings.warn("unable to enumerate Windows certificate store")
 
     def load_default_certs(self, purpose=Purpose.SERVER_AUTH):

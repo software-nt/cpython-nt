@@ -10,6 +10,10 @@ extern "C" {
 
 #ifdef MS_WINDOWS
 
+#ifdef _Py_LEGACY_WIN9X
+PyAPI_FUNC(HMODULE) _Py_LegacyLoadLibraryA(const wchar_t *path, DWORD flags);
+#endif
+
 #if !defined(NTDDI_WIN10_NI) || !(NTDDI_VERSION >= NTDDI_WIN10_NI)
 typedef struct _FILE_STAT_BASIC_INFORMATION {
     LARGE_INTEGER FileId;
