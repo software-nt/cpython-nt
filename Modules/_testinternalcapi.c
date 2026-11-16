@@ -3342,10 +3342,10 @@ test_threadstate_set_stack_protection(PyObject *self, PyObject *Py_UNUSED(args))
     void *start = (void*)(_Py_get_machine_stack_pointer() - size);
     check_threadstate_set_stack_protection(tstate, start, size);
 
-    // Test a larger size
+    // Keep the base when testing a larger size. Subtracting that size from
+    // the stack pointer could wrap on targets with low stack addresses.
     size = 7654321;
     assert(size > _PyOS_MIN_STACK_SIZE);
-    start = (void*)(_Py_get_machine_stack_pointer() - size);
     check_threadstate_set_stack_protection(tstate, start, size);
 
     // Test invalid size (too small)

@@ -127,6 +127,15 @@ PyAPI_FUNC(int) _PyTime_ObjectToTimespec(
     long *nsec,
     _PyTime_round_t);
 
+#ifdef MS_WINDOWS
+// Convert a Windows file timestamp independently of the CRT's time_t.
+extern int _PyTime_ObjectToTimespec64(
+    PyObject *obj,
+    int64_t *sec,
+    long *nsec,
+    _PyTime_round_t);
+#endif
+
 
 // Create a timestamp from a number of seconds.
 // Export for '_socket' shared extension.

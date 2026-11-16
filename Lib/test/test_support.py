@@ -182,18 +182,23 @@ class TestSupport(unittest.TestCase):
 
     def test_forget(self):
         mod_filename = TESTFN + '.py'
+        legacy_pyc = mod_filename + 'c'
+        self.addCleanup(os_helper.unlink, legacy_pyc)
         with open(mod_filename, 'w', encoding="utf-8") as f:
             print('foo = 1', file=f)
-        sys.path.insert(0, os.curdir)
-        importlib.invalidate_caches()
         try:
-            mod = __import__(TESTFN)
-            self.assertIn(TESTFN, sys.modules)
+            with import_helper.DirsOnSysPath(mod_filename):
+                sys.path.insert(0, os.curdir)
+                importlib.invalidate_caches()
+                __import__(TESTFN)
+                self.assertIn(TESTFN, sys.modules)
 
-            import_helper.forget(TESTFN)
-            self.assertNotIn(TESTFN, sys.modules)
+                with open(legacy_pyc, 'wb'):
+                    pass
+                import_helper.forget(TESTFN)
+                self.assertNotIn(TESTFN, sys.modules)
+                self.assertFalse(os.path.lexists(legacy_pyc))
         finally:
-            del sys.path[0]
             os_helper.unlink(mod_filename)
             os_helper.rmtree('__pycache__')
 
@@ -576,7 +581,8 @@ class TestSupport(unittest.TestCase):
                               stdout=subprocess.PIPE,
                               stderr=subprocess.DEVNULL,
                               universal_newlines=True,
-                              env=env)
+                              env=env,
+                              close_fds=script_helper.CLOSE_FDS)
         if expected is None:
             expected = args
         self.assertEqual(proc.stdout.rstrip(), repr(expected))
@@ -661,6 +667,7 @@ class TestSupport(unittest.TestCase):
         self.assertEqual(more - start, 1)
 
     @unittest.skipUnless(support.MS_WINDOWS, "test specific to Windows")
+    @unittest.skipIf(os_helper.is_win9x, "requires process handle counts")
     def test_handle_count(self):
         start = os_helper.handle_count()
         handle = _winapi.CreateFile(

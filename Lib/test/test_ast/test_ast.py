@@ -1142,7 +1142,8 @@ class AST_Tests(unittest.TestCase):
     @skip_wasi_stack_overflow()
     @skip_emscripten_stack_overflow()
     def test_ast_recursion_limit(self):
-        crash_depth = 500_000
+        # Use a depth that exceeds Win95's C stack limit without stalling it.
+        crash_depth = 30_000 if os_helper.is_win95 else 500_000
         success_depth = 200
         if _testinternalcapi is not None:
             remaining = _testinternalcapi.get_c_recursion_remaining()

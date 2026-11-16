@@ -24,9 +24,12 @@ class UtilTest(unittest.TestCase):
         import ctypes
         PROCESS_DPI_UNAWARE = 0
         util.fix_win_hidpi()
+        try:
+            get_awareness = ctypes.OleDLL('shcore').GetProcessDpiAwareness
+        except (AttributeError, FileNotFoundError):
+            self.skipTest('requires Windows DPI awareness APIs')
         awareness = ctypes.c_int()
-        ctypes.OleDLL('shcore').GetProcessDpiAwareness(
-                None, ctypes.byref(awareness))
+        get_awareness(None, ctypes.byref(awareness))
         self.assertNotEqual(awareness.value, PROCESS_DPI_UNAWARE)
 
 

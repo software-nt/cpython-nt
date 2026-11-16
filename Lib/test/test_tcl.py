@@ -8,6 +8,7 @@ from test.support import import_helper
 from test.support import os_helper
 from test.support import threading_helper
 from test.support.isolation import runInSubprocess
+from test.support.script_helper import CLOSE_FDS
 
 # Skip this test if the _tkinter module wasn't built.
 _tkinter = import_helper.import_module('_tkinter')
@@ -283,6 +284,28 @@ class TclTest(unittest.TestCase):
         self.assertEqual(tcl.eval('set b'),'2')
         self.assertEqual(tcl.eval('set c'),'3')
 
+    def test_open_nonascii_filename(self):
+        suffixes = [suffix for suffix in (os_helper.FS_NONASCII, '\u30dd') if suffix]
+        if sys.platform == "win32":
+            # The cases exercise filenames representable by Windows ANSI APIs.
+            suffixes = [suffix for suffix in suffixes
+                        if suffix.encode('mbcs', 'replace').decode('mbcs') == suffix]
+        if not suffixes:
+            self.skipTest('no non-ASCII filename for the native encoding')
+
+        for suffix in suffixes:
+            with self.subTest(suffix=suffix):
+                filename = os_helper.TESTFN_ASCII + suffix
+                self.addCleanup(os_helper.unlink, filename)
+                with open(filename, 'w', encoding='ascii') as stream:
+                    stream.write('non-ASCII filename')
+                channel = self.interp.call('open', filename, 'r')
+                try:
+                    self.assertEqual(self.interp.call('read', channel),
+                                     'non-ASCII filename')
+                finally:
+                    self.interp.call('close', channel)
+
     def test_evalfile_null_in_result(self):
         tcl = self.interp
         filename = os_helper.TESTFN_ASCII
@@ -347,16 +370,19 @@ class TclTest(unittest.TestCase):
         fullname = os.path.abspath(sys.executable)
         if fullname[1] != ':':
             raise unittest.SkipTest('Absolute path should have drive part')
-        unc_name = r'\\%s\%s$\%s' % (os.environ['COMPUTERNAME'],
-                                    fullname[0],
-                                    fullname[3:])
+        host = os.environ.get('COMPUTERNAME')
+        if not host:
+            socket = import_helper.import_module('socket')
+            host = socket.gethostname()
+        unc_name = r'\\%s\%s$\%s' % (host, fullname[0], fullname[3:])
         if not os.path.exists(unc_name):
             raise unittest.SkipTest('Cannot connect to UNC Path')
 
         with os_helper.EnvironmentVarGuard() as env:
             env.unset("TCL_LIBRARY")
             stdout = subprocess.check_output(
-                    [unc_name, '-c', 'import tkinter; print(tkinter)'])
+                    [unc_name, '-c', 'import tkinter; print(tkinter)'],
+                    close_fds=CLOSE_FDS)
 
         self.assertIn(b'tkinter', stdout)
 

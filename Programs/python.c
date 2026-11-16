@@ -5,8 +5,8 @@
 #ifdef _Py_LEGACY_WIN9X
 #include <windows.h>
 
-int
-main(int argc, char **argv)
+static int
+main_from_ansi(int argc, char **argv)
 {
     /* The 9x CRT supplies argv in the ANSI code page. Py_BytesMain on
        Windows normally interprets its input as UTF-8. */
@@ -42,6 +42,19 @@ main(int argc, char **argv)
     free(wide);
     return ret;
 }
+#ifdef _WINDOWS
+int WINAPI
+WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR command, int show)
+{
+    return main_from_ansi(__argc, __argv);
+}
+#else
+int
+main(int argc, char **argv)
+{
+    return main_from_ansi(argc, argv);
+}
+#endif
 #elif defined(MS_WINDOWS)
 int
 wmain(int argc, wchar_t **argv)

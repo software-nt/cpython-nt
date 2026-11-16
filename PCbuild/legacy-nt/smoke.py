@@ -43,6 +43,10 @@ assert msvcrt.getwch() == "\u0141"
 if not faulthandler.is_enabled():
     faulthandler.enable()
     assert faulthandler.is_enabled()
+with tempfile.TemporaryFile() as stream:
+    faulthandler.dump_traceback(file=stream, all_threads=True)
+    stream.seek(0)
+    assert b"Current thread 0x" in stream.read()
     faulthandler.disable()
 
 queue = _queue.SimpleQueue()
@@ -75,6 +79,12 @@ if importlib.util.find_spec("_tkinter") is not None:
         root.update_idletasks()
         assert label.cget("text") == "CPython"
         assert button.cget("text") == "OK"
+        text = tkinter.Text(root)
+        text.insert("1.0", "\u00e9\u03bb\nx")
+        indices = ("1.0", "1.1", "1.2", "2.0", "2.1")
+        assert tuple(map(str, text.search_all("", "1.0", "end"))) == indices
+        matches = text.search_all("", "end", "1.0", backwards=True)
+        assert tuple(map(str, matches)) == indices[::-1]
         style = ttk.Style(root)
         if "winnative" in style.theme_names():
             style.theme_use("winnative")
@@ -384,6 +394,12 @@ if sys.getwindowsversion().platform == 1:
         assert os.path.isdir(directory + "\\")
         assert not os.path.isdir(os.path.join(directory, "missing") + "\\")
         assert not os.path.isdir(os.path.join(directory, "*") + "\\")
+        source = os.path.join(directory, "source")
+        destination = os.path.join(directory, "destination")
+        os.mkdir(source)
+        assert stat.S_ISDIR(os.stat(source + "\\").st_mode)
+        os.rename(source + "\\", destination)
+        os.rmdir(destination)
         if "\xe9".encode("mbcs", "replace").decode("mbcs", "replace") == "\xe9":
             assert "\xe9".encode("mbcs").decode("mbcs") == "\xe9"
             name = "caf\xe9.txt"
@@ -402,6 +418,12 @@ if sys.getwindowsversion().platform == 1:
             assert os.fstat(stream.fileno()).st_size == 6
         assert name in os.listdir(directory)
         assert not os.path.isdir(path + "\\")
+        try:
+            os.stat(path + "\\")
+        except OSError:
+            pass
+        else:
+            raise AssertionError("accepted a directory separator after a file name")
         with open(path, "rb") as stream:
             assert stream.read() == b"legacy"
         assert os.stat(path).st_size == 6
@@ -420,6 +442,13 @@ assert time.strftime("%%%Y\0\U0001f40d %D %e %F %T", date) == (
     "%12345\0\U0001f40d 03/04/45  4 12345-03-04 05:06:07"
 )
 assert time.strftime("%Y", (-1,) + date[1:]) == "-001"
+for date, expected in (
+    ((1, 1, 1, 0, 0, 0, 0, 1, -1), "0001-W01-1 (01)"),
+    ((2016, 1, 1, 0, 0, 0, 4, 1, -1), "2015-W53-5 (15)"),
+    ((2019, 12, 30, 0, 0, 0, 0, 364, -1), "2020-W01-1 (20)"),
+    ((2021, 1, 4, 0, 0, 0, 0, 4, -1), "2021-W01-1 (21)"),
+):
+    assert time.strftime("%G-W%V-%u (%g)", date) == expected, date
 if sys.getwindowsversion().platform == 1:
     for utc in (-1, -15_897_600, -2_147_483_648):
         local = time.localtime(utc)
@@ -448,17 +477,26 @@ with tempfile.TemporaryDirectory() as directory:
         "(ascii(os.environ['LEGACY_TEST']), ascii(sys.argv[1])); "
         "assert os.path.normcase(os.getcwd()) == os.path.normcase(sys.argv[2]), "
         "(os.getcwd(), sys.argv[2]); "
+        "assert os.getppid() == int(sys.argv[3]), (os.getppid(), sys.argv[3]); "
         "sys.stdout.buffer.write(sys.stdin.buffer.read()); "
         "sys.stderr.buffer.write(b'stderr')"
     )
     result = subprocess.run(
-        python + [command, value, directory], cwd=directory,
+        python + [command, value, directory, str(os.getpid())], cwd=directory,
         env={**os.environ, "LEGACY_TEST": value}, input=b"stdin\0",
         capture_output=True, close_fds=False, timeout=10,
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout == b"stdin\0"
     assert result.stderr == b"stderr"
+
+    module_dir = os.path.join(directory, value)
+    os.mkdir(module_dir)
+    with open(os.path.join(module_dir, "legacy_smoke_module.py"), "w", encoding="ascii") as stream:
+        stream.write("raise SystemExit(23)\n")
+    result = subprocess.run([sys.executable, "-E", "-B", "-m", "legacy_smoke_module"],
+                            cwd=module_dir, timeout=10)
+    assert result.returncode == 23, result.returncode
 
 if sys.getwindowsversion().platform == 1:
     try:
@@ -468,7 +506,8 @@ if sys.getwindowsversion().platform == 1:
     else:
         raise AssertionError("accepted a process argument outside the ANSI code page")
 
-if sys.getwindowsversion().major < 6:
+winver = sys.getwindowsversion()
+if winver.platform == 2 and winver.major < 6:
     try:
         subprocess.run(python + ["pass"], capture_output=True, timeout=10)
     except NotImplementedError:
@@ -477,6 +516,32 @@ if sys.getwindowsversion().major < 6:
         raise AssertionError("expected selective handle inheritance to be unavailable")
 else:
     assert subprocess.check_output(python + ["print(42)"], timeout=10).strip() == b"42"
+
+with tempfile.TemporaryDirectory(dir=os.getcwd()) as directory:
+    name = "venv caf\xe9"
+    if name.encode("mbcs", "replace").decode("mbcs") != name:
+        name = "venv folder"
+    environment = os.path.join(directory, name)
+    subprocess.run(
+        [sys.executable, "-E", "-B", "-m", "venv", "--without-pip", environment],
+        check=True, timeout=15,
+    )
+    scripts = os.path.join(environment, "Scripts")
+    encoding = "mbcs" if sys.getwindowsversion().platform == 1 else "utf-8"
+    with open(os.path.join(scripts, "activate.bat"), encoding=encoding) as stream:
+        assert "__VENV_DIR__" not in stream.read()
+    for executable in ("python.exe", "pythonw.exe"):
+        marker = os.path.join(environment, executable + ".txt")
+        command = (
+            "import pyexpat, sys; from pathlib import Path; "
+            "Path(sys.argv[1]).write_text(sys.prefix, encoding='utf-8')"
+        )
+        subprocess.run(
+            [os.path.join(scripts, executable), "-E", "-B", "-c", command, marker],
+            check=True, timeout=15,
+        )
+        with open(marker, encoding="utf-8") as stream:
+            assert os.path.realpath(stream.read()) == os.path.realpath(environment)
 
 print(sys.version)
 print(sys.getwindowsversion())

@@ -162,13 +162,20 @@ class Queue(object):
         # gh-94777: Prevent queue writing to a pipe which is no longer read.
         self._reader.close()
 
+        # The executor has requested termination of all other readers.
+        # Before Windows Vista, let their pipe handles close and unblock the feeder.
+        # Closing the writer from this thread cannot cancel its pending I/O.
+        windows = sys.platform == 'win32'
+        close_after_join = windows and sys.getwindowsversion().major < 6
         # gh-107219: Close the connection writer which can unblock
         # Queue._feed() if it was stuck in send_bytes().
-        if sys.platform == 'win32':
+        if windows and not close_after_join:
             self._writer.close()
 
         self.close()
         self.join_thread()
+        if close_after_join:
+            self._writer.close()
 
     def _start_thread(self):
         debug('Queue._start_thread()')
@@ -364,6 +371,9 @@ class SimpleQueue(object):
             self._wlock = None
         else:
             self._wlock = ctx.Lock()
+        # Named-pipe messages are atomic across processes, but threads
+        # sharing one PipeConnection cannot send concurrently.
+        self._sendlock = self._wlock or threading.Lock()
 
     def close(self):
         self._reader.close()
@@ -378,6 +388,7 @@ class SimpleQueue(object):
 
     def __setstate__(self, state):
         (self._reader, self._writer, self._rlock, self._wlock) = state
+        self._sendlock = self._wlock or threading.Lock()
         self._poll = self._reader.poll
 
     def get(self):
@@ -389,11 +400,7 @@ class SimpleQueue(object):
     def put(self, obj):
         # serialize the data before acquiring the lock
         obj = _ForkingPickler.dumps(obj)
-        if self._wlock is None:
-            # writes to a message oriented win32 pipe are atomic
+        with self._sendlock:
             self._writer.send_bytes(obj)
-        else:
-            with self._wlock:
-                self._writer.send_bytes(obj)
 
     __class_getitem__ = classmethod(types.GenericAlias)

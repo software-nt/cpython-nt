@@ -6,6 +6,7 @@ import tempfile
 import test.support
 import unittest
 import unittest.mock
+import zipfile
 from pathlib import Path
 from test.support import import_helper
 
@@ -51,6 +52,21 @@ class TestPackages(unittest.TestCase):
         with unittest.mock.patch.object(ensurepip, '_WHEEL_PKG_DIR', None):
             with ensurepip._get_pip_whl_path_ctx() as bundled_wheel_path:
                 self.assertEqual(pip_filename, bundled_wheel_path.name)
+
+    def test_selected_wheel_path_in_archive(self):
+        pip_filename = f'pip-{ensurepip._PIP_VERSION}-py3-none-any.whl'
+        with tempfile.TemporaryFile() as archive_file:
+            with zipfile.ZipFile(archive_file, 'w') as archive:
+                archive.writestr(f'ensurepip/_bundled/{pip_filename}', b'wheel')
+            archive_file.seek(0)
+            with zipfile.ZipFile(archive_file) as archive:
+                package = zipfile.Path(archive, 'ensurepip/')
+                with (unittest.mock.patch.object(ensurepip, '_WHEEL_PKG_DIR', None),
+                      unittest.mock.patch.object(ensurepip.resources, 'files',
+                                                 return_value=package)):
+                    with ensurepip._get_pip_whl_path_ctx() as wheel_path:
+                        self.assertEqual(wheel_path.name, pip_filename)
+                        self.assertEqual(wheel_path.read_bytes(), b'wheel')
 
     def test_selected_wheel_path_with_dir(self):
         # Test _get_pip_whl_path_ctx() with a wheel package directory

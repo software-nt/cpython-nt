@@ -26,6 +26,7 @@ from test.test_asyncio import utils as test_utils
 
 
 MACOS = (sys.platform == 'darwin')
+LEGACY_WINDOWS = support.MS_WINDOWS and sys.getwindowsversion()[:2] <= (5, 0)
 BUF_MULTIPLIER = 1024 if not MACOS else 64
 HANDSHAKE_TIMEOUT = support.LONG_TIMEOUT
 
@@ -192,6 +193,14 @@ class TestSSL(test_utils.TestCase):
             await obj.wait_closed()
         except (BrokenPipeError, ConnectionError):
             pass
+
+    async def _run_clients(self, client, address, count):
+        # Old Winsock can refuse connections when the sequential server's
+        # pending connection queue fills. Keep the same total client count.
+        batch_size = 4 if LEGACY_WINDOWS else count
+        for start in range(0, count, batch_size):
+            batch_count = min(batch_size, count - start)
+            await asyncio.gather(*(client(address) for _ in range(batch_count)))
 
     @support.bigmemtest(size=25, memuse=90*2**20, dry_run=False)
     def test_create_server_ssl_1(self, size):
@@ -361,18 +370,11 @@ class TestSSL(test_utils.TestCase):
             nonlocal CNT
             CNT = 0
 
-            async def _gather(*tasks):
-                # trampoline
-                return await asyncio.gather(*tasks)
-
             with self.tcp_server(server,
                                  max_clients=TOTAL_CNT,
                                  backlog=TOTAL_CNT) as srv:
-                tasks = []
-                for _ in range(TOTAL_CNT):
-                    tasks.append(coro(srv.addr))
-
-                self.loop.run_until_complete(_gather(*tasks))
+                self.loop.run_until_complete(
+                    self._run_clients(coro, srv.addr, TOTAL_CNT))
 
             self.assertEqual(CNT, TOTAL_CNT)
 
@@ -1226,18 +1228,11 @@ class TestSSL(test_utils.TestCase):
             nonlocal CNT
             CNT = 0
 
-            async def _gather(*tasks):
-                return await asyncio.gather(*tasks)
-
             with self.tcp_server(server,
                                  max_clients=TOTAL_CNT,
                                  backlog=TOTAL_CNT) as srv:
-                tasks = []
-                for _ in range(TOTAL_CNT):
-                    tasks.append(coro(srv.addr))
-
                 self.loop.run_until_complete(
-                    _gather(*tasks))
+                    self._run_clients(coro, srv.addr, TOTAL_CNT))
 
             self.assertEqual(CNT, TOTAL_CNT)
 
@@ -1749,6 +1744,8 @@ class TestSSL(test_utils.TestCase):
         done = threading.Event()
 
         def server(sock):
+            if LEGACY_WINDOWS:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
             sslctx = self._create_server_ssl_context(
                 test_utils.ONLYCERT,
                 test_utils.ONLYKEY
@@ -1783,7 +1780,14 @@ class TestSSL(test_utils.TestCase):
             try:
                 # Write until the transport cannot pass any more on to the
                 # peer; how much the kernel accepts varies by platform.
-                chunk = bytes(support.SOCK_MAX_SIZE)
+                if LEGACY_WINDOWS:
+                    # Force backpressure before the old guest's peer times out.
+                    tr.get_extra_info('socket').setsockopt(
+                        socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+                    tr.set_write_buffer_limits(high=65536)
+                    chunk = bytes(65536)
+                else:
+                    chunk = bytes(support.SOCK_MAX_SIZE)
                 for _ in range(16):
                     if pr.paused:
                         break

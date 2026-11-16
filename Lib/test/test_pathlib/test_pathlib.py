@@ -38,16 +38,12 @@ except ImportError:
 
 
 def patch_replace(old_test):
-    def new_replace(self, target):
-        raise OSError(errno.EXDEV, "Cross-device link", self, target)
+    def new_replace(source, target):
+        raise OSError(errno.EXDEV, "Cross-device link", source, target)
 
     def new_test(self):
-        old_replace = self.cls.replace
-        self.cls.replace = new_replace
-        try:
+        with mock.patch.object(os, 'replace', new_replace):
             old_test(self)
-        finally:
-            self.cls.replace = old_replace
     return new_test
 
 
@@ -1268,8 +1264,13 @@ class PathTest(PurePathTest):
     @unittest.skipIf(is_wasi, "WASI has no user accounts.")
     def test_expanduser_common(self):
         P = self.cls
-        p = P('~')
-        self.assertEqual(p.expanduser(), P(os.path.expanduser('~')))
+        home = os.path.expanduser('~')
+        if home == '~':
+            self.assertRaises(RuntimeError, P('~').expanduser)
+            self.assertRaises(RuntimeError, P('~/a:b').expanduser)
+        else:
+            self.assertEqual(P('~').expanduser(), P(home))
+            self.assertEqual(P('~/a:b').expanduser(), P(home, './a:b'))
         p = P('foo')
         self.assertEqual(p.expanduser(), p)
         p = P('/~')
@@ -1278,8 +1279,6 @@ class PathTest(PurePathTest):
         self.assertEqual(p.expanduser(), p)
         p = P(P('').absolute().anchor) / '~'
         self.assertEqual(p.expanduser(), p)
-        p = P('~/a:b')
-        self.assertEqual(p.expanduser(), P(os.path.expanduser('~'), './a:b'))
 
     def test_with_segments(self):
         class P(self.cls):
@@ -1293,7 +1292,10 @@ class PathTest(PurePathTest):
         self.assertEqual(42, p.absolute().session_id)
         self.assertEqual(42, p.resolve().session_id)
         if not is_wasi:  # WASI has no user accounts.
-            self.assertEqual(42, p.with_segments('~').expanduser().session_id)
+            with os_helper.EnvironmentVarGuard() as env:
+                if os.name == 'nt':
+                    env['USERPROFILE'] = self.base
+                self.assertEqual(42, p.with_segments('~').expanduser().session_id)
         self.assertEqual(42, (p / 'fileA').rename(p / 'fileB').session_id)
         self.assertEqual(42, (p / 'fileB').replace(p / 'fileA').session_id)
         if self.can_symlink:
@@ -1655,10 +1657,20 @@ class PathTest(PurePathTest):
         self.test_move_file()
 
     def test_move_file_to_file(self):
+        self._test_move_file_to_file(replace_supported=not os_helper.is_win9x)
+
+    def _test_move_file_to_file(self, *, replace_supported=True):
         base = self.cls(self.base)
         source = base / 'fileA'
         source_text = source.read_text()
         target = base / 'dirB' / 'fileB'
+        if not replace_supported:
+            target_text = target.read_text()
+            with self.assertRaises(FileExistsError):
+                source.move(target)
+            self.assertEqual(source.read_text(), source_text)
+            self.assertEqual(target.read_text(), target_text)
+            return
         result = source.move(target)
         self.assertEqual(result, target)
         self.assertFalse(source.exists())
@@ -1667,7 +1679,7 @@ class PathTest(PurePathTest):
 
     @patch_replace
     def test_move_file_to_file_other_fs(self):
-        self.test_move_file_to_file()
+        self._test_move_file_to_file()
 
     def test_move_file_to_dir(self):
         base = self.cls(self.base)
@@ -2186,11 +2198,15 @@ class PathTest(PurePathTest):
 
             self.assertRaises(PermissionError, tmp._delete)
         finally:
-            tmp.chmod(old_dir_mode)
-            child_file_path.chmod(old_child_file_mode)
-            child_dir_path.chmod(old_child_dir_mode)
+            for path, mode in ((tmp, old_dir_mode),
+                               (child_file_path, old_child_file_mode),
+                               (child_dir_path, old_child_dir_mode)):
+                try:
+                    path.chmod(mode)
+                except FileNotFoundError:
+                    pass
 
-    @needs_windows
+    @os_helper.skip_unless_junction
     def test_delete_inner_junction(self):
         import _winapi
         tmp = self.cls(self.base, 'delete')
@@ -2214,7 +2230,7 @@ class PathTest(PurePathTest):
         self.assertTrue(dir3.exists())
         self.assertTrue(file1.exists())
 
-    @needs_windows
+    @os_helper.skip_unless_junction
     def test_delete_outer_junction(self):
         import _winapi
         tmp = self.cls(self.base, 'delete')
@@ -2321,6 +2337,14 @@ class PathTest(PurePathTest):
         self.assertFileNotFound(p.stat)
         # Replacing another (existing) path.
         r = self.parser.join(TESTFN, 'dirB', 'fileB')
+        if os_helper.is_win9x:
+            source = q.read_bytes()
+            target = self.cls(r).read_bytes()
+            with self.assertRaises(FileExistsError):
+                q.replace(r)
+            self.assertEqual(q.read_bytes(), source)
+            self.assertEqual(self.cls(r).read_bytes(), target)
+            return
         replaced_q = q.replace(r)
         self.assertEqual(replaced_q, self.cls(r))
         self.assertEqual(os.stat(r).st_size, size)
@@ -3461,6 +3485,10 @@ class PathTest(PurePathTest):
             # Relative path on current drive
             self.assertEqual(str(P(drive).absolute()), self.base)
             self.assertEqual(str(P(drive + 'foo').absolute()), os.path.join(self.base, 'foo'))
+            with mock.patch("os.path.abspath", return_value=self.base + '\\'):
+                self.assertEqual(str(P(drive).absolute()), self.base)
+                self.assertEqual(str(P(drive + 'foo').absolute()),
+                                 os.path.join(self.base, 'foo'))
 
         with os_helper.subst_drive(self.base) as other_drive:
             # Set the working directory on the substitute drive

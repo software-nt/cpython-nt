@@ -112,6 +112,15 @@ class sigset_t_converter(CConverter):
 #define wakeup _PyRuntime.signals.wakeup
 #define is_tripped _PyRuntime.signals.is_tripped
 
+#ifdef MS_WINDOWS
+typedef int (WSAAPI *WakeupGetSockOpt)(SOCKET, int, int, char *, int *);
+typedef int (WSAAPI *WakeupSocketError)(void);
+#endif
+#ifdef _Py_LEGACY_WIN9X
+typedef int (WSAAPI *WakeupSocketSend)(SOCKET, const char *, int, int);
+static void *wakeup_socket_send;
+#endif
+
 // State shared by all Python interpreters
 typedef struct _signals_runtime_state signal_state_t;
 #define signal_global_state _PyRuntime.signals
@@ -301,7 +310,13 @@ trip_signal(int sig_num)
         unsigned char byte = (unsigned char)sig_num;
 #ifdef MS_WINDOWS
         if (wakeup.use_send) {
+#ifdef _Py_LEGACY_WIN9X
+            WakeupSocketSend send_byte =
+                (WakeupSocketSend)_Py_atomic_load_ptr(&wakeup_socket_send);
+            Py_ssize_t rc = send_byte(fd, (const char *)&byte, 1, 0);
+#else
             Py_ssize_t rc = send(fd, &byte, 1, 0);
+#endif
 
             if (rc < 0) {
                 int last_error = GetLastError();
@@ -442,6 +457,10 @@ signal_raise_signal_impl(PyObject *module, int signalnum)
     Py_END_ALLOW_THREADS
 
     if (err) {
+#ifdef _Py_LEGACY_WINDOWS
+        /* Legacy MSVCRT can reject a signal number without setting errno. */
+        errno = EINVAL;
+#endif
         return PyErr_SetFromErrno(PyExc_OSError);
     }
 
@@ -761,12 +780,35 @@ signal_set_wakeup_fd_impl(PyObject *module, PyObject *fdobj,
             return NULL;
         Py_DECREF(mod);
 
+#ifdef _Py_LEGACY_WIN9X
+        /* Loading Winsock in the Win9x core can crash otherwise socket-free
+           programs when threads are restarted. Resolve the functions here,
+           after _socket initializes Winsock and before the signal can use it. */
+        HMODULE winsock = GetModuleHandleA("WS2_32.DLL");
+        if (!winsock) {
+            return PyErr_SetFromWindowsErr(0);
+        }
+        WakeupSocketSend send_byte =
+            (WakeupSocketSend)GetProcAddress(winsock, "send");
+        WakeupGetSockOpt get_option =
+            (WakeupGetSockOpt)GetProcAddress(winsock, "getsockopt");
+        WakeupSocketError get_error =
+            (WakeupSocketError)GetProcAddress(winsock, "WSAGetLastError");
+        if (!send_byte || !get_option || !get_error) {
+            return PyErr_SetFromWindowsErr(ERROR_PROC_NOT_FOUND);
+        }
+        _Py_atomic_store_ptr(&wakeup_socket_send, (void *)send_byte);
+#else
+        WakeupGetSockOpt get_option = getsockopt;
+        WakeupSocketError get_error = WSAGetLastError;
+#endif
+
         /* test the socket */
-        if (getsockopt(sockfd, SOL_SOCKET, SO_ERROR,
+        if (get_option(sockfd, SOL_SOCKET, SO_ERROR,
                        (char *)&res, &res_size) != 0) {
             int fd, err;
 
-            err = WSAGetLastError();
+            err = get_error();
             if (err != WSAENOTSOCK) {
                 PyErr_SetExcFromWindowsErr(PyExc_OSError, err);
                 return NULL;

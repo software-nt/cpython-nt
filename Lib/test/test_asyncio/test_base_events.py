@@ -1771,7 +1771,8 @@ class BaseEventLoopWithSelectorTests(test_utils.TestCase):
         self.loop._add_reader = mock.Mock()
         self.loop._add_writer = mock.Mock()
 
-        for service, port in ('http', 80), (b'http', 80):
+        # NT 4's default services file includes FTP but omits HTTP.
+        for service, port in ('ftp', 21), (b'ftp', 21):
             coro = self.loop.create_connection(asyncio.Protocol,
                                                '127.0.0.1', service)
 

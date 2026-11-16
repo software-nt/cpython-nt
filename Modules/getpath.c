@@ -732,6 +732,46 @@ decode_to_dict(PyObject *dict, const char *key, const char *s)
 }
 
 /* Add an environment variable to the dict, optionally clearing it afterwards */
+#ifdef _Py_LEGACY_WINDOWS
+/* Old MSVCRT versions can use the OEM code page when constructing a
+   wide environment. Read startup paths from the operating system. */
+static PyObject *
+legacy_getpath_env(const char *key, const wchar_t *wkey)
+{
+#ifdef _Py_LEGACY_WIN9X
+    extern BOOL legacy_win9x(void);
+    if (legacy_win9x()) {
+        DWORD size = GetEnvironmentVariableA(key, NULL, 0);
+        if (!size) {
+            return NULL;
+        }
+        char *buffer = PyMem_RawMalloc(size);
+        if (!buffer) {
+            return NULL;
+        }
+        DWORD length = GetEnvironmentVariableA(key, buffer, size);
+        PyObject *value = length && length < size
+            ? PyUnicode_DecodeMBCS(buffer, length, NULL) : NULL;
+        PyMem_RawFree(buffer);
+        return value;
+    }
+#endif
+    DWORD size = GetEnvironmentVariableW(wkey, NULL, 0);
+    if (!size) {
+        return NULL;
+    }
+    wchar_t *buffer = PyMem_RawMalloc((size_t)size * sizeof(*buffer));
+    if (!buffer) {
+        return NULL;
+    }
+    DWORD length = GetEnvironmentVariableW(wkey, buffer, size);
+    PyObject *value = length && length < size
+        ? PyUnicode_FromWideChar(buffer, length) : NULL;
+    PyMem_RawFree(buffer);
+    return value;
+}
+#endif
+
 static int
 env_to_dict(PyObject *dict, const char *key, int and_clear)
 {
@@ -748,6 +788,12 @@ env_to_dict(PyObject *dict, const char *key, int and_clear)
         *wp++ = *p;
     }
     *wp = L'\0';
+#ifdef _Py_LEGACY_WINDOWS
+    u = legacy_getpath_env(&key[4], wkey);
+    if (!u) {
+        PyErr_Clear();
+    }
+#else
     const wchar_t *v = _wgetenv(wkey);
     if (v) {
         u = PyUnicode_FromWideChar(v, -1);
@@ -755,6 +801,7 @@ env_to_dict(PyObject *dict, const char *key, int and_clear)
             PyErr_Clear();
         }
     }
+#endif
 #else
     const char *v = getenv(&key[4]);
     if (v) {

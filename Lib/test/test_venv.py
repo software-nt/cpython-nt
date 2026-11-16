@@ -13,6 +13,7 @@ import pathlib
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import sysconfig
@@ -25,8 +26,10 @@ from test.support import (captured_stdout, captured_stderr,
                           requires_resource, copy_python_src_ignore)
 from test.support.os_helper import (can_symlink, EnvironmentVarGuard, rmtree,
                                     TESTFN, FakePath)
+from test.support.script_helper import CLOSE_FDS
 import unittest
 import venv
+import zipfile
 from unittest.mock import patch, Mock
 
 try:
@@ -44,11 +47,14 @@ requireVenvCreate = unittest.skipUnless(
 if is_android or is_apple_mobile or is_wasm32:
     raise unittest.SkipTest("venv is not available on this platform")
 
+WIN9X = sys.platform == 'win32' and sys.getwindowsversion().platform == 1
+
 @requires_subprocess()
 def check_output(cmd, encoding=None):
     p = subprocess.Popen(cmd,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
+        close_fds=CLOSE_FDS,
         env={**os.environ, "PYTHONHOME": ""})
     out, err = p.communicate()
     if p.returncode:
@@ -62,6 +68,22 @@ def check_output(cmd, encoding=None):
             err.decode(encoding, 'backslashreplace'),
         )
     return out, err
+
+
+@requires_subprocess()
+def check_batch_output(directory, script):
+    batch = pathlib.Path(directory, 'venvtest.bat')
+    output = batch.with_name('result.txt')
+    batch.write_text('@echo off\n' + script, encoding='mbcs' if WIN9X else 'oem')
+    cmd = [os.environ['COMSPEC']]
+    if WIN9X:
+        cmd.append('/e:4096')
+    # Redirect each observed command inside the batch file. COMMAND.COM
+    # does not reliably pass its inherited Windows handles to a batch file.
+    subprocess.run([*cmd, '/c', batch.name], cwd=directory,
+                   env={**os.environ, 'PYTHONHOME': ''}, check=True, timeout=30)
+    return output.read_bytes()
+
 
 class BaseTest(unittest.TestCase):
     """Base class for venv tests."""
@@ -283,8 +305,27 @@ class BasicTest(BaseTest):
                 self.assertEqual(exe_dir, expected_dir)
 
             fake_context = builder.ensure_directories(fake_env_dir)
-            with patch('venv.subprocess.check_output', pip_cmd_checker):
+            with (patch('venv.subprocess.check_output', pip_cmd_checker),
+                  patch('venv.subprocess.check_call', pip_cmd_checker)):
                 builder.upgrade_dependencies(fake_context)
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows-specific subprocess startup')
+    def test_setup_pip_without_selective_handle_inheritance(self):
+        builder = venv.EnvBuilder()
+        context = builder.ensure_directories(self.env_dir)
+        version = Mock(major=4)
+        with (patch('venv.sys.getwindowsversion', return_value=version),
+              patch('venv.subprocess.check_call') as check_call,
+              patch('venv.subprocess.check_output') as check_output):
+            builder._setup_pip(context)
+        check_output.assert_not_called()
+        check_call.assert_called_once()
+        self.assertEqual(check_call.call_args.args[0], [
+            context.env_exec_cmd, '-m', 'ensurepip', '--upgrade', '--default-pip',
+        ])
+        self.assertNotIn('stderr', check_call.call_args.kwargs)
+        self.assertTrue(check_call.call_args.kwargs.get('close_fds', True))
+        self.assertEqual(check_call.call_args.kwargs['env']['PYTHONSAFEPATH'], '1')
 
     @requireVenvCreate
     def test_prefixes(self):
@@ -308,6 +349,7 @@ class BasicTest(BaseTest):
     # gh-157917: the "\\?\" extended-length prefix must not leak into the prefix
     @requireVenvCreate
     @unittest.skipUnless(os.name == 'nt', 'only relevant on Windows')
+    @unittest.skipIf(WIN9X, 'Win9x has no extended-length path namespace')
     def test_prefixes_extended_length_path(self):
         """
         Test that invoking a venv through a "\\?\" extended-length path does
@@ -358,7 +400,7 @@ class BasicTest(BaseTest):
             with self.subTest(attr):
                 cmd[2] = f'import sys; print(sys.{attr})'
                 out, err = check_output(cmd, encoding='utf-8')
-                self.assertEqual(out.strip(), expected, err)
+                self.assertEqual(pathlib.Path(out.strip()), pathlib.Path(expected), err)
 
     @requireVenvCreate
     def test_version_mismatch_warning(self):
@@ -389,6 +431,7 @@ class BasicTest(BaseTest):
         proc = subprocess.run(
             [envpy, '-c', 'import sys; print("done")'],
             capture_output=True,
+            close_fds=CLOSE_FDS,
             text=True,
             env={**os.environ, "PYTHONHOME": ""}
         )
@@ -421,6 +464,7 @@ class BasicTest(BaseTest):
         proc = subprocess.run(
             [envpy, '-c', 'import sys; print("done")'],
             capture_output=True,
+            close_fds=CLOSE_FDS,
             text=True,
             env={**os.environ, "PYTHONHOME": ""}
         )
@@ -447,6 +491,7 @@ class BasicTest(BaseTest):
         proc = subprocess.run(
             [envpy, '-c', 'import sys; print("done")'],
             capture_output=True,
+            close_fds=CLOSE_FDS,
             text=True,
             env={**os.environ, "PYTHONHOME": ""}
         )
@@ -478,6 +523,7 @@ class BasicTest(BaseTest):
         proc = subprocess.run(
             [envpy, '-c', 'import sys; print("done")'],
             capture_output=True,
+            close_fds=CLOSE_FDS,
             text=True,
             env={**os.environ, "PYTHONHOME": ""}
         )
@@ -507,6 +553,7 @@ class BasicTest(BaseTest):
         proc = subprocess.run(
             [envpy, '-c', 'import sys; print("done")'],
             capture_output=True,
+            close_fds=CLOSE_FDS,
             text=True,
             env={**os.environ, "PYTHONHOME": ""}
         )
@@ -542,6 +589,7 @@ class BasicTest(BaseTest):
         proc = subprocess.run(
             [envpy, '-c', 'import sys; print("done")'],
             capture_output=True,
+            close_fds=CLOSE_FDS,
             text=True,
             env={**os.environ, "PYTHONHOME": ""}
         )
@@ -574,6 +622,7 @@ class BasicTest(BaseTest):
         proc = subprocess.run(
             [envpy, '-c', 'import sys; print("done")'],
             capture_output=True,
+            close_fds=CLOSE_FDS,
             text=True,
             env={**os.environ, "PYTHONHOME": ""}
         )
@@ -642,6 +691,68 @@ class BasicTest(BaseTest):
             fn = os.path.join(d, filename)
             with open(fn, 'wb') as f:
                 f.write(b'Still here?')
+
+    def test_setup_scripts_from_archive(self):
+        builder = venv.EnvBuilder(prompt='archived')
+        context = builder.ensure_directories(self.env_dir)
+        with tempfile.TemporaryFile() as archive_file:
+            with zipfile.ZipFile(archive_file, 'w') as archive:
+                archive.writestr('venv/scripts/common/activate',
+                                 '__VENV_PROMPT__\n')
+            with zipfile.ZipFile(archive_file) as archive:
+                package = zipfile.Path(archive, 'venv/')
+                with patch('importlib.resources.files', return_value=package):
+                    builder.setup_scripts(context)
+        script = pathlib.Path(context.bin_path, 'activate')
+        self.assertEqual(script.read_text(encoding='utf-8'), 'archived\n')
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows-specific launchers')
+    def test_setup_launchers_from_archive(self):
+        builder = venv.EnvBuilder()
+        context = builder.ensure_directories(self.env_dir)
+        exe_stem = pathlib.Path(context.env_exe).stem
+        suffix = 't' if sysconfig.get_config_var('Py_GIL_DISABLED') else ''
+        if exe_stem.lower().endswith('_d'):
+            suffix += '_d'
+        with tempfile.TemporaryFile() as archive_file:
+            with zipfile.ZipFile(archive_file, 'w') as archive:
+                archive.writestr(f'venv/scripts/nt/venvlauncher{suffix}.exe', b'console')
+                archive.writestr(f'venv/scripts/nt/venvwlauncher{suffix}.exe', b'window')
+            with zipfile.ZipFile(archive_file) as archive:
+                package = zipfile.Path(archive, 'venv/')
+                with (patch('importlib.resources.files', return_value=package),
+                      patch('venv.sysconfig.is_python_build', return_value=False)):
+                    builder.setup_python(context)
+        scripts = pathlib.Path(context.bin_path)
+        self.assertEqual((scripts / 'python.exe').read_bytes(), b'console')
+        self.assertEqual((scripts / 'pythonw.exe').read_bytes(), b'window')
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows-specific launchers')
+    def test_setup_launchers_from_readonly_directory(self):
+        builder = venv.EnvBuilder()
+        context = builder.ensure_directories(self.env_dir)
+        suffix = 't' if sysconfig.get_config_var('Py_GIL_DISABLED') else ''
+        if pathlib.Path(context.env_exe).stem.lower().endswith('_d'):
+            suffix += '_d'
+        with tempfile.TemporaryDirectory() as directory:
+            package = pathlib.Path(directory)
+            launchers = package / 'scripts' / 'nt'
+            launchers.mkdir(parents=True)
+            for name in ('venvlauncher', 'venvwlauncher'):
+                launcher = launchers / f'{name}{suffix}.exe'
+                launcher.write_bytes(b'launcher')
+                launcher.chmod(stat.S_IREAD)
+            with (patch('importlib.resources.files', return_value=package),
+                  patch('venv.sysconfig.is_python_build', return_value=False)):
+                builder.setup_python(context)
+
+        scripts = pathlib.Path(context.bin_path)
+        for name in ('python.exe', 'pythonw.exe'):
+            launcher = scripts / name
+            self.assertEqual(launcher.read_bytes(), b'launcher')
+            self.assertTrue(launcher.stat().st_mode & stat.S_IWRITE)
+        builder.clear_directory(self.env_dir)
+        self.assertEqual(os.listdir(self.env_dir), [])
 
     @unittest.skipUnless(hasattr(os, 'listxattr'), 'test requires os.listxattr')
     def test_install_scripts_selinux(self):
@@ -792,7 +903,7 @@ class BasicTest(BaseTest):
         envpy = self.envpy(real_env_dir=True)
         out, err = check_output([envpy, '-c',
             'import sys; print(sys.executable)'])
-        self.assertEqual(out.strip(), envpy.encode())
+        self.assertEqual(pathlib.Path(os.fsdecode(out.strip())), pathlib.Path(envpy))
 
     @unittest.skipUnless(can_symlink(), 'Needs symlinks')
     def test_executable_symlinks(self):
@@ -933,18 +1044,19 @@ class BasicTest(BaseTest):
         env_dir = os.path.join(os.path.realpath(self.env_dir), env_name)
         builder = venv.EnvBuilder(clear=True)
         builder.create(env_dir)
-        activate = os.path.join(env_dir, self.bindir, 'activate.bat')
-        test_batch = os.path.join(self.env_dir, 'test_special_chars.bat')
-        with open(test_batch, "w") as f:
-            f.write('@echo off\n'
-                    f'"{activate}" & '
-                    f'{self.exe} -c "import sys; print(sys.executable)" & '
-                    f'{self.exe} -c "import os; print(os.environ[\'VIRTUAL_ENV\'])" & '
-                    'deactivate')
-        out, err = check_output([test_batch])
+        scripts = os.path.join(env_name, self.bindir)
+        out = check_batch_output(self.env_dir,
+            f'cd "{scripts}"\n'
+            'call activate.bat\n'
+            'cd ..\\..\n'
+            f'{self.exe} -E -c "import sys; print(sys.executable)" >result.txt\n'
+            f'{self.exe} -E -c "import os; print(os.environ[\'VIRTUAL_ENV\'])" >>result.txt\n'
+            'call deactivate\n')
         lines = out.splitlines()
-        self.assertTrue(env_name.encode() in lines[0])
-        self.assertEndsWith(lines[1], env_name.encode())
+        self.assertEqual(pathlib.Path(os.fsdecode(lines[0])).parent.resolve(),
+                         pathlib.Path(env_dir, self.bindir).resolve())
+        self.assertEqual(pathlib.Path(os.fsdecode(lines[1])).resolve(),
+                         pathlib.Path(env_dir).resolve())
 
     @unittest.skipUnless(os.name == 'nt', 'only relevant on Windows')
     def test_unicode_in_batch_file(self):
@@ -952,15 +1064,37 @@ class BasicTest(BaseTest):
         Test handling of Unicode paths
         """
         rmtree(self.env_dir)
-        env_dir = os.path.join(os.path.realpath(self.env_dir), 'ϼўТλФЙ')
+        name = 'caf\xe9' if WIN9X else 'ϼўТλФЙ'
+        modern_batch = CLOSE_FDS and not WIN9X
+        if not modern_batch:
+            # Give the legacy batch driver an ASCII 8.3 alias.
+            name = f'long environment {name}'
+        env_dir = os.path.join(os.path.realpath(self.env_dir), name)
         builder = venv.EnvBuilder(clear=True)
         builder.create(env_dir)
         activate = os.path.join(env_dir, self.bindir, 'activate.bat')
-        out, err = check_output(
-            [activate, '&', self.exe, '-c', 'print(0)'],
-            encoding='oem',
-        )
-        self.assertEqual(out.strip(), '0')
+        if modern_batch:
+            out, err = check_output(
+                [activate, '&', self.exe, '-c', 'print(0)'],
+                encoding='oem',
+            )
+            self.assertEqual(out.strip(), '0')
+            return
+        # Invoke through the short alias so that command input encoding is
+        # independent of how the activation script sets VIRTUAL_ENV.
+        from _winapi import GetShortPathName
+        activate = os.path.relpath(GetShortPathName(activate),
+                                   GetShortPathName(self.env_dir))
+        pathlib.Path(self.env_dir, 'check.py').write_text(
+            'import os, sys\n'
+            'from pathlib import Path\n'
+            'assert sys.prefix != sys.base_prefix\n'
+            'assert Path(sys.prefix).resolve() == Path(os.environ["VIRTUAL_ENV"]).resolve()\n'
+            'print(0)\n', encoding='ascii')
+        out = check_batch_output(self.env_dir,
+            f'call "{activate}"\n'
+            f'{self.exe} -E check.py >result.txt\n')
+        self.assertEqual(out.strip(), b'0')
 
     @unittest.skipUnless(os.name == 'nt', 'only relevant on Windows')
     def test_activate_bat_respects_disable_prompt(self):
@@ -968,19 +1102,15 @@ class BasicTest(BaseTest):
         env_dir = os.path.join(os.path.realpath(self.env_dir), 'venv')
         builder = venv.EnvBuilder(clear=True)
         builder.create(env_dir)
-        activate = os.path.join(env_dir, self.bindir, 'activate.bat')
-        test_batch = os.path.join(self.env_dir, 'test_disable_prompt.bat')
-        with open(test_batch, "w") as f:
-            f.write('@echo off\n'
-                    'set "PROMPT=base$G"\n'
-                    'set "VIRTUAL_ENV_DISABLE_PROMPT=1"\n'
-                    f'call "{activate}"\n'
-                    'echo ACTIVE_PROMPT:%PROMPT%\n'
-                    'echo VIRTUAL_ENV:%VIRTUAL_ENV%\n'
-                    'set "PROMPT=changed$G"\n'
-                    'call deactivate\n'
-                    'echo FINAL_PROMPT:%PROMPT%\n')
-        out, err = check_output([test_batch])
+        out = check_batch_output(self.env_dir,
+            'set PROMPT=base$G\n'
+            'set VIRTUAL_ENV_DISABLE_PROMPT=1\n'
+            f'call venv\\{self.bindir}\\activate.bat\n'
+            'echo ACTIVE_PROMPT:%PROMPT%>result.txt\n'
+            'echo VIRTUAL_ENV:%VIRTUAL_ENV%>>result.txt\n'
+            'set PROMPT=changed$G\n'
+            'call deactivate\n'
+            'echo FINAL_PROMPT:%PROMPT%>>result.txt\n')
         lines = out.splitlines()
         self.assertEqual(lines[0], b'ACTIVE_PROMPT:base$G')
         self.assertEndsWith(lines[1], os.fsencode(env_dir))
@@ -992,17 +1122,13 @@ class BasicTest(BaseTest):
         env_dir = os.path.join(os.path.realpath(self.env_dir), 'venv')
         builder = venv.EnvBuilder(clear=True)
         builder.create(env_dir)
-        activate = os.path.join(env_dir, self.bindir, 'activate.bat')
-        test_batch = os.path.join(self.env_dir, 'test_enable_prompt.bat')
-        with open(test_batch, "w") as f:
-            f.write('@echo off\n'
-                    'set "PROMPT=base) $G"\n'
-                    'set "VIRTUAL_ENV_DISABLE_PROMPT="\n'
-                    f'call "{activate}"\n'
-                    'echo ACTIVE_PROMPT:%PROMPT%\n'
-                    'call deactivate\n'
-                    'echo FINAL_PROMPT:%PROMPT%\n')
-        out, err = check_output([test_batch])
+        out = check_batch_output(self.env_dir,
+            'set PROMPT=base) $G\n'
+            'set VIRTUAL_ENV_DISABLE_PROMPT=\n'
+            f'call venv\\{self.bindir}\\activate.bat\n'
+            'echo ACTIVE_PROMPT:%PROMPT%>result.txt\n'
+            'call deactivate\n'
+            'echo FINAL_PROMPT:%PROMPT%>>result.txt\n')
         lines = out.splitlines()
         self.assertEqual(lines[0], b'ACTIVE_PROMPT:(venv) base) $G')
         self.assertEqual(lines[1], b'FINAL_PROMPT:base) $G')
@@ -1490,6 +1616,8 @@ class EnsurePipTest(BaseTest):
         expected_version = "pip {}".format(ensurepip.version())
         self.assertStartsWith(out, expected_version)
         env_dir = os.fsencode(self.env_dir).decode("latin-1")
+        if WIN9X:
+            env_dir, out = os.path.normcase(env_dir), os.path.normcase(out)
         self.assertIn(env_dir, out)
 
         # http://bugs.python.org/issue19728
@@ -1522,6 +1650,12 @@ class EnsurePipTest(BaseTest):
         except ImportError:
             err = re.sub(
                 "^WARNING: Disabling truststore since ssl support is missing$",
+                "",
+                err, flags=re.MULTILINE)
+        if WIN9X and sys.getwindowsversion().minor == 0:
+            # Windows 95 may lack the certificate APIs required by truststore.
+            err = re.sub(
+                "^WARNING: Disabling truststore because platform isn't supported\\r*$",
                 "",
                 err, flags=re.MULTILINE)
         self.assertEqual(err.rstrip(), "")

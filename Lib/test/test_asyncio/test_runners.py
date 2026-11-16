@@ -3,7 +3,6 @@ import asyncio
 import contextvars
 import re
 import signal
-import sys
 import threading
 import unittest
 import weakref
@@ -265,10 +264,8 @@ class RunTests(BaseTest):
 
     def test_loop_factory_default_event_loop(self):
         async def main():
-            if sys.platform == "win32":
-                self.assertIsInstance(asyncio.get_running_loop(), asyncio.ProactorEventLoop)
-            else:
-                self.assertIsInstance(asyncio.get_running_loop(), asyncio.SelectorEventLoop)
+            default_loop = getattr(asyncio, 'ProactorEventLoop', asyncio.SelectorEventLoop)
+            self.assertIsInstance(asyncio.get_running_loop(), default_loop)
 
 
         asyncio.run(main(), loop_factory=asyncio.EventLoop)

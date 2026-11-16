@@ -1208,7 +1208,7 @@ _Py_EncodeNonUnicodeWchar_InPlace(wchar_t *unicode, Py_ssize_t size)
 #endif /* HAVE_NON_UNICODE_WCHAR_T_REPRESENTATION */
 
 #ifdef MS_WINDOWS
-static __int64 secs_between_epochs = 11644473600; /* Seconds between 1.1.1601 and 1.1.1970 */
+static const int64_t secs_between_epochs = 11644473600; /* 1601-01-01 to 1970-01-01 */
 
 static void
 FILE_TIME_to_time_t_nsec(FILETIME *in_ptr, time_t *time_out, int* nsec_out)
@@ -1223,20 +1223,34 @@ FILE_TIME_to_time_t_nsec(FILETIME *in_ptr, time_t *time_out, int* nsec_out)
 }
 
 static void
-LARGE_INTEGER_to_time_t_nsec(LARGE_INTEGER *in_ptr, time_t *time_out, int* nsec_out)
+LARGE_INTEGER_to_time_nsec(const LARGE_INTEGER *in_ptr, int64_t *time_out,
+                           int *nsec_out)
 {
     *nsec_out = (int)(in_ptr->QuadPart % 10000000) * 100; /* FILETIME is in units of 100 nsec. */
-    *time_out = Py_SAFE_DOWNCAST((in_ptr->QuadPart / 10000000) - secs_between_epochs, __int64, time_t);
+    *time_out = (in_ptr->QuadPart / 10000000) - secs_between_epochs;
 }
 
-void
-_Py_time_t_to_FILE_TIME(time_t time_in, int nsec_in, FILETIME *out_ptr)
+int
+_Py_file_time_to_FILE_TIME(int64_t seconds, long nanoseconds, FILETIME *result)
 {
-    /* XXX endianness */
-    __int64 out;
-    out = time_in + secs_between_epochs;
-    out = out * 10000000 + nsec_in / 100;
-    memcpy(out_ptr, &out, sizeof(out));
+    const int64_t ticks_per_second = 10000000;
+    if (seconds < -secs_between_epochs ||
+        seconds > INT64_MAX / ticks_per_second - secs_between_epochs) {
+        goto overflow;
+    }
+    int64_t ticks = (seconds + secs_between_epochs) * ticks_per_second;
+    int64_t fraction = nanoseconds / 100;
+    if (fraction < -ticks || fraction > INT64_MAX - ticks) {
+        goto overflow;
+    }
+    ULARGE_INTEGER value = {.QuadPart = ticks + fraction};
+    result->dwLowDateTime = value.LowPart;
+    result->dwHighDateTime = value.HighPart;
+    return 0;
+
+overflow:
+    PyErr_SetString(PyExc_OverflowError, "timestamp out of range for Windows FILETIME");
+    return -1;
 }
 
 /* Below, we *know* that ugo+r is 0444 */
@@ -1279,10 +1293,10 @@ _Py_attribute_data_to_stat(FILE_STANDARD_INFO* standard_info, ULONG reparse_tag,
     result->st_nlink = standard_info->NumberOfLinks;
 
     /* st_ctime is deprecated, but we preserve the legacy value in our caller, not here */
-    LARGE_INTEGER_to_time_t_nsec(&basic_info->CreationTime, &result->st_birthtime, &result->st_birthtime_nsec);
-    LARGE_INTEGER_to_time_t_nsec(&basic_info->ChangeTime, &result->st_ctime, &result->st_ctime_nsec);
-    LARGE_INTEGER_to_time_t_nsec(&basic_info->LastWriteTime, &result->st_mtime, &result->st_mtime_nsec);
-    LARGE_INTEGER_to_time_t_nsec(&basic_info->LastAccessTime, &result->st_atime, &result->st_atime_nsec);
+    LARGE_INTEGER_to_time_nsec(&basic_info->CreationTime, &result->st_birthtime, &result->st_birthtime_nsec);
+    LARGE_INTEGER_to_time_nsec(&basic_info->ChangeTime, &result->st_ctime, &result->st_ctime_nsec);
+    LARGE_INTEGER_to_time_nsec(&basic_info->LastWriteTime, &result->st_mtime, &result->st_mtime_nsec);
+    LARGE_INTEGER_to_time_nsec(&basic_info->LastAccessTime, &result->st_atime, &result->st_atime_nsec);
 
     if (id_info) {
         result->st_dev = id_info->VolumeSerialNumber;
@@ -1313,10 +1327,10 @@ _Py_stat_basic_info_to_stat(FILE_STAT_BASIC_INFORMATION *info,
     memset(result, 0, sizeof(*result));
     result->st_mode = attributes_to_mode(info->FileAttributes);
     result->st_size = info->EndOfFile.QuadPart;
-    LARGE_INTEGER_to_time_t_nsec(&info->CreationTime, &result->st_birthtime, &result->st_birthtime_nsec);
-    LARGE_INTEGER_to_time_t_nsec(&info->ChangeTime, &result->st_ctime, &result->st_ctime_nsec);
-    LARGE_INTEGER_to_time_t_nsec(&info->LastWriteTime, &result->st_mtime, &result->st_mtime_nsec);
-    LARGE_INTEGER_to_time_t_nsec(&info->LastAccessTime, &result->st_atime, &result->st_atime_nsec);
+    LARGE_INTEGER_to_time_nsec(&info->CreationTime, &result->st_birthtime, &result->st_birthtime_nsec);
+    LARGE_INTEGER_to_time_nsec(&info->ChangeTime, &result->st_ctime, &result->st_ctime_nsec);
+    LARGE_INTEGER_to_time_nsec(&info->LastWriteTime, &result->st_mtime, &result->st_mtime_nsec);
+    LARGE_INTEGER_to_time_nsec(&info->LastAccessTime, &result->st_atime, &result->st_atime_nsec);
     result->st_nlink = info->NumberOfLinks;
     result->st_dev = info->VolumeSerialNumber.QuadPart;
     /* File systems with less than 128-bits zero pad into this field */
@@ -2788,6 +2802,23 @@ _Py_wgetcwd(wchar_t *buf, size_t buflen)
 {
 #ifdef MS_WINDOWS
     int ibuflen = (int)Py_MIN(buflen, INT_MAX);
+#  ifdef _Py_LEGACY_WIN9X
+    extern BOOL legacy_win9x(void);
+    if (legacy_win9x()) {
+        // The old CRT's _wgetcwd() fails on Windows 9x. The legacy build
+        // maps this Win32 call to its ANSI implementation on that system.
+        DWORD length = GetCurrentDirectoryW(ibuflen, buf);
+        if (length == 0) {
+            errno = winerror_to_errno(GetLastError());
+            return NULL;
+        }
+        if (length >= (DWORD)ibuflen) {
+            errno = ERANGE;
+            return NULL;
+        }
+        return buf;
+    }
+#  endif
     return _wgetcwd(buf, ibuflen);
 #else
     char fname[MAXPATHLEN];
@@ -2828,6 +2859,25 @@ _Py_dup(int fd)
     handle = _Py_get_osfhandle(fd);
     if (handle == INVALID_HANDLE_VALUE)
         return -1;
+
+#ifdef _Py_LEGACY_WIN9X
+    extern BOOL legacy_win9x(void);
+    extern BOOL legacy_win9x_dup_handle(int, HANDLE, HANDLE *, int *);
+    if (legacy_win9x()) {
+        HANDLE duplicate;
+        int mode;
+        if (!legacy_win9x_dup_handle(fd, handle, &duplicate, &mode)) {
+            PyErr_SetFromWindowsErr(0);
+            return -1;
+        }
+        int copied = _Py_open_osfhandle_noraise(duplicate, mode);
+        if (copied < 0) {
+            PyErr_SetFromErrno(PyExc_OSError);
+            CloseHandle(duplicate);
+        }
+        return copied;
+    }
+#endif
 
     Py_BEGIN_ALLOW_THREADS
     _Py_BEGIN_SUPPRESS_IPH
@@ -3044,6 +3094,12 @@ _Py_get_osfhandle_noraise(int fd)
     _Py_BEGIN_SUPPRESS_IPH
     handle = (void*)_get_osfhandle(fd);
     _Py_END_SUPPRESS_IPH
+#ifdef _Py_LEGACY_WINDOWS
+    if (handle == INVALID_HANDLE_VALUE) {
+        // Old versions of MSVCRT can leave errno unchanged.
+        errno = EBADF;
+    }
+#endif
     return handle;
 }
 

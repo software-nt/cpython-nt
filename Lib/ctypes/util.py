@@ -14,19 +14,17 @@ lazy from ctypes import Structure, BigEndianStructure, LittleEndianStructure
 
 # find_library(name) returns the pathname of a library, or None.
 if os.name == "nt":
+    import _ctypes
+
     def find_msvcrt():
         """Return the name of the VC runtime dll.
            This is soft deprecated as of Python 3.16."""
-        # See gh-154199. In short, this function wasn't able to return
-        # newer msvcrt versions (because there was no single msvcrt DLL),
-        # and the versions that are a single DLL are no longer supported
-        # by Microsoft.
-        return None
+        # The legacy build uses the system MSVCRT DLL directly.
+        return getattr(_ctypes, "_legacy_msvcrt", None)
 
     def find_library(name):
         if name in ('c', 'm'):
-            # See gh-67794; there is no single VC runtime DLL anymore.
-            return None
+            return find_msvcrt()
         # See MSDN for the REAL search order.
         for directory in os.environ['PATH'].split(os.pathsep):
             fname = os.path.join(directory, name)
@@ -37,6 +35,9 @@ if os.name == "nt":
             fname = fname + ".dll"
             if os.path.isfile(fname):
                 return fname
+        runtime = find_msvcrt()
+        if runtime and os.fspath(name).lower() in (runtime, runtime.removesuffix(".dll")):
+            return runtime
         return None
 
     # Listing loaded DLLs on Windows relies on the following APIs:
@@ -97,8 +98,57 @@ if os.name == "nt":
             if n <= len(modules):
                 return modules[:n]
 
+    def _dllist_win9x():
+        # The Windows 9x loader exposes its module list through Toolhelp.
+        class MODULEENTRY32(ctypes.Structure):
+            _fields_ = (
+                ("dwSize", wintypes.DWORD),
+                ("th32ModuleID", wintypes.DWORD),
+                ("th32ProcessID", wintypes.DWORD),
+                ("GlblcntUsage", wintypes.DWORD),
+                ("ProccntUsage", wintypes.DWORD),
+                ("modBaseAddr", ctypes.c_void_p),
+                ("modBaseSize", wintypes.DWORD),
+                ("hModule", wintypes.HMODULE),
+                ("szModule", ctypes.c_char * 256),
+                ("szExePath", ctypes.c_char * 260),
+            )
+
+        create_snapshot = _kernel32["CreateToolhelp32Snapshot"]
+        create_snapshot.argtypes = (wintypes.DWORD, wintypes.DWORD)
+        create_snapshot.restype = wintypes.HANDLE
+        first = _kernel32["Module32First"]
+        next_module = _kernel32["Module32Next"]
+        for enumerate_modules in (first, next_module):
+            enumerate_modules.argtypes = (
+                wintypes.HANDLE, ctypes.POINTER(MODULEENTRY32),
+            )
+            enumerate_modules.restype = wintypes.BOOL
+        close_handle = _kernel32["CloseHandle"]
+        close_handle.argtypes = (wintypes.HANDLE,)
+        close_handle.restype = wintypes.BOOL
+
+        snapshot = create_snapshot(0x8, 0)  # TH32CS_SNAPMODULE, current process
+        if snapshot == ctypes.c_void_p(-1).value:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            entry = MODULEENTRY32(dwSize=ctypes.sizeof(MODULEENTRY32))
+            libraries = []
+            found = first(snapshot, ctypes.byref(entry))
+            while found:
+                libraries.append(entry.szExePath.decode("mbcs"))
+                found = next_module(snapshot, ctypes.byref(entry))
+            error = ctypes.get_last_error()
+            if error != 18:  # ERROR_NO_MORE_FILES
+                raise ctypes.WinError(error)
+            return libraries
+        finally:
+            close_handle(snapshot)
+
     def dllist():
         """Return a list of loaded shared libraries in the current process."""
+        if sys.getwindowsversion().platform == 1:  # VER_PLATFORM_WIN32_WINDOWS
+            return _dllist_win9x()
         modules = _get_module_handles()
         libraries = [name for h in modules
                         if (name := _get_module_filename(h)) is not None]

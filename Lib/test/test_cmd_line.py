@@ -18,7 +18,7 @@ from test.support import import_helper
 from test.support import threading_helper
 from test.support.script_helper import (
     spawn_python, kill_python, assert_python_ok, assert_python_failure,
-    interpreter_requires_environment
+    interpreter_requires_environment, CLOSE_FDS,
 )
 from textwrap import dedent
 
@@ -165,7 +165,7 @@ class CmdLineTest(unittest.TestCase):
             # "-X faulthandler" to the command line
             args = (sys.executable, '-E') + args
             args += ('-c', 'import sys; print(sys._xoptions)')
-            out = subprocess.check_output(args)
+            out = subprocess.check_output(args, close_fds=CLOSE_FDS)
             opts = eval(out.splitlines()[0])
             return opts
 
@@ -306,7 +306,7 @@ class CmdLineTest(unittest.TestCase):
         p = subprocess.Popen(
             [sys.executable, "-c", code],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            env=env)
+            env=env, close_fds=CLOSE_FDS)
         stdout, stderr = p.communicate()
         if p.returncode == 1:
             # _Py_char2wchar() decoded b'\xff' as '\udcff' (b'\xff' is not
@@ -339,22 +339,25 @@ class CmdLineTest(unittest.TestCase):
 
         def run_default(arg):
             cmd = [sys.executable, '-c', code, arg]
-            return subprocess.run(cmd, stdout=subprocess.PIPE, text=True)
+            return subprocess.run(cmd, stdout=subprocess.PIPE, text=True,
+                                  close_fds=CLOSE_FDS)
 
         def run_c_locale(arg):
             cmd = [sys.executable, '-c', code, arg]
             env = dict(os.environ)
             env['LC_ALL'] = 'C'
             return subprocess.run(cmd, stdout=subprocess.PIPE,
-                                  text=True, env=env)
+                                  text=True, env=env, close_fds=CLOSE_FDS)
 
         def run_utf8_mode(arg):
             cmd = [sys.executable, '-X', 'utf8', '-c', code, arg]
-            return subprocess.run(cmd, stdout=subprocess.PIPE, text=True)
+            return subprocess.run(cmd, stdout=subprocess.PIPE, text=True,
+                                  close_fds=CLOSE_FDS)
 
         def run_no_utf8_mode(arg):
             cmd = [sys.executable, '-X', 'utf8=0', '-c', code, arg]
-            return subprocess.run(cmd, stdout=subprocess.PIPE, text=True)
+            return subprocess.run(cmd, stdout=subprocess.PIPE, text=True,
+                                  close_fds=CLOSE_FDS)
 
         valid_utf8 = 'e:\xe9, euro:\u20ac, non-bmp:\U0010ffff'.encode('utf-8')
         # invalid UTF-8 byte sequences with a valid UTF-8 sequence
@@ -410,7 +413,7 @@ class CmdLineTest(unittest.TestCase):
         p = subprocess.Popen(
             (sys.executable, "-c", code, text),
             stdout=subprocess.PIPE,
-            env=env)
+            env=env, close_fds=CLOSE_FDS)
         stdout, stderr = p.communicate()
         self.assertEqual(stdout, expected)
         self.assertEqual(p.returncode, 0)
@@ -427,7 +430,8 @@ class CmdLineTest(unittest.TestCase):
         """)
         args = [sys.executable, '-c', code]
         proc = subprocess.run(args, stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE, text=True, check=True)
+                              stderr=subprocess.PIPE, text=True, check=True,
+                              close_fds=CLOSE_FDS)
         self.assertEqual(proc.stdout,
                          'False False False\n'
                          'False False True\n')
@@ -459,9 +463,12 @@ class CmdLineTest(unittest.TestCase):
         self.assertStartsWith(data, b'x')
 
     def test_large_PYTHONPATH(self):
-        path1 = "ABCDE" * 100
-        path2 = "FGHIJ" * 100
-        path = path1 + os.pathsep + path2
+        entries = [f"entry{i:02d}-" * 7 for i in range(20)]
+        # Windows 9x limits individual paths to MAX_PATH even when
+        # the environment variable can hold many more characters.
+        if not (support.MS_WINDOWS and sys.getwindowsversion().platform == 1):
+            entries.extend(("ABCDE" * 100, "FGHIJ" * 100))
+        path = os.pathsep.join(entries)
 
         code = """if 1:
             import sys
@@ -470,8 +477,8 @@ class CmdLineTest(unittest.TestCase):
             sys.stdout.buffer.write(path)"""
         rc, out, err = assert_python_ok('-S', '-c', code,
                                         PYTHONPATH=path)
-        self.assertIn(path1.encode('ascii'), out)
-        self.assertIn(path2.encode('ascii'), out)
+        for entry in entries:
+            self.assertIn(entry.encode('ascii'), out)
 
     @unittest.skipIf(sys.flags.safe_path,
                      'PYTHONSAFEPATH changes default sys.path')
@@ -501,7 +508,7 @@ class CmdLineTest(unittest.TestCase):
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
-                env=env)
+                env=env, close_fds=CLOSE_FDS)
             # non-ascii, surrogate, non-BMP printable, non-BMP unprintable
             text = "a=\xe9 b=\uDC80 c=\U00010000 d=\U0010FFFF"
             p.stdin.write(ascii(text).encode('ascii') + b"\n")
@@ -518,7 +525,8 @@ class CmdLineTest(unittest.TestCase):
             stdin.seek(0)
             with subprocess.Popen(
                 (sys.executable, "-c", code),
-                stdin=stdin, stdout=subprocess.PIPE) as proc:
+                    stdin=stdin, stdout=subprocess.PIPE,
+                    close_fds=CLOSE_FDS) as proc:
                 stdout, stderr = proc.communicate()
         self.assertEqual(stdout.rstrip(), expected)
 
@@ -725,9 +733,9 @@ class CmdLineTest(unittest.TestCase):
             self.assertRaises(subprocess.CalledProcessError,
                               subprocess.check_output,
                               [sys.executable, '-E', main], cwd=tmpdir,
-                              stderr=subprocess.DEVNULL)
+                              stderr=subprocess.DEVNULL, close_fds=CLOSE_FDS)
             out = subprocess.check_output([sys.executable, "-I", main],
-                                          cwd=tmpdir)
+                                          cwd=tmpdir, close_fds=CLOSE_FDS)
             self.assertEqual(out.strip(), b"ok")
 
     def test_sys_flags_set(self):
@@ -791,7 +799,7 @@ class CmdLineTest(unittest.TestCase):
                               stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT,
                               universal_newlines=True,
-                              env=env)
+                              env=env, close_fds=CLOSE_FDS)
         if check_exitcode:
             self.assertEqual(proc.returncode, 0, proc)
         return proc.stdout.rstrip()
@@ -878,7 +886,7 @@ class CmdLineTest(unittest.TestCase):
                               stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT,
                               universal_newlines=True,
-                              env=env)
+                              env=env, close_fds=CLOSE_FDS)
         self.assertEqual(proc.returncode, 0, proc)
         return proc.stdout.rstrip()
 
@@ -916,7 +924,7 @@ class CmdLineTest(unittest.TestCase):
                               stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT,
                               universal_newlines=True,
-                              env=env)
+                              env=env, close_fds=CLOSE_FDS)
         self.assertEqual(proc.stdout.rstrip(), name)
         self.assertEqual(proc.returncode, 0)
 
@@ -973,13 +981,13 @@ class CmdLineTest(unittest.TestCase):
         args = (sys.executable, '-c', code)
 
         proc = subprocess.run(args, stdout=subprocess.PIPE,
-                              universal_newlines=True, env=env)
+                              universal_newlines=True, env=env, close_fds=CLOSE_FDS)
         self.assertEqual(proc.stdout.rstrip(), 'False')
         self.assertEqual(proc.returncode, 0, proc)
 
         env['PYTHONDEVMODE'] = '1'
         proc = subprocess.run(args, stdout=subprocess.PIPE,
-                              universal_newlines=True, env=env)
+                              universal_newlines=True, env=env, close_fds=CLOSE_FDS)
         self.assertEqual(proc.stdout.rstrip(), 'True')
         self.assertEqual(proc.returncode, 0, proc)
 
@@ -1021,7 +1029,7 @@ class CmdLineTest(unittest.TestCase):
                 proc = subprocess.run([sys.executable, *extra_args, '-c', code],
                                       stdout=subprocess.PIPE,
                                       stderr=subprocess.PIPE,
-                                      text=True, env=environ)
+                                      text=True, env=environ, close_fds=CLOSE_FDS)
                 self.assertEqual(proc.returncode, 0, proc)
                 self.assertEqual(proc.stdout.rstrip(), expected)
                 self.assertEqual(proc.stderr, '')
@@ -1090,6 +1098,36 @@ class CmdLineTest(unittest.TestCase):
         # gh-86427: In the legacy mode the encoding of a standard stream is
         # the encoding of the console it is connected to, which can differ
         # for input and output.
+        code = ("import sys; sys.exit(sys.stdin.encoding != 'cp850' or "
+                "sys.stdout.encoding != 'cp437')")
+        env = os.environ.copy()
+        env['PYTHONLEGACYWINDOWSSTDIO'] = '1'
+        env['PYTHONUTF8'] = '0'
+        env.pop('PYTHONIOENCODING', None)
+
+        version = sys.getwindowsversion()
+        if version.platform == 2 and version.major < 5:
+            # NT 4 can inherit its console's standard handles, but passing
+            # duplicates of reopened console handles to CreateProcess fails.
+            runner = dedent(f"""
+                import ctypes
+                import subprocess
+                import sys
+                kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+                if not (kernel32.SetConsoleCP(850)
+                        and kernel32.SetConsoleOutputCP(437)):
+                    sys.exit(77)
+                sys.exit(subprocess.call([sys.executable, '-c', {code!r}],
+                                         close_fds=False))
+                """)
+            proc = subprocess.run([sys.executable, '-c', runner], env=env,
+                                  creationflags=subprocess.CREATE_NEW_CONSOLE)
+            if proc.returncode == 77:
+                self.skipTest('cannot set distinct console code pages')
+            support.skip_on_low_desktop_heap_memory_subprocess(proc.returncode)
+            self.assertEqual(proc.returncode, 0)
+            return
+
         import ctypes
         kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
         try:
@@ -1098,12 +1136,6 @@ class CmdLineTest(unittest.TestCase):
             self.skipTest('no console')
         # We cannot use PIPE, because the standard streams should be
         # connected to the console.  So we use the exit code.
-        code = ("import sys; sys.exit(sys.stdin.encoding != 'cp850' or "
-                "sys.stdout.encoding != 'cp437')")
-        env = os.environ.copy()
-        env['PYTHONLEGACYWINDOWSSTDIO'] = '1'
-        env['PYTHONUTF8'] = '0'
-        env.pop('PYTHONIOENCODING', None)
         old_cp = kernel32.GetConsoleCP()
         old_output_cp = kernel32.GetConsoleOutputCP()
         with fin, open('CONOUT$', 'w') as fout:
@@ -1114,7 +1146,7 @@ class CmdLineTest(unittest.TestCase):
                     self.skipTest('cannot set the console output code page')
                 proc = subprocess.run([sys.executable, '-c', code], env=env,
                                       stdin=fin, stdout=fout,
-                                      stderr=subprocess.DEVNULL)
+                                      stderr=subprocess.DEVNULL, close_fds=CLOSE_FDS)
             finally:
                 kernel32.SetConsoleCP(old_cp)
                 kernel32.SetConsoleOutputCP(old_output_cp)
@@ -1156,7 +1188,7 @@ class CmdLineTest(unittest.TestCase):
         executable = prefix + '\\.\\.\\.\\' + exe
 
         proc = subprocess.run(args, stdout=subprocess.PIPE,
-                              executable=executable)
+                              executable=executable, close_fds=CLOSE_FDS)
         self.assertEqual(proc.returncode, 0, proc)
         self.assertEqual(proc.stdout.strip(), b'0')
 
@@ -1167,7 +1199,7 @@ class CmdLineTest(unittest.TestCase):
         proc = subprocess.run(args,
                               stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE,
-                              text=True)
+                              text=True, close_fds=CLOSE_FDS)
         err_msg = "Invalid option '--unknown-option'\nusage: "
         self.assertStartsWith(proc.stderr, err_msg)
         self.assertNotEqual(proc.returncode, 0)
@@ -1261,13 +1293,13 @@ class CmdLineTest(unittest.TestCase):
         for code, expected in test_cases:
             # Run the auto-dedent case
             args1 = sys.executable, '-c', code
-            proc1 = subprocess.run(args1, stdout=subprocess.PIPE)
+            proc1 = subprocess.run(args1, stdout=subprocess.PIPE, close_fds=CLOSE_FDS)
             self.assertEqual(proc1.returncode, 0, proc1)
             output1 = proc1.stdout.strip().decode(encoding='utf-8')
 
             # Manually dedent beforehand, check the result is the same.
             args2 = sys.executable, '-c', dedent(code)
-            proc2 = subprocess.run(args2, stdout=subprocess.PIPE)
+            proc2 = subprocess.run(args2, stdout=subprocess.PIPE, close_fds=CLOSE_FDS)
             self.assertEqual(proc2.returncode, 0, proc2)
             output2 = proc2.stdout.strip().decode(encoding='utf-8')
 
@@ -1550,7 +1582,8 @@ class SyntaxErrorTests(unittest.TestCase):
     @force_not_colorized
     def check_string(self, code):
         proc = subprocess.run([sys.executable, "-"], input=code,
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              close_fds=CLOSE_FDS)
         self.assertNotEqual(proc.returncode, 0)
         self.assertNotEqual(proc.stderr, None)
         self.assertIn(b"\nSyntaxError", proc.stderr)

@@ -859,7 +859,19 @@ class GCTests(unittest.TestCase):
         if gc.isenabled():
             self.addCleanup(gc.enable)
             gc.disable()
+
+        # Ensure even a coarse performance counter can observe the collection.
+        delay = 2 * time.get_clock_info("perf_counter").resolution
+
+        class Cycle:
+            def __init__(self):
+                self.link = self
+
+            def __del__(self):
+                time.sleep(delay)
+
         old = gc.get_stats()
+        Cycle()
         gc.collect(0)
         new = gc.get_stats()
         self.assertEqual(new[0]["collections"], old[0]["collections"] + 1)
@@ -872,6 +884,7 @@ class GCTests(unittest.TestCase):
             self.assertGreaterEqual(new[0][stat], old[0][stat])
             self.assertEqual(new[1][stat], old[1][stat])
             self.assertEqual(new[2][stat], old[2][stat])
+        Cycle()
         gc.collect(2)
         old, new = new, gc.get_stats()
         self.assertEqual(new[0]["collections"], old[0]["collections"])

@@ -810,6 +810,32 @@ the C library strftime function.\n"
 #endif
 
 #ifdef _Py_LEGACY_WINDOWS
+static int
+legacy_days_in_year(long long year)
+{
+    return 365 + (year % 4 == 0 && (year % 100 != 0 || year % 400 == 0));
+}
+
+static int
+legacy_iso_week(const struct tm *tm, long long *year)
+{
+    // The Thursday of an ISO week belongs to its ISO year.
+    int monday_based_weekday = (tm->tm_wday + 6) % 7;
+    int thursday = tm->tm_yday + 3 - monday_based_weekday;
+    if (thursday < 0) {
+        --*year;
+        thursday += legacy_days_in_year(*year);
+    }
+    else {
+        int days = legacy_days_in_year(*year);
+        if (thursday >= days) {
+            thursday -= days;
+            ++*year;
+        }
+    }
+    return thursday / 7 + 1;
+}
+
 /* Expand the locale-independent directives missing from legacy MSVCRT.
    Leave literals and locale-sensitive directives for the existing formatter. */
 static PyObject *
@@ -836,6 +862,42 @@ legacy_strftime_format(PyObject *format, const struct tm *tm)
         int size = 0;
         if (code == 'Y') {
             size = PyOS_snprintf(text, sizeof(text), no_padding ? "%lld" : "%04lld", year);
+        }
+        else if (code == 'y') {
+            int short_year = (int)((year % 100 + 100) % 100);
+            size = PyOS_snprintf(text, sizeof(text),
+                                 no_padding ? "%d" : "%02d", short_year);
+        }
+        else if (code == 'z') {
+            tzset();
+            long long offset = -(long long)_Py_timezone;
+            if (_Py_daylight && tm->tm_isdst != 0) {
+                const char *tz = getenv("TZ");
+                TIME_ZONE_INFORMATION info;
+                long long shift = 60;
+                if ((!tz || !*tz) &&
+                    GetTimeZoneInformation(&info) != TIME_ZONE_ID_INVALID &&
+                    info.DaylightDate.wMonth != 0) {
+                    shift = (long long)info.StandardBias - info.DaylightBias;
+                }
+                offset += shift * 60;
+            }
+            long long minutes = llabs(offset / 60);
+            size = PyOS_snprintf(text, sizeof(text), "%c%02lld%02lld",
+                                 offset < 0 ? '-' : '+', minutes / 60, minutes % 60);
+        }
+        else if (code == 'G' || code == 'g' || code == 'V') {
+            long long iso_year = year;
+            int week = legacy_iso_week(tm, &iso_year);
+            if (code == 'G') {
+                size = PyOS_snprintf(text, sizeof(text),
+                                     no_padding ? "%lld" : "%04lld", iso_year);
+            }
+            else {
+                int value = code == 'V' ? week : (int)((iso_year % 100 + 100) % 100);
+                size = PyOS_snprintf(text, sizeof(text),
+                                     no_padding ? "%d" : "%02d", value);
+            }
         }
         else if (!no_padding) {
             switch (code) {

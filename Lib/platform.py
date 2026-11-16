@@ -366,6 +366,7 @@ _WIN32_CLIENT_RELEASES = [
     ((5, 2, 0), "XPMedia"),
     ((5, 1, 0), "XP"),
     ((5, 0, 0), "2000"),
+    ((4, 0, 0), "NT"),
 ]
 
 _WIN32_SERVER_RELEASES = [
@@ -380,6 +381,7 @@ _WIN32_SERVER_RELEASES = [
     ((6, 0, 0), "2008Server"),
     ((5, 2, 0), "2003Server"),
     ((5, 0, 0), "2000Server"),
+    ((4, 0, 0), "NT"),
 ]
 
 def win32_is_iot():
@@ -465,6 +467,20 @@ def _win32_ver(version, csd, ptype):
     return version, csd, ptype, is_client
 
 def win32_ver(release='', version='', csd='', ptype=''):
+    getwindowsversion = getattr(sys, 'getwindowsversion', None)
+    if getwindowsversion is not None:
+        winver = getwindowsversion()
+        if winver.platform == 1:
+            # Windows 9x reports its actual version through GetVersionEx.
+            # Querying COMMAND.COM adds a DOS process and no extra information.
+            release = {
+                (4, 0): '95',
+                (4, 10): '98',
+                (4, 90): 'Me',
+            }.get((winver.major, winver.minor), release)
+            version = f'{winver.major}.{winver.minor}.{winver.build}'
+            return release, version, winver.service_pack.strip() or csd, ptype
+
     is_client = False
 
     version, csd, ptype, is_client = _win32_ver(version, csd, ptype)

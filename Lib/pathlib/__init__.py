@@ -1105,9 +1105,12 @@ class Path(PurePath):
             return self._from_parsed_parts(drive, self.root, self._tail)
         if self.drive:
             # There is a CWD on each drive-letter drive.
-            cwd = os.path.abspath(self.drive)
-        else:
-            cwd = os.getcwd()
+            base = self.with_segments(os.path.abspath(self.drive))
+            if not self._tail:
+                return base
+            return self._from_parsed_parts(base.drive, base.root,
+                                           base._tail + self._tail)
+        cwd = os.getcwd()
         if not self._tail:
             # Fast path for "empty" paths, e.g. Path("."), Path("") or Path().
             # We pass only one argument to with_segments() to avoid the cost

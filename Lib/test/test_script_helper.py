@@ -19,6 +19,14 @@ class TestScriptHelper(unittest.TestCase):
         rc, out, err = script_helper.assert_python_failure('-c', 'sys.exit(0)')
         self.assertNotEqual(0, rc, 'return code should not be 0')
 
+    @requires_subprocess()
+    def test_assert_python_clean_environment(self):
+        with mock.patch.dict(os.environ, SCRIPT_HELPER_TEST='parent'):
+            script_helper.assert_python_ok(
+                '-c', 'import os; assert "SCRIPT_HELPER_TEST" not in os.environ',
+                __cleanenv=True,
+            )
+
     def test_assert_python_ok_raises(self):
         # I didn't import the sys module so this child will fail.
         with self.assertRaises(AssertionError) as error_context:

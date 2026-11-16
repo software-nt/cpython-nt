@@ -5689,20 +5689,19 @@ PyDoc_STRVAR(os_kill__doc__,
     {"kill", _PyCFunction_CAST(os_kill), METH_FASTCALL, os_kill__doc__},
 
 static PyObject *
-os_kill_impl(PyObject *module, pid_t pid, Py_ssize_t signal);
+os_kill_impl(PyObject *module, kill_pid_t pid, Py_ssize_t signal);
 
 static PyObject *
 os_kill(PyObject *module, PyObject *const *args, Py_ssize_t nargs)
 {
     PyObject *return_value = NULL;
-    pid_t pid;
+    kill_pid_t pid;
     Py_ssize_t signal;
 
     if (!_PyArg_CheckPositional("kill", nargs, 2, 2)) {
         goto exit;
     }
-    pid = PyLong_AsPid(args[0]);
-    if (pid == (pid_t)(-1) && PyErr_Occurred()) {
+    if (!kill_pid_converter(args[0], &pid)) {
         goto exit;
     }
     signal = PyNumber_AsSsize_t(args[1], PyExc_OverflowError);
@@ -13672,4 +13671,4 @@ exit:
 #ifndef OS__EMSCRIPTEN_LOG_METHODDEF
     #define OS__EMSCRIPTEN_LOG_METHODDEF
 #endif /* !defined(OS__EMSCRIPTEN_LOG_METHODDEF) */
-/*[clinic end generated code: output=5b89a5deeb07e292 input=a9049054013a1b77]*/
+/*[clinic end generated code: output=02497ad1a312df89 input=a9049054013a1b77]*/

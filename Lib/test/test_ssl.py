@@ -851,8 +851,45 @@ class BasicSocketTests(unittest.TestCase):
             self.assertEqual(paths.cafile, CERTFILE)
             self.assertEqual(paths.capath, CAPATH)
 
+    def _windows_cert_store_available(self):
+        if sys.getwindowsversion().platform != 1:
+            return True
+
+        ctypes = import_helper.import_module('ctypes')
+        directory = ctypes.create_string_buffer(260)
+        length = ctypes.windll.kernel32.GetSystemDirectoryA(
+            directory, len(directory))
+        self.assertGreater(length, 0)
+        self.assertLess(length, len(directory))
+        path = os.path.join(directory.value.decode('mbcs'), 'crypt32.dll')
+        try:
+            library = ctypes.WinDLL(path)
+        except OSError:
+            return False
+
+        return all(hasattr(library, name) for name in (
+            'CertAddStoreToCollection', 'CertCloseStore', 'CertEnumCRLsInStore',
+            'CertEnumCertificatesInStore', 'CertFreeCRLContext',
+            'CertFreeCertificateContext', 'CertGetEnhancedKeyUsage',
+            'CertOpenStore',
+        ))
+
     @unittest.skipUnless(sys.platform == "win32", "Windows specific")
     def test_enum_certificates(self):
+        if not self._windows_cert_store_available():
+            self.assertRaises(TypeError, ssl.enum_certificates)
+            with self.assertRaisesRegex(NotImplementedError, 'certificate store'):
+                ssl.enum_certificates("CA")
+            with os_helper.EnvironmentVarGuard() as env:
+                env["SSL_CERT_FILE"] = SIGNING_CA
+                context = ssl.create_default_context()
+            with open(SIGNING_CA, encoding="ascii") as stream:
+                certificate = ssl.PEM_cert_to_DER_cert(stream.read())
+            self.assertIn(certificate, context.get_ca_certs(binary_form=True))
+            self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
+            self.assertTrue(context.check_hostname)
+            return
+
         self.assertTrue(ssl.enum_certificates("CA"))
         self.assertTrue(ssl.enum_certificates("ROOT"))
 
@@ -878,6 +915,12 @@ class BasicSocketTests(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "win32", "Windows specific")
     def test_enum_crls(self):
+        if not self._windows_cert_store_available():
+            self.assertRaises(TypeError, ssl.enum_crls)
+            with self.assertRaisesRegex(NotImplementedError, 'certificate store'):
+                ssl.enum_crls("CA")
+            return
+
         self.assertTrue(ssl.enum_crls("CA"))
         self.assertRaises(TypeError, ssl.enum_crls)
         self.assertRaises(WindowsError, ssl.enum_crls, "")

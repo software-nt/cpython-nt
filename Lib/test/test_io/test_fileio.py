@@ -14,7 +14,7 @@ from test.support import (
     infinite_recursion, strace_helper
 )
 from test.support.os_helper import (
-    TESTFN, TESTFN_ASCII, TESTFN_UNICODE, make_bad_fd,
+    TESTFN, TESTFN_ASCII, TESTFN_UNICODE, is_win9x, make_bad_fd,
     )
 from test.support.warnings_helper import check_warnings
 from test.support.import_helper import import_module
@@ -620,18 +620,20 @@ class OtherFileTests:
                      "test only works for utf-8 filesystems")
     def testUtf8BytesOpen(self):
         # Opening a UTF-8 bytes filename
+        # Win9x converts the decoded filename to the ANSI code page.
+        filename = TESTFN if is_win9x else TESTFN_UNICODE
         try:
-            fn = TESTFN_UNICODE.encode("utf-8")
+            fn = filename.encode("utf-8")
         except UnicodeEncodeError:
-            self.skipTest('could not encode %r to utf-8' % TESTFN_UNICODE)
+            self.skipTest('could not encode %r to utf-8' % filename)
         f = self.FileIO(fn, "w")
         try:
             f.write(b"abc")
             f.close()
-            with self.open(TESTFN_UNICODE, "rb") as f:
+            with self.open(filename, "rb") as f:
                 self.assertEqual(f.read(), b"abc")
         finally:
-            os.unlink(TESTFN_UNICODE)
+            os.unlink(filename)
 
     def testConstructorHandlesNULChars(self):
         fn_with_NUL = 'foo\0bar'

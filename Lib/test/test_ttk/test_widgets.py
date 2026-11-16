@@ -1006,13 +1006,14 @@ class ProgressbarTest(AbstractWidgetTest, unittest.TestCase):
 
     def test_step(self):
         widget = self.create(maximum=100, mode='determinate')
-        self.assertEqual(widget['value'], self._str(0.0))
+        getdouble = widget.tk.getdouble
+        self.assertEqual(getdouble(widget['value']), 0.0)
         widget.step()  # The default increment is 1.0.
-        self.assertEqual(widget['value'], self._str(1.0))
+        self.assertEqual(getdouble(widget['value']), 1.0)
         widget.step(5)
-        self.assertEqual(widget['value'], self._str(6.0))
+        self.assertEqual(getdouble(widget['value']), 6.0)
         widget.step(-2)
-        self.assertEqual(widget['value'], self._str(4.0))
+        self.assertEqual(getdouble(widget['value']), 4.0)
 
     def test_start_stop(self):
         widget = self.create(maximum=100, mode='determinate')

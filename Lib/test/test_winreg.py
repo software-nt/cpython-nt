@@ -4,10 +4,11 @@
 import gc
 import os, sys, errno
 import itertools
+import locale
 import threading
 import unittest
 from platform import machine, win32_edition
-from test.support import cpython_only, import_helper
+from test.support import cpython_only, import_helper, os_helper
 
 # Do this first so test will be skipped if module doesn't exist
 import_helper.import_module('winreg', required_on=['win'])
@@ -21,6 +22,8 @@ except (IndexError, ValueError):
 
 # tuple of (major, minor)
 WIN_VER = sys.getwindowsversion()[:2]
+WIN9X = sys.getwindowsversion().platform == 1
+WIN95 = WIN9X and WIN_VER == (4, 0)
 # Some tests should only run on 64-bit architectures where WOW64 will be.
 WIN64_MACHINE = True if machine() == "AMD64" else False
 
@@ -37,6 +40,12 @@ test_key_name = "SOFTWARE\\" + test_key_base
 # On OS'es that support reflection we should test with a reflected key
 test_reflect_key_name = "SOFTWARE\\Classes\\" + test_key_base
 
+
+def can_encode_registry_text(text):
+    return not WIN9X or text.encode("mbcs", "replace").decode("mbcs") == text
+
+
+large_value_size = 16_300 if WIN95 else 16_384
 test_data = [
     ("Int Value",     45,                                      REG_DWORD),
     ("Qword Value",   0x1122334455667788,                      REG_QWORD),
@@ -45,11 +54,13 @@ test_data = [
     ("Multi-string",  ["Lots", "of", "string", "values"],      REG_MULTI_SZ),
     ("Multi-nul",     ["", "", "", ""],                        REG_MULTI_SZ),
     ("Raw Data",      b"binary\x00data",                       REG_BINARY),
-    ("Big String",    "x"*(2**14-1),                           REG_SZ),
-    ("Big Binary",    b"x"*(2**14),                            REG_BINARY),
-    # Two and three kanjis, meaning: "Japan" and "Japanese".
-    ("Japanese 日本", "日本語", REG_SZ),
+    ("Big String",    "x" * (large_value_size - 1),             REG_SZ),
+    ("Big Binary",    b"x" * large_value_size,                  REG_BINARY),
 ]
+# Two and three kanjis, meaning: "Japan" and "Japanese".
+japanese_name, japanese_text = "Japanese 日本", "日本語"
+if can_encode_registry_text(japanese_name) and can_encode_registry_text(japanese_text):
+    test_data.append((japanese_name, japanese_text, REG_SZ))
 
 
 @cpython_only
@@ -240,9 +251,85 @@ class BaseWinregTests(unittest.TestCase):
 
 class LocalWinregTests(BaseWinregTests):
 
+    def test_key_and_value_roundtrip(self):
+        self.addCleanup(self.delete_tree, HKEY_CURRENT_USER, test_key_name)
+        child_name = "caf\xe9"
+        if not can_encode_registry_text(child_name):
+            child_name = "child"
+        default = child_name * 300
+        with CreateKey(HKEY_CURRENT_USER, test_key_name) as parent:
+            self.assertNotEqual(parent.handle, 0)
+            with CreateKeyEx(parent, child_name, access=KEY_ALL_ACCESS) as key:
+                SetValue(key, None, REG_SZ, default)
+                self.assertEqual(QueryValue(key, None), default)
+                values = {
+                    "binary": (b"\x00\xffdata", REG_BINARY),
+                    "expand": ("%windir%", REG_EXPAND_SZ),
+                    "multi": (["one", "", "three"], REG_MULTI_SZ),
+                    "qword": (0xfedcba9876543210, REG_QWORD),
+                    "text": (child_name * 2048, REG_SZ),
+                }
+                for name, (data, kind) in values.items():
+                    SetValueEx(key, name, 0, kind, data)
+                    self.assertEqual(QueryValueEx(key, name), (data, kind))
+                if WIN9X:
+                    with self.assertRaises(OSError):
+                        SetValueEx(key, "text", 0, REG_SZ, "\U0001f40d")
+                    self.assertEqual(QueryValueEx(key, "text"), values["text"])
+                values[""] = (default, REG_SZ)
+                self.assertEqual(QueryInfoKey(key)[:2], (0, len(values)))
+                self.assertEqual(
+                    {name: (data, kind) for name, data, kind in
+                     (EnumValue(key, i) for i in range(len(values)))},
+                    values,
+                )
+                DeleteValue(key, "binary")
+                with self.assertRaises(FileNotFoundError):
+                    QueryValueEx(key, "binary")
+
+            self.assertEqual(QueryInfoKey(parent)[:2], (1, 0))
+            self.assertEqual(EnumKey(parent, 0), child_name)
+            with self.assertRaises(OSError):
+                DeleteKey(HKEY_CURRENT_USER, test_key_name)
+            with OpenKey(parent, child_name) as key:
+                self.assertEqual(QueryValue(key, None), default)
+            DeleteKey(parent, child_name)
+        DeleteKey(HKEY_CURRENT_USER, test_key_name)
+
+    def test_delete_tree_contents(self):
+        self.addCleanup(self.delete_tree, HKEY_CURRENT_USER, test_key_name)
+        value_name = "x" * (255 if WIN9X else 1024)
+        with CreateKey(HKEY_CURRENT_USER, test_key_name) as parent:
+            SetValueEx(parent, value_name, 0, REG_DWORD, 42)
+            with CreateKey(parent, "left\\nested"):
+                pass
+            with CreateKey(parent, "right\\nested") as child:
+                SetValueEx(child, "text", 0, REG_SZ, "value")
+            DeleteTree(parent, "right")
+            self.assertEqual(EnumKey(parent, 0), "left")
+            with self.assertRaises(FileNotFoundError):
+                OpenKey(parent, "right")
+            DeleteTree(parent)
+            self.assertEqual(QueryInfoKey(parent)[:2], (0, 0))
+        with OpenKey(HKEY_CURRENT_USER, test_key_name) as parent:
+            self.assertEqual(QueryInfoKey(parent)[:2], (0, 0))
+
     def test_registry_works(self):
         self._test_all(HKEY_CURRENT_USER)
-        self._test_all(HKEY_CURRENT_USER, "日本-subkey")
+        subkey = "日本-subkey"
+        if can_encode_registry_text(subkey):
+            self._test_all(HKEY_CURRENT_USER, subkey)
+        else:
+            self.addCleanup(self.delete_tree, HKEY_CURRENT_USER, test_key_name)
+            with CreateKey(HKEY_CURRENT_USER, test_key_name) as key:
+                with self.assertRaises(OSError) as error:
+                    CreateKey(key, subkey)
+                self.assertEqual(error.exception.winerror, 1113)
+                if not (can_encode_registry_text(japanese_name) and
+                        can_encode_registry_text(japanese_text)):
+                    with self.assertRaises(OSError) as error:
+                        SetValueEx(key, japanese_name, 0, REG_SZ, japanese_text)
+                    self.assertEqual(error.exception.winerror, 1113)
 
     def test_registry_works_extended_functions(self):
         # Substitute the regular CreateKey and OpenKey calls with their
@@ -277,6 +364,13 @@ class LocalWinregTests(BaseWinregTests):
         r = ExpandEnvironmentStrings("%windir%\\test")
         self.assertEqual(type(r), str)
         self.assertEqual(r, os.environ["windir"] + "\\test")
+        with os_helper.EnvironmentVarGuard() as env:
+            env.set("PYTHON_WINREG_TEST", "x" * 1024)
+            self.assertEqual(ExpandEnvironmentStrings("%PYTHON_WINREG_TEST%"),
+                             "x" * 1024)
+            env.unset("PYTHON_WINREG_TEST")
+            self.assertEqual(ExpandEnvironmentStrings("%PYTHON_WINREG_TEST%"),
+                             "%PYTHON_WINREG_TEST%")
 
     def test_context_manager(self):
         # ensure that the handle is closed if an exception occurs
@@ -354,19 +448,28 @@ class LocalWinregTests(BaseWinregTests):
         # Issue2810, in 2.6 and 3.1 when the key name was exactly 256
         # characters, EnumKey raised "WindowsError: More data is
         # available"
-        name = 'x'*256
-        try:
-            with CreateKey(HKEY_CURRENT_USER, test_key_name) as key:
-                SetValue(key, name, REG_SZ, 'x')
-                num_subkeys, num_values, t = QueryInfoKey(key)
-                EnumKey(key, 0)
-        finally:
-            DeleteKey(HKEY_CURRENT_USER, '\\'.join((test_key_name, name)))
-            DeleteKey(HKEY_CURRENT_USER, test_key_name)
+        name = 'x' * (255 if WIN9X else 256)
+        self.addCleanup(self.delete_tree, HKEY_CURRENT_USER, test_key_name)
+        with CreateKey(HKEY_CURRENT_USER, test_key_name) as key:
+            if WIN9X:
+                with self.assertRaises(OSError):
+                    SetValue(key, name + 'x', REG_SZ, 'x')
+            SetValue(key, name, REG_SZ, 'x')
+            self.assertEqual(QueryInfoKey(key)[:2], (1, 0))
+            self.assertEqual(EnumKey(key, 0), name)
 
     def test_dynamic_key(self):
         # Issue2810, when the value is dynamically generated, these
         # raise "WindowsError: More data is available" in 2.6 and 3.1
+        # Older performance counter providers can change the CRT locale.
+        self.addCleanup(locale.setlocale, locale.LC_ALL,
+                        locale.setlocale(locale.LC_ALL))
+        if WIN9X:
+            for operation, argument in ((EnumValue, 0), (QueryValueEx, "")):
+                with self.assertRaises(OSError) as error:
+                    operation(HKEY_PERFORMANCE_DATA, argument)
+                self.assertEqual(error.exception.winerror, 6)
+            return
         try:
             EnumValue(HKEY_PERFORMANCE_DATA, 0)
         except OSError as e:

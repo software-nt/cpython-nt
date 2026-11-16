@@ -16,6 +16,9 @@ from test import support
 if support.MS_WINDOWS:
     import _winapi
 
+is_win9x = support.MS_WINDOWS and sys.getwindowsversion().platform == 1
+is_win95 = is_win9x and sys.getwindowsversion().minor == 0
+
 
 # Filename used for testing
 TESTFN_ASCII = '@test'
@@ -202,6 +205,12 @@ def skip_unless_symlink(test):
     return test if ok else unittest.skip(msg)(test)
 
 
+def skip_unless_junction(test):
+    if sys.platform == "win32" and sys.getwindowsversion().major >= 5:
+        return test
+    return unittest.skip("requires Windows junction support")(test)
+
+
 _can_hardlink = None
 
 def can_hardlink():
@@ -210,6 +219,8 @@ def can_hardlink():
         # Android blocks hard links using SELinux
         # (https://stackoverflow.com/q/32365690).
         _can_hardlink = hasattr(os, "link") and not support.is_android
+        if sys.platform == "win32" and sys.getwindowsversion().platform == 1:
+            _can_hardlink = False
     return _can_hardlink
 
 
@@ -379,9 +390,22 @@ def unlink(filename):
 
 
 if sys.platform.startswith("win"):
+    _legacy_windows = sys.getwindowsversion().major < 6
+
     def _waitfor(func, pathname, waitall=False):
-        # Perform the operation
-        func(pathname)
+        timeout = 0.001
+        # Older kernels can deny deletion briefly after a process exits.
+        while True:
+            try:
+                func(pathname)
+            except PermissionError as exc:
+                if (not _legacy_windows or exc.winerror not in (5, 32)
+                        or timeout >= 1.0):
+                    raise
+                time.sleep(timeout)
+                timeout *= 2
+            else:
+                break
         # Now setup the wait loop
         if waitall:
             dirname = pathname
@@ -394,7 +418,6 @@ if sys.platform.startswith("win"):
         # anyway.
         # Testing on an i7@4.3GHz shows that usually only 1 iteration is
         # required when contention occurs.
-        timeout = 0.001
         while timeout < 1.0:
             # Note we are only testing for the existence of the file(s) in
             # the contents of the directory regardless of any security or
@@ -734,11 +757,16 @@ def fd_count():
             pass
 
     old_modes = None
+    get_osfhandle = None
     if sys.platform == 'win32':
         # bpo-25306, bpo-31009: Call CrtSetReportMode() to not kill the process
         # on invalid file descriptor if Python is compiled in debug mode
         try:
             import msvcrt
+            if _legacy_windows:
+                # Counting CRT descriptors does not require duplicating
+                # their handles, which can fail on older Windows.
+                get_osfhandle = msvcrt.get_osfhandle
             msvcrt.CrtSetReportMode
         except (AttributeError, ImportError):
             # no msvcrt or a release build
@@ -757,12 +785,14 @@ def fd_count():
             try:
                 # Prefer dup() over fstat(). fstat() can require input/output
                 # whereas dup() doesn't.
-                fd2 = os.dup(fd)
+                if get_osfhandle is not None:
+                    get_osfhandle(fd)
+                else:
+                    os.close(os.dup(fd))
             except OSError as e:
                 if e.errno != errno.EBADF:
                     raise
             else:
-                os.close(fd2)
                 count += 1
     finally:
         if old_modes is not None:
@@ -959,14 +989,29 @@ else:
 
     del kernel32
 
+    if GetProcessHandleCount is None and not is_win9x:
+        NtQueryInformationProcess = ctypes.WinDLL("ntdll").NtQueryInformationProcess
+        NtQueryInformationProcess.argtypes = (
+            ctypes.wintypes.HANDLE, ctypes.wintypes.DWORD, ctypes.c_void_p,
+            ctypes.wintypes.DWORD, ctypes.wintypes.LPDWORD,
+        )
+        NtQueryInformationProcess.restype = ctypes.wintypes.LONG
+
     def handle_count():
-        if GetProcessHandleCount is None:
-            raise NotImplementedError("GetProcessHandleCount is unavailable")
         # Pseudo-handle that doesn't need to be closed
         hproc = _winapi.GetCurrentProcess()
 
         handle_count = ctypes.wintypes.DWORD()
-        if not GetProcessHandleCount(hproc, ctypes.byref(handle_count)):
+        if GetProcessHandleCount is None:
+            if is_win9x:
+                raise NotImplementedError("process handle counts are unavailable")
+            # NT 4 and 2000 return a single ULONG for ProcessHandleCount (20).
+            status = NtQueryInformationProcess(
+                hproc, 20, ctypes.byref(handle_count), ctypes.sizeof(handle_count), None
+            )
+            if status < 0:
+                raise OSError(f"ProcessHandleCount failed with NTSTATUS {status & 0xffffffff:#010x}")
+        elif not GetProcessHandleCount(hproc, ctypes.byref(handle_count)):
             raise ctypes.WinError(ctypes.get_last_error())
 
         return handle_count.value

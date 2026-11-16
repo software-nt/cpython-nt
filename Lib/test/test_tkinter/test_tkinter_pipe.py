@@ -3,6 +3,7 @@ import unittest
 import subprocess
 import sys
 from test import support
+from test.support.script_helper import CLOSE_FDS
 
 
 @unittest.skipUnless(support.has_subprocess_support, "test requires subprocess")
@@ -13,7 +14,8 @@ class TkinterPipeTest(unittest.TestCase):
         proc = subprocess.Popen(args,
                                  stdin=subprocess.PIPE,
                                  stdout=subprocess.PIPE,
-                                 stderr=subprocess.PIPE)
+                                 stderr=subprocess.PIPE,
+                                 close_fds=CLOSE_FDS)
         proc.stdin.write(b"import tkinter\n")
         proc.stdin.write(b"interpreter = tkinter.Tcl()\n")
         proc.stdin.write(b"print('hello')\n")
@@ -23,12 +25,24 @@ class TkinterPipeTest(unittest.TestCase):
         stdout = stdout.decode()
         self.assertEqual(stdout.split(), ['hello', 'goodbye'])
 
+    def test_tkinter_pipe_eof(self):
+        proc = subprocess.run(
+            [sys.executable, "-i", "-u"],
+            input=b"import tkinter\ninterpreter = tkinter.Tcl()\nprint('hello')\n",
+            capture_output=True,
+            close_fds=CLOSE_FDS,
+            timeout=support.SHORT_TIMEOUT,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout.splitlines(), [b'hello'])
+
     def test_tkinter_pipe_unbuffered(self):
         args = [sys.executable, "-i", "-u"]
         proc = subprocess.Popen(args,
                                  stdin=subprocess.PIPE,
                                  stdout=subprocess.PIPE,
-                                 stderr=subprocess.PIPE)
+                                 stderr=subprocess.PIPE,
+                                 close_fds=CLOSE_FDS)
         proc.stdin.write(b"import tkinter\n")
         proc.stdin.write(b"interpreter = tkinter.Tcl()\n")
 

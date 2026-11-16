@@ -7,20 +7,26 @@ import warnings
 if sys.platform != 'win32':
     raise unittest.SkipTest('Windows only')
 
-import _overlapped
 import _winapi
 
 import asyncio
 from asyncio import windows_utils
 from test import support
 
+try:
+    import _overlapped
+except ImportError:
+    _overlapped = None
+
 
 def tearDownModule():
     asyncio.set_event_loop(None)
 
 
+@unittest.skipUnless(sys.getwindowsversion().platform == 2, 'requires named pipes')
 class PipeTests(unittest.TestCase):
 
+    @unittest.skipUnless(_overlapped is not None, 'requires _overlapped')
     def test_pipe_overlapped(self):
         h1, h2 = windows_utils.pipe(overlapped=(True, True))
         try:
@@ -102,6 +108,7 @@ class PipeTests(unittest.TestCase):
             _winapi.CloseHandle(h2)
 
 
+@unittest.skipUnless(_overlapped is not None, 'requires _overlapped')
 class PopenTests(unittest.TestCase):
 
     def test_popen(self):
@@ -153,6 +160,7 @@ class PopenTests(unittest.TestCase):
             pass
 
 
+@unittest.skipUnless(_overlapped is not None, 'requires _overlapped')
 class OverlappedRefleakTests(unittest.TestCase):
 
     def test_wsasendto_failure(self):

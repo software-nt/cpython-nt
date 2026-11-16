@@ -1147,15 +1147,23 @@ class WinfoTest(AbstractTkTest, unittest.TestCase):
         root = self.root
         rgb = root.winfo_rgb
 
-        # Color name.
-        self.assertEqual(rgb('red'), (65535, 0, 0))
-        self.assertEqual(rgb('dark slate blue'), (18504, 15677, 35723))
-        # #RGB - extends each 4-bit hex value to be 16-bit.
-        self.assertEqual(rgb('#F0F'), (0xFFFF, 0x0000, 0xFFFF))
-        # #RRGGBB - extends each 8-bit hex value to be 16-bit.
-        assertApprox(rgb('#4a3c8c'), (0x4a4a, 0x3c3c, 0x8c8c))
-        # #RRRRGGGGBBBB
-        assertApprox(rgb('#dede14143939'), (0xdede, 0x1414, 0x3939))
+        if root.winfo_depth() <= 8:
+            # These are equivalent before Tk maps them to the display palette.
+            self.assertEqual(rgb('red'), rgb('#ff0000'))
+            self.assertEqual(rgb('dark slate blue'), rgb('#483d8b'))
+            self.assertEqual(rgb('#F0F'), rgb('#ff00ff'))
+            self.assertEqual(rgb('#4a3c8c'), rgb('#4a4a3c3c8c8c'))
+            self.assertEqual(rgb('#dede14143939'), rgb('#de1439'))
+        else:
+            # Color name.
+            self.assertEqual(rgb('red'), (65535, 0, 0))
+            self.assertEqual(rgb('dark slate blue'), (18504, 15677, 35723))
+            # #RGB - extends each 4-bit hex value to be 16-bit.
+            self.assertEqual(rgb('#F0F'), (0xFFFF, 0x0000, 0xFFFF))
+            # #RRGGBB - extends each 8-bit hex value to be 16-bit.
+            assertApprox(rgb('#4a3c8c'), (0x4a4a, 0x3c3c, 0x8c8c))
+            # #RRRRGGGGBBBB
+            assertApprox(rgb('#dede14143939'), (0xdede, 0x1414, 0x3939))
         # Invalid string.
         with self.assertRaises(tkinter.TclError):
             rgb('#123456789a')
@@ -1746,6 +1754,7 @@ class EventTest(AbstractTkTest, unittest.TestCase):
         f.focus_force()
 
         f.event_generate('<Button-1>', x=100, y=50)
+        f.event_generate('<ButtonRelease-1>', x=100, y=50)
         self.assertEqual(len(events), 1, events)
         e = events[0]
         self.assertIs(e.type, tkinter.EventType.ButtonPress)

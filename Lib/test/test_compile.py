@@ -824,7 +824,9 @@ class TestSpecifics(unittest.TestCase):
     def test_compiler_recursion_limit(self):
         # Compiler frames are small
         limit = 100
-        crash_depth = limit * 5000
+        # Win95 reaches the C stack limit at a smaller depth. A 500,000-link
+        # expression can stall the test there before it raises RecursionError.
+        crash_depth = 30_000 if os_helper.is_win95 else limit * 5000
         success_depth = limit
 
         def check_limit(prefix, repeated, mode="single"):

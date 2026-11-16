@@ -47,8 +47,8 @@ class PopenTest(unittest.TestCase):
         support.reap_children()
 
     def test_return_code(self):
-        self.assertEqual(os.popen("exit 0").close(), None)
-        status = os.popen("exit 42").close()
+        self.assertIsNone(os.popen(f'{python} -c "raise SystemExit(0)"').close())
+        status = os.popen(f'{python} -c "raise SystemExit(42)"').close()
         if os.name == 'nt':
             self.assertEqual(status, 42)
         else:

@@ -1,0 +1,1647 @@
+Canvas text rotation for the Windows Tk 8.5.19 build.
+
+Adapted from Donal K. Fellows's TIP 119 implementation in Tk and the
+follow-up build fixes.
+https://github.com/tcltk/tk/commit/c637d26171caec045291ffc1efa1a2c52848a29f
+https://github.com/tcltk/tk/commit/be39f015ac441d29772ed8f40948dea557249448
+
+The Windows stipple and font-run geometry follow the Tk 8.6 renderer.
+https://github.com/tcltk/tk/blob/core-8-6-branch/win/tkWinFont.c
+
+Original copyright notices:
+Copyright (c) 1990-1994 The Regents of the University of California.
+Copyright (c) 1991-1994 The Regents of the University of California.
+Copyright (c) 1994 Software Research Associates, Inc.
+Copyright (c) 1994-1997 Sun Microsystems, Inc.
+Copyright (c) 1994-1998 Sun Microsystems, Inc.
+Copyright (c) 1995 Sun Microsystems, Inc.
+Copyright (c) 1995-1997 Sun Microsystems, Inc.
+Copyright (c) 1998 by Scriptics Corporation.
+Copyright (c) 1998-1999 by Scriptics Corporation.
+
+This software is copyrighted by the Regents of the University of
+California, Sun Microsystems, Inc., and other parties.  The following
+terms apply to all files associated with the software unless explicitly
+disclaimed in individual files.
+
+The authors hereby grant permission to use, copy, modify, distribute,
+and license this software and its documentation for any purpose, provided
+that existing copyright notices are retained in all copies and that this
+notice is included verbatim in any distributions. No written agreement,
+license, or royalty fee is required for any of the authorized uses.
+Modifications to this software may be copyrighted by their authors
+and need not follow the licensing terms described here, provided that
+the new terms are clearly indicated on the first page of each file where
+they apply.
+
+IN NO EVENT SHALL THE AUTHORS OR DISTRIBUTORS BE LIABLE TO ANY PARTY
+FOR DIRECT, INDIRECT, SPECIAL, INCIDENTAL, OR CONSEQUENTIAL DAMAGES
+ARISING OUT OF THE USE OF THIS SOFTWARE, ITS DOCUMENTATION, OR ANY
+DERIVATIVES THEREOF, EVEN IF THE AUTHORS HAVE BEEN ADVISED OF THE
+POSSIBILITY OF SUCH DAMAGE.
+
+THE AUTHORS AND DISTRIBUTORS SPECIFICALLY DISCLAIM ANY WARRANTIES,
+INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, AND NON-INFRINGEMENT.  THIS SOFTWARE
+IS PROVIDED ON AN "AS IS" BASIS, AND THE AUTHORS AND DISTRIBUTORS HAVE
+NO OBLIGATION TO PROVIDE MAINTENANCE, SUPPORT, UPDATES, ENHANCEMENTS, OR
+MODIFICATIONS.
+
+GOVERNMENT USE: If you are acquiring this software on behalf of the
+U.S. government, the Government shall have only "Restricted Rights"
+in the software and related documentation as defined in the Federal
+Acquisition Regulations (FARs) in Clause 52.227.19 (c) (2).  If you
+are acquiring the software on behalf of the Department of Defense, the
+software shall be classified as "Commercial Computer Software" and the
+Government shall have only "Restricted Rights" as defined in Clause
+252.227-7013 (b) (3) of DFARs.  Notwithstanding the foregoing, the
+authors grant the U.S. Government and others acting in its behalf
+permission to use and distribute the software in accordance with the
+terms specified in this license.
+
+--- a/generic/tkCanvText.c
++++ b/generic/tkCanvText.c
+@@ -55,6 +55,8 @@
+ 				 * means no word-wrap. */
+     int underline;		/* Index of character to put underline beneath
+ 				 * or -1 for no underlining. */
++    double angle;		/* What angle, in degrees, to draw the text
++				 * at. */
+ 
+     /*
+      * Fields whose values are derived from the current values of the
+@@ -64,18 +66,18 @@
+     int numChars;		/* Length of text in characters. */
+     int numBytes;		/* Length of text in bytes. */
+     Tk_TextLayout textLayout;	/* Cached text layout information. */
+-    int leftEdge;		/* Pixel location of the left edge of the text
+-				 * item; where the left border of the text
+-				 * layout is drawn. */
+-    int rightEdge;		/* Pixel just to right of right edge of area
+-				 * of text item. Used for selecting up to end
+-				 * of line. */
++    int actualWidth;		/* Width of text as computed. Used to make
++				 * selections of wrapped text display
++				 * right. */
++    double drawOrigin[2];	/* Where we start drawing from. */
+     GC gc;			/* Graphics context for drawing text. */
+     GC selTextGC;		/* Graphics context for selected text. */
+     GC cursorOffGC;		/* If not None, this gives a graphics context
+ 				 * to use to draw the insertion cursor when
+ 				 * it's off. Used if the selection and
+ 				 * insertion cursor colors are the same. */
++    double sine;		/* Sine of angle field. */
++    double cosine;		/* Cosine of angle field. */
+ } TextItem;
+ 
+ /*
+@@ -102,6 +104,8 @@
+ 	NULL, Tk_Offset(TextItem, activeStipple), TK_CONFIG_NULL_OK},
+     {TK_CONFIG_ANCHOR, "-anchor", NULL, NULL,
+ 	"center", Tk_Offset(TextItem, anchor), TK_CONFIG_DONT_SET_DEFAULT},
++    {TK_CONFIG_DOUBLE, "-angle", NULL, NULL,
++	"0.0", Tk_Offset(TextItem, angle), TK_CONFIG_DONT_SET_DEFAULT},
+     {TK_CONFIG_COLOR, "-disabledfill", NULL, NULL,
+ 	NULL, Tk_Offset(TextItem, disabledColor), TK_CONFIG_NULL_OK},
+     {TK_CONFIG_BITMAP, "-disabledstipple", NULL, NULL,
+@@ -200,6 +204,8 @@
+     TextDeleteChars,		/* dTextProc */
+     NULL,			/* nextPtr */
+ };
++
++#define ROUND(d) ((int) floor((d) + 0.5))
+ 
+ /*
+  *--------------------------------------------------------------
+@@ -259,15 +265,18 @@
+     textPtr->text	= NULL;
+     textPtr->width	= 0;
+     textPtr->underline	= -1;
++    textPtr->angle	= 0.0;
+ 
+     textPtr->numChars	= 0;
+     textPtr->numBytes	= 0;
+     textPtr->textLayout = NULL;
+-    textPtr->leftEdge	= 0;
+-    textPtr->rightEdge	= 0;
++    textPtr->actualWidth = 0;
++    textPtr->drawOrigin[0] = textPtr->drawOrigin[1] = 0.0;
+     textPtr->gc		= None;
+     textPtr->selTextGC	= None;
+     textPtr->cursorOffGC = None;
++    textPtr->sine	= 0.0;
++    textPtr->cosine	= 1.0;
+ 
+     /*
+      * Process the arguments to fill in the item record. Only 1 (list) or 2 (x
+@@ -326,14 +335,14 @@
+ 
+     if (objc == 0) {
+ 	Tcl_Obj *obj = Tcl_NewObj();
+-
+ 	Tcl_Obj *subobj = Tcl_NewDoubleObj(textPtr->x);
++
+ 	Tcl_ListObjAppendElement(interp, obj, subobj);
+ 	subobj = Tcl_NewDoubleObj(textPtr->y);
+ 	Tcl_ListObjAppendElement(interp, obj, subobj);
+ 	Tcl_SetObjResult(interp, obj);
+     } else if (objc < 3) {
+-	if (objc==1) {
++	if (objc == 1) {
+ 	    if (Tcl_ListObjGetElements(interp, objv[0], &objc,
+ 		    (Tcl_Obj ***) &objv) != TCL_OK) {
+ 		return TCL_ERROR;
+@@ -519,6 +528,22 @@
+ 	textPtr->insertPos = textPtr->numChars;
+     }
+ 
++    /*
++     * Restrict so that 0.0 <= angle < 360.0, and then recompute the cached
++     * sine and cosine of the angle. Note that fmod() can produce negative
++     * results, and we try to avoid negative zero as well.
++     */
++
++    textPtr->angle = fmod(textPtr->angle, 360.0);
++    if (textPtr->angle < 0.0) {
++	textPtr->angle += 360.0;
++    }
++    if (textPtr->angle == 0.0) {
++	textPtr->angle = 0.0;
++    }
++    textPtr->sine = sin(textPtr->angle * PI/180.0);
++    textPtr->cosine = cos(textPtr->angle * PI/180.0);
++
+     ComputeTextBbox(canvas, textPtr);
+     return TCL_OK;
+ }
+@@ -609,10 +634,11 @@
+     TextItem *textPtr)		/* Item whose bbox is to be recomputed. */
+ {
+     Tk_CanvasTextInfo *textInfoPtr;
+-    int leftX, topY, width, height, fudge;
++    int leftX, topY, width, height, fudge, i;
+     Tk_State state = textPtr->header.state;
+-
+-    if(state == TK_STATE_NULL) {
++    double x[4], y[4], dx[4], dy[4], sinA, cosA, tmp;
++
++    if (state == TK_STATE_NULL) {
+ 	state = ((TkCanvas *)canvas)->canvas_state;
+     }
+ 
+@@ -630,8 +656,11 @@
+      * bounding box for the text item.
+      */
+ 
+-    leftX = (int) floor(textPtr->x + 0.5);
+-    topY = (int) floor(textPtr->y + 0.5);
++    leftX = ROUND(textPtr->x);
++    topY = ROUND(textPtr->y);
++    for (i=0 ; i<4 ; i++) {
++	dx[i] = dy[i] = 0.0;
++    }
+     switch (textPtr->anchor) {
+     case TK_ANCHOR_NW:
+     case TK_ANCHOR_N:
+@@ -642,12 +671,18 @@
+     case TK_ANCHOR_CENTER:
+     case TK_ANCHOR_E:
+ 	topY -= height / 2;
++	for (i=0 ; i<4 ; i++) {
++	    dy[i] = -height / 2;
++	}
+ 	break;
+ 
+     case TK_ANCHOR_SW:
+     case TK_ANCHOR_S:
+     case TK_ANCHOR_SE:
+ 	topY -= height;
++	for (i=0 ; i<4 ; i++) {
++	    dy[i] = -height;
++	}
+ 	break;
+     }
+     switch (textPtr->anchor) {
+@@ -660,17 +695,27 @@
+     case TK_ANCHOR_CENTER:
+     case TK_ANCHOR_S:
+ 	leftX -= width / 2;
++	for (i=0 ; i<4 ; i++) {
++	    dx[i] = -width / 2;
++	}
+ 	break;
+ 
+     case TK_ANCHOR_NE:
+     case TK_ANCHOR_E:
+     case TK_ANCHOR_SE:
+ 	leftX -= width;
++	for (i=0 ; i<4 ; i++) {
++	    dx[i] = -width;
++	}
+ 	break;
+     }
+ 
+-    textPtr->leftEdge = leftX;
+-    textPtr->rightEdge = leftX + width;
++    textPtr->actualWidth = width;
++
++    sinA = textPtr->sine;
++    cosA = textPtr->cosine;
++    textPtr->drawOrigin[0] = textPtr->x + dx[0]*cosA + dy[0]*sinA;
++    textPtr->drawOrigin[1] = textPtr->y + dy[0]*cosA - dx[0]*sinA;
+ 
+     /*
+      * Last of all, update the bounding box for the item. The item's bounding
+@@ -683,10 +728,50 @@
+     if (textInfoPtr->selBorderWidth > fudge) {
+ 	fudge = textInfoPtr->selBorderWidth;
+     }
+-    textPtr->header.x1 = leftX - fudge;
+-    textPtr->header.y1 = topY;
+-    textPtr->header.x2 = leftX + width + fudge;
+-    textPtr->header.y2 = topY + height;
++
++    /*
++     * Apply the rotation before computing the bounding box.
++     */
++
++    dx[0] -= fudge;
++    dx[1] += width + fudge;
++    dx[2] += width + fudge;
++    dy[2] += height;
++    dx[3] -= fudge;
++    dy[3] += height;
++    for (i=0 ; i<4 ; i++) {
++	x[i] = textPtr->x + dx[i] * cosA + dy[i] * sinA;
++	y[i] = textPtr->y + dy[i] * cosA - dx[i] * sinA;
++    }
++
++    /*
++     * Convert to a rectilinear bounding box.
++     */
++
++    for (i=1,tmp=x[0] ; i<4 ; i++) {
++	if (x[i] < tmp) {
++	    tmp = x[i];
++	}
++    }
++    textPtr->header.x1 = ROUND(tmp);
++    for (i=1,tmp=y[0] ; i<4 ; i++) {
++	if (y[i] < tmp) {
++	    tmp = y[i];
++	}
++    }
++    textPtr->header.y1 = ROUND(tmp);
++    for (i=1,tmp=x[0] ; i<4 ; i++) {
++	if (x[i] > tmp) {
++	    tmp = x[i];
++	}
++    }
++    textPtr->header.x2 = ROUND(tmp);
++    for (i=1,tmp=y[0] ; i<4 ; i++) {
++	if (y[i] > tmp) {
++	    tmp = y[i];
++	}
++    }
++    textPtr->header.y2 = ROUND(tmp);
+ }
+ 
+ /*
+@@ -756,6 +841,8 @@
+ 
+     selFirstChar = -1;
+     selLastChar = 0;		/* lint. */
++    Tk_CanvasDrawableCoords(canvas, textPtr->drawOrigin[0],
++	    textPtr->drawOrigin[1], &drawableX, &drawableY);
+ 
+     if (textInfoPtr->selItemPtr == itemPtr) {
+ 	selFirstChar = textInfoPtr->selectFirst;
+@@ -786,20 +873,30 @@
+ 	    x = xFirst;
+ 	    height = hFirst;
+ 	    for (y = yFirst ; y <= yLast; y += height) {
++		int dx1, dy1, dx2, dy2;
++		double s = textPtr->sine, c = textPtr->cosine;
++		XPoint points[4];
++
+ 		if (y == yLast) {
+ 		    width = xLast + wLast - x;
+ 		} else {
+-		    width = textPtr->rightEdge - textPtr->leftEdge - x;
++		    width = textPtr->actualWidth - x;
+ 		}
+-		Tk_CanvasDrawableCoords(canvas,
+-			(double) (textPtr->leftEdge + x
+-				- textInfoPtr->selBorderWidth),
+-			(double) (textPtr->header.y1 + y),
+-			&drawableX, &drawableY);
+-		Tk_Fill3DRectangle(Tk_CanvasTkwin(canvas), drawable,
+-			textInfoPtr->selBorder, drawableX, drawableY,
+-			width + 2 * textInfoPtr->selBorderWidth,
+-			height, textInfoPtr->selBorderWidth, TK_RELIEF_RAISED);
++		dx1 = x - textInfoPtr->selBorderWidth;
++		dy1 = y;
++		dx2 = width + 2 * textInfoPtr->selBorderWidth;
++		dy2 = height;
++		points[0].x = (short)(drawableX + dx1*c + dy1*s);
++		points[0].y = (short)(drawableY + dy1*c - dx1*s);
++		points[1].x = (short)(drawableX + (dx1+dx2)*c + dy1*s);
++		points[1].y = (short)(drawableY + dy1*c - (dx1+dx2)*s);
++		points[2].x = (short)(drawableX + (dx1+dx2)*c + (dy1+dy2)*s);
++		points[2].y = (short)(drawableY + (dy1+dy2)*c - (dx1+dx2)*s);
++		points[3].x = (short)(drawableX + dx1*c + (dy1+dy2)*s);
++		points[3].y = (short)(drawableY + (dy1+dy2)*c - dx1*s);
++		Tk_Fill3DPolygon(Tk_CanvasTkwin(canvas), drawable,
++			textInfoPtr->selBorder, points, 4,
++			textInfoPtr->selBorderWidth, TK_RELIEF_RAISED);
+ 		x = 0;
+ 	    }
+ 	}
+@@ -817,18 +914,28 @@
+     if ((textInfoPtr->focusItemPtr == itemPtr) && (textInfoPtr->gotFocus)) {
+ 	if (Tk_CharBbox(textPtr->textLayout, textPtr->insertPos,
+ 		&x, &y, NULL, &height)) {
+-	    Tk_CanvasDrawableCoords(canvas,
+-		    (double) (textPtr->leftEdge + x
+-			    - (textInfoPtr->insertWidth / 2)),
+-		    (double) (textPtr->header.y1 + y),
+-		    &drawableX, &drawableY);
+-	    Tk_SetCaretPos(Tk_CanvasTkwin(canvas), drawableX, drawableY,
++	    int dx1, dy1, dx2, dy2;
++	    double s = textPtr->sine, c = textPtr->cosine;
++	    XPoint points[4];
++
++	    dx1 = x - (textInfoPtr->insertWidth / 2);
++	    dy1 = y;
++	    dx2 = textInfoPtr->insertWidth;
++	    dy2 = height;
++	    points[0].x = (short)(drawableX + dx1*c + dy1*s);
++	    points[0].y = (short)(drawableY + dy1*c - dx1*s);
++	    points[1].x = (short)(drawableX + (dx1+dx2)*c + dy1*s);
++	    points[1].y = (short)(drawableY + dy1*c - (dx1+dx2)*s);
++	    points[2].x = (short)(drawableX + (dx1+dx2)*c + (dy1+dy2)*s);
++	    points[2].y = (short)(drawableY + (dy1+dy2)*c - (dx1+dx2)*s);
++	    points[3].x = (short)(drawableX + dx1*c + (dy1+dy2)*s);
++	    points[3].y = (short)(drawableY + (dy1+dy2)*c - dx1*s);
++
++	    Tk_SetCaretPos(Tk_CanvasTkwin(canvas), points[0].x, points[0].y,
+ 		    height);
+ 	    if (textInfoPtr->cursorOn) {
+-		Tk_Fill3DRectangle(Tk_CanvasTkwin(canvas), drawable,
+-			textInfoPtr->insertBorder,
+-			drawableX, drawableY,
+-			textInfoPtr->insertWidth, height,
++		Tk_Fill3DPolygon(Tk_CanvasTkwin(canvas), drawable,
++			textInfoPtr->insertBorder, points, 4,
+ 			textInfoPtr->insertBorderWidth, TK_RELIEF_RAISED);
+ 	    } else if (textPtr->cursorOffGC != None) {
+ 		/*
+@@ -838,10 +945,8 @@
+ 		 * where both may be drawn in the same color.
+ 		 */
+ 
+-		XFillRectangle(display, drawable, textPtr->cursorOffGC,
+-			drawableX, drawableY,
+-			(unsigned) textInfoPtr->insertWidth,
+-			(unsigned) height);
++		XFillPolygon(display, drawable, textPtr->cursorOffGC,
++			points, 4, Convex, CoordModeOrigin);
+ 	    }
+ 	}
+     }
+@@ -856,23 +961,24 @@
+      * anti-aliasing colors would blend together.
+      */
+ 
+-    Tk_CanvasDrawableCoords(canvas, (double) textPtr->leftEdge,
+-	    (double) textPtr->header.y1, &drawableX, &drawableY);
+-
+     if ((selFirstChar >= 0) && (textPtr->selTextGC != textPtr->gc)) {
+-	Tk_DrawTextLayout(display, drawable, textPtr->gc, textPtr->textLayout,
+-	    drawableX, drawableY, 0, selFirstChar);
+-	Tk_DrawTextLayout(display, drawable, textPtr->selTextGC,
+-	    textPtr->textLayout, drawableX, drawableY, selFirstChar,
+-	    selLastChar + 1);
+-	Tk_DrawTextLayout(display, drawable, textPtr->gc, textPtr->textLayout,
+-	    drawableX, drawableY, selLastChar + 1, -1);
++	TkDrawAngledTextLayout(display, drawable, textPtr->gc,
++		textPtr->textLayout, drawableX, drawableY, textPtr->angle,
++		0, selFirstChar);
++	TkDrawAngledTextLayout(display, drawable, textPtr->selTextGC,
++		textPtr->textLayout, drawableX, drawableY, textPtr->angle,
++		selFirstChar, selLastChar + 1);
++	TkDrawAngledTextLayout(display, drawable, textPtr->gc,
++		textPtr->textLayout, drawableX, drawableY, textPtr->angle,
++		selLastChar + 1, -1);
+     } else {
+-	Tk_DrawTextLayout(display, drawable, textPtr->gc, textPtr->textLayout,
+-	    drawableX, drawableY, 0, -1);
+-    }
+-    Tk_UnderlineTextLayout(display, drawable, textPtr->gc, textPtr->textLayout,
+-	    drawableX, drawableY, textPtr->underline);
++	TkDrawAngledTextLayout(display, drawable, textPtr->gc,
++		textPtr->textLayout, drawableX, drawableY, textPtr->angle,
++		0, -1);
++    }
++    TkUnderlineAngledTextLayout(display, drawable, textPtr->gc,
++	    textPtr->textLayout, drawableX, drawableY, textPtr->angle,
++	    textPtr->underline);
+ 
+     if (stipple != None) {
+ 	XSetTSOrigin(display, textPtr->gc, 0, 0);
+@@ -1082,15 +1188,17 @@
+ {
+     TextItem *textPtr;
+     Tk_State state = itemPtr->state;
+-    double value;
++    double value, px, py;
+ 
+     if (state == TK_STATE_NULL) {
+ 	state = ((TkCanvas *)canvas)->canvas_state;
+     }
+     textPtr = (TextItem *) itemPtr;
++    px = pointPtr[0] - textPtr->drawOrigin[0];
++    py = pointPtr[1] - textPtr->drawOrigin[1];
+     value = (double) Tk_DistanceToTextLayout(textPtr->textLayout,
+-	    (int) pointPtr[0] - textPtr->leftEdge,
+-	    (int) pointPtr[1] - textPtr->header.y1);
++	    (int) (px*textPtr->cosine - py*textPtr->sine),
++	    (int) (py*textPtr->cosine + px*textPtr->sine));
+ 
+     if ((state == TK_STATE_HIDDEN) || (textPtr->color == NULL) ||
+ 	    (textPtr->text == NULL) || (*textPtr->text == 0)) {
+@@ -1134,11 +1242,12 @@
+     }
+ 
+     textPtr = (TextItem *) itemPtr;
+-    return Tk_IntersectTextLayout(textPtr->textLayout,
+-	    (int) (rectPtr[0] + 0.5) - textPtr->leftEdge,
+-	    (int) (rectPtr[1] + 0.5) - textPtr->header.y1,
++    return TkIntersectAngledTextLayout(textPtr->textLayout,
++	    (int) ((rectPtr[0] + 0.5) - textPtr->drawOrigin[0]),
++	    (int) ((rectPtr[1] + 0.5) - textPtr->drawOrigin[1]),
+ 	    (int) (rectPtr[2] - rectPtr[0] + 0.5),
+-	    (int) (rectPtr[3] - rectPtr[1] + 0.5));
++	    (int) (rectPtr[3] - rectPtr[1] + 0.5),
++	    textPtr->angle);
+ }
+ 
+ /*
+@@ -1267,7 +1376,7 @@
+ 	*indexPtr = textInfoPtr->selectLast;
+     } else if (c == '@') {
+ 	int x, y;
+-	double tmp;
++	double tmp, c = textPtr->cosine, s = textPtr->sine;
+ 	char *end, *p;
+ 
+ 	p = string+1;
+@@ -1282,9 +1391,10 @@
+ 	    goto badIndex;
+ 	}
+ 	y = (int) ((tmp < 0) ? tmp - 0.5 : tmp + 0.5);
+-	*indexPtr = Tk_PointToChar(textPtr->textLayout,
+-		x + canvasPtr->scrollX1 - textPtr->leftEdge,
+-		y + canvasPtr->scrollY1 - textPtr->header.y1);
++	x += canvasPtr->scrollX1 - (int)textPtr->drawOrigin[0];
++	y += canvasPtr->scrollY1 - (int)textPtr->drawOrigin[1];
++	*indexPtr = Tk_PointToChar(textPtr->textLayout, 
++	    (int)(x*c-y*s), (int)(y*c+x*s));
+     } else if (Tcl_GetIntFromObj(NULL, obj, indexPtr) == TCL_OK) {
+ 	if (*indexPtr < 0){
+ 	    *indexPtr = 0;
+@@ -1444,17 +1554,17 @@
+ 	    textPtr->text == NULL || *textPtr->text == 0) {
+ 	return TCL_OK;
+     } else if (((TkCanvas *)canvas)->currentItemPtr == itemPtr) {
+-	if (textPtr->activeColor!=NULL) {
++	if (textPtr->activeColor != NULL) {
+ 	    color = textPtr->activeColor;
+ 	}
+-	if (textPtr->activeStipple!=None) {
++	if (textPtr->activeStipple != None) {
+ 	    stipple = textPtr->activeStipple;
+ 	}
+-    } else if (state==TK_STATE_DISABLED) {
+-	if (textPtr->disabledColor!=NULL) {
++    } else if (state == TK_STATE_DISABLED) {
++	if (textPtr->disabledColor != NULL) {
+ 	    color = textPtr->disabledColor;
+ 	}
+-	if (textPtr->disabledStipple!=None) {
++	if (textPtr->disabledStipple != None) {
+ 	    stipple = textPtr->disabledStipple;
+ 	}
+     }
+@@ -1474,9 +1584,8 @@
+ 	Tcl_AppendResult(interp, "} bind def\n", NULL);
+     }
+ 
+-    sprintf(buffer, "%.15g %.15g [\n", textPtr->x,
+-	    Tk_CanvasPsY(canvas, textPtr->y));
+-    Tcl_AppendResult(interp, buffer, NULL);
++    Tcl_AppendPrintfToObj(Tcl_GetObjResult(interp), "%.15g %.15g %.15g [\n",
++	    textPtr->angle, textPtr->x, Tk_CanvasPsY(canvas, textPtr->y));
+ 
+     Tk_TextLayoutToPostscript(interp, textPtr->textLayout);
+ 
+--- a/generic/tkFont.c
++++ b/generic/tkFont.c
+@@ -13,6 +13,8 @@
+ 
+ #include "tkInt.h"
+ #include "tkFont.h"
++
++#define ROUND16(value) ((short) floor((value) + 0.5))
+ 
+ /*
+  * The following structure is used to keep track of all the fonts that exist
+@@ -891,7 +893,7 @@
+     Tk_ClassWorldChangedProc *proc;
+     proc = Tk_GetClassProc(winPtr->classProcsPtr, worldChangedProc);
+     if (proc != NULL) {
+-	(*proc)(winPtr->instanceData);
++	proc(winPtr->instanceData);
+     }
+ 
+     /*
+@@ -1363,7 +1365,7 @@
+     Tcl_GetString(objPtr);
+     typePtr = objPtr->typePtr;
+     if ((typePtr != NULL) && (typePtr->freeIntRepProc != NULL)) {
+-	(*typePtr->freeIntRepProc)(objPtr);
++	typePtr->freeIntRepProc(objPtr);
+     }
+     objPtr->typePtr = &tkFontObjType;
+     objPtr->internalRep.twoPtrValue.ptr1 = NULL;
+@@ -2331,6 +2333,69 @@
+     }
+ }
+ 
++void
++TkDrawAngledTextLayout(
++    Display *display,		/* Display on which to draw. */
++    Drawable drawable,		/* Window or pixmap in which to draw. */
++    GC gc,			/* Graphics context to use for drawing text. */
++    Tk_TextLayout layout,	/* Layout information, from a previous call to
++				 * Tk_ComputeTextLayout(). */
++    int x, int y,		/* Upper-left hand corner of rectangle in
++				 * which to draw (pixels). */
++    double angle,
++    int firstChar,		/* The index of the first character to draw
++				 * from the given text item. 0 specfies the
++				 * beginning. */
++    int lastChar)		/* The index just after the last character to
++				 * draw from the given text item. A number < 0
++				 * means to draw all characters. */
++{
++    TextLayout *layoutPtr = (TextLayout *) layout;
++    int i, numDisplayChars, drawX;
++    const char *firstByte, *lastByte;
++    LayoutChunk *chunkPtr;
++    double sinA = sin(angle * PI/180.0), cosA = cos(angle * PI/180.0);
++
++    if (layoutPtr == NULL) {
++	return;
++    }
++
++    if (lastChar < 0) {
++	lastChar = 100000000;
++    }
++    chunkPtr = layoutPtr->chunks;
++    for (i = 0; i < layoutPtr->numChunks; i++) {
++	numDisplayChars = chunkPtr->numDisplayChars;
++	if ((numDisplayChars > 0) && (firstChar < numDisplayChars)) {
++	    double dx, dy;
++
++	    if (firstChar <= 0) {
++		drawX = 0;
++		firstChar = 0;
++		firstByte = chunkPtr->start;
++	    } else {
++		firstByte = Tcl_UtfAtIndex(chunkPtr->start, firstChar);
++		Tk_MeasureChars(layoutPtr->tkfont, chunkPtr->start,
++			firstByte - chunkPtr->start, -1, 0, &drawX);
++	    }
++	    if (lastChar < numDisplayChars) {
++		numDisplayChars = lastChar;
++	    }
++	    lastByte = Tcl_UtfAtIndex(chunkPtr->start, numDisplayChars);
++	    dx = cosA * (chunkPtr->x + drawX) + sinA * (chunkPtr->y);
++	    dy = -sinA * (chunkPtr->x + drawX) + cosA * (chunkPtr->y);
++	    TkpDrawAngledChars(display, drawable, gc, layoutPtr->tkfont,
++		    firstByte, lastByte - firstByte, x+dx, y+dy, angle);
++	}
++	firstChar -= chunkPtr->numChars;
++	lastChar -= chunkPtr->numChars;
++	if (lastChar <= 0) {
++	    break;
++	}
++	chunkPtr++;
++    }
++}
++
+ /*
+  *---------------------------------------------------------------------------
+  *
+@@ -2378,6 +2443,68 @@
+ 	XFillRectangle(display, drawable, gc, x + xx,
+ 		y + yy + fontPtr->fm.ascent + fontPtr->underlinePos,
+ 		(unsigned int) width, (unsigned int) fontPtr->underlineHeight);
++    }
++}
++
++void
++TkUnderlineAngledTextLayout(
++    Display *display,		/* Display on which to draw. */
++    Drawable drawable,		/* Window or pixmap in which to draw. */
++    GC gc,			/* Graphics context to use for drawing text. */
++    Tk_TextLayout layout,	/* Layout information, from a previous call to
++				 * Tk_ComputeTextLayout(). */
++    int x, int y,		/* Upper-left hand corner of rectangle in
++				 * which to draw (pixels). */
++    double angle,
++    int underline)		/* Index of the single character to underline,
++				 * or -1 for no underline. */
++{
++    int xx, yy, width, height;
++
++    if (angle == 0.0) {
++	Tk_UnderlineTextLayout(display, drawable, gc, layout, x,y, underline);
++	return;
++    }
++
++    if ((Tk_CharBbox(layout, underline, &xx, &yy, &width, &height) != 0)
++	    && (width != 0)) {
++	TextLayout *layoutPtr = (TextLayout *) layout;
++	TkFont *fontPtr = (TkFont *) layoutPtr->tkfont;
++	double sinA = sin(angle*PI/180), cosA = cos(angle*PI/180);
++	double dy = yy + fontPtr->fm.ascent + fontPtr->underlinePos;
++	XPoint points[5];
++
++	/*
++	 * Note that we're careful to only round a double value once, which
++	 * minimizes roundoff errors.
++	 */
++
++	points[0].x = x + ROUND16(xx*cosA + dy*sinA);
++	points[0].y = y + ROUND16(dy*cosA - xx*sinA);
++	points[1].x = x + ROUND16(xx*cosA + dy*sinA + width*cosA);
++	points[1].y = y + ROUND16(dy*cosA - xx*sinA - width*sinA);
++	if (fontPtr->underlineHeight == 1) {
++	    /*
++	     * Thin underlines look better when rotated when drawn as a line
++	     * rather than a rectangle; the rasterizer copes better.
++	     */
++
++	    XDrawLines(display, drawable, gc, points, 2, CoordModeOrigin);
++	} else {
++	    points[2].x = x + ROUND16(xx*cosA + dy*sinA + width*cosA
++		    - fontPtr->underlineHeight*sinA);
++	    points[2].y = y + ROUND16(dy*cosA - xx*sinA - width*sinA
++		    + fontPtr->underlineHeight*cosA);
++	    points[3].x = x + ROUND16(xx*cosA + dy*sinA
++		    - fontPtr->underlineHeight*sinA);
++	    points[3].y = y + ROUND16(dy*cosA - xx*sinA
++		    + fontPtr->underlineHeight*cosA);
++	    points[4].x = points[0].x;
++	    points[4].y = points[0].y;
++	    XFillPolygon(display, drawable, gc, points, 5, Complex,
++		    CoordModeOrigin);
++	    XDrawLines(display, drawable, gc, points, 5, CoordModeOrigin);
++	}
+     }
+ }
+ 
+@@ -2825,6 +2952,263 @@
+ 	chunkPtr++;
+     }
+     return result;
++}
++
++/*
++ *---------------------------------------------------------------------------
++ *
++ * TkIntersectAngledTextLayout --
++ *
++ *	Determines whether a text layout that has been turned by an angle
++ *	about its top-left coordinae lies entirely inside, entirely outside,
++ *	or overlaps a given rectangle. Non-displaying space characters that
++ *	occur at the end of individual lines in the text layout are ignored
++ *	for intersection calculations.
++ *
++ * Results:
++ *	The return value is -1 if the text layout is entirely outside of the
++ *	rectangle, 0 if it overlaps, and 1 if it is entirely inside of the
++ *	rectangle.
++ *
++ * Side effects:
++ *	None.
++ *
++ *---------------------------------------------------------------------------
++ */
++
++static inline int
++PointInQuadrilateral(
++    double qx[],
++    double qy[],
++    double x,
++    double y)
++{
++    int i;
++
++    for (i=0 ; i<4 ; i++) {
++	double sideDX = qx[(i+1)%4] - qx[i];
++	double sideDY = qy[(i+1)%4] - qy[i];
++	double dx = x - qx[i];
++	double dy = y - qy[i];
++
++	if (sideDX*dy < sideDY*dx) {
++	    return 0;
++	}
++    }
++    return 1;
++}
++
++static inline int
++sign(
++    double value)
++{
++    if (value < 0.0) return -1;
++    if (value > 0.0) return 1;
++    return 0;
++}
++
++static inline int
++SidesIntersect(
++    double ax1, double ay1, double ax2, double ay2,
++    double bx1, double by1, double bx2, double by2)
++{
++#if 0
++/* http://www.freelunchdesign.com/cgi-bin/codwiki.pl?DiscussionTopics/CollideMeUpBaby */
++
++    double a1, b1, c1, a2, b2, c2, r1, r2, r3, r4, denom;
++
++    a1 = ay2 - ay1;
++    b1 = ax1 - ax2;
++    c1 = (ax2 * ay1) - (ax1 * ay2);
++    r3 = (a1 * bx1) + (b1 * by1) + c1;
++    r4 = (a1 * bx2) + (b1 * by2) + c1;
++    if ((r3 != 0.0) && (r4 != 0.0) && (r3*r4 > 0.0)) {
++	return 0;
++    }
++
++    a2 = by2 - by1;
++    b2 = bx1 - bx2;
++    c2 = (bx2 * by1) - (bx1 * by2);
++    r1 = (a2 * ax1) + (b2 * ay1) + c2;
++    r2 = (a2 * ax2) + (b2 * ay2) + c2;
++    if ((r1 != 0.0) && (r2 != 0.0) && (r1*r2 > 0.0)) {
++	return 0;
++    }
++
++    denom = (a1 * b2) - (a2 * b1);
++    return (denom != 0.0);
++#else
++    /*
++     * A more efficient version. Two line segments intersect if, when seen
++     * from the perspective of one line, the two endpoints of the other
++     * segment lie on opposite sides of the line, and vice versa. "Lie on
++     * opposite sides" is computed by taking the cross products and seeing if
++     * they are of opposite signs.
++     */
++
++    double dx, dy, dx1, dy1;
++
++    dx = ax2 - ax1;
++    dy = ay2 - ay1;
++    dx1 = bx1 - ax1;
++    dy1 = by1 - ay1;
++    if ((dx*dy1-dy*dx1 > 0.0) == (dx*(by2-ay1)-dy*(bx2-ax1) > 0.0)) {
++	return 0;
++    }
++    dx = bx2 - bx1;
++    dy = by2 - by1;
++    if ((dy*dx1-dx*dy1 > 0.0) == (dx*(ay2-by1)-dy*(ax2-bx1) > 0.0)) {
++	return 0;
++    }
++    return 1;
++#endif
++}
++
++int
++TkIntersectAngledTextLayout(
++    Tk_TextLayout layout,	/* Layout information, from a previous call to
++				 * Tk_ComputeTextLayout(). */
++    int x, int y,		/* Upper-left hand corner, in pixels, of
++				 * rectangular area to compare with text
++				 * layout. Coordinates are with respect to the
++				 * upper-left hand corner of the text layout
++				 * itself. */
++    int width, int height,	/* The width and height of the above
++				 * rectangular area, in pixels. */
++    double angle)
++{
++    int i, x1, y1, x2, y2;
++    TextLayout *layoutPtr;
++    LayoutChunk *chunkPtr;
++    TkFont *fontPtr;
++    double c = cos(angle * PI/180.0), s = sin(angle * PI/180.0);
++    double rx[4], ry[4];
++
++    if (angle == 0.0) {
++	return Tk_IntersectTextLayout(layout, x, y, width, height);
++    }
++
++    /*
++     * Compute the coordinates of the rectangle, rotated into text layout
++     * space.
++     */
++
++    rx[0] = x*c - y*s;
++    ry[0] = y*c + x*s;
++    rx[1] = (x+width)*c - y*s;
++    ry[1] = y*c + (x+width)*s;
++    rx[2] = (x+width)*c - (y+height)*s;
++    ry[2] = (y+height)*c + (x+width)*s;
++    rx[3] = x*c - (y+height)*s;
++    ry[3] = (y+height)*c + x*s;
++
++    /*
++     * Want to know if all chunks are inside the rectangle, or if there is any
++     * overlap. First, we check to see if all chunks are inside; if and only
++     * if they are, we're in the "inside" case.
++     */
++
++    layoutPtr = (TextLayout *) layout;
++    chunkPtr = layoutPtr->chunks;
++    fontPtr = (TkFont *) layoutPtr->tkfont;
++
++    for (i=0 ; i<layoutPtr->numChunks ; i++,chunkPtr++) {
++	if (chunkPtr->start[0] == '\n') {
++	    /*
++	     * Newline characters are not counted when computing area
++	     * intersection (but tab characters would still be considered).
++	     */
++
++	    continue;
++	}
++
++	x1 = chunkPtr->x;
++	y1 = chunkPtr->y - fontPtr->fm.ascent;
++	x2 = chunkPtr->x + chunkPtr->displayWidth;
++	y2 = chunkPtr->y + fontPtr->fm.descent;
++	if (	!PointInQuadrilateral(rx, ry, x1, y1) ||
++		!PointInQuadrilateral(rx, ry, x2, y1) ||
++		!PointInQuadrilateral(rx, ry, x2, y2) ||
++		!PointInQuadrilateral(rx, ry, x1, y2)) {
++	    goto notInside;
++	}
++    }
++    return 1;
++
++    /*
++     * Next, check to see if all the points of the rectangle are inside a
++     * single chunk; if they are, we're in an "overlap" case.
++     */
++
++  notInside:
++    chunkPtr = layoutPtr->chunks;
++
++    for (i=0 ; i<layoutPtr->numChunks ; i++,chunkPtr++) {
++	double cx[4], cy[4];
++	if (chunkPtr->start[0] == '\n') {
++	    /*
++	     * Newline characters are not counted when computing area
++	     * intersection (but tab characters would still be considered).
++	     */
++
++	    continue;
++	}
++
++	cx[0] = cx[3] = chunkPtr->x;
++	cy[0] = cy[1] = chunkPtr->y - fontPtr->fm.ascent;
++	cx[1] = cx[2] = chunkPtr->x + chunkPtr->displayWidth;
++	cy[2] = cy[3] = chunkPtr->y + fontPtr->fm.descent;
++	if (	!PointInQuadrilateral(cx, cy, rx[0], ry[0]) ||
++		!PointInQuadrilateral(cx, cy, rx[1], ry[1]) ||
++		!PointInQuadrilateral(cx, cy, rx[2], ry[2]) ||
++		!PointInQuadrilateral(cx, cy, rx[3], ry[3])) {
++	    goto notReverseInside;
++	}
++    }
++    return 0;
++
++    /*
++     * If we're overlapping now, we must be partially in and out of at least
++     * one chunk. If that is the case, there must be one line segment of the
++     * rectangle that is touching or crossing a line segment of a chunk.
++     */
++
++  notReverseInside:
++    chunkPtr = layoutPtr->chunks;
++
++    for (i=0 ; i<layoutPtr->numChunks ; i++,chunkPtr++) {
++	int j;
++
++	if (chunkPtr->start[0] == '\n') {
++	    /*
++	     * Newline characters are not counted when computing area
++	     * intersection (but tab characters would still be considered).
++	     */
++
++	    continue;
++	}
++
++	x1 = chunkPtr->x;
++	y1 = chunkPtr->y - fontPtr->fm.ascent;
++	x2 = chunkPtr->x + chunkPtr->displayWidth;
++	y2 = chunkPtr->y + fontPtr->fm.descent;
++
++	for (j=0 ; j<4 ; j++) {
++	    int k = (j+1) % 4;
++	    if (    SidesIntersect(rx[j],ry[j], rx[k],ry[k], x1,y1, x2,y1) ||
++		    SidesIntersect(rx[j],ry[j], rx[k],ry[k], x2,y1, x2,y2) ||
++		    SidesIntersect(rx[j],ry[j], rx[k],ry[k], x2,y2, x1,y2) ||
++		    SidesIntersect(rx[j],ry[j], rx[k],ry[k], x1,y2, x1,y1)) {
++		return 0;
++	    }
++	}
++    }
++
++    /*
++     * They must be wholly non-overlapping.
++     */
++
++    return -1;
+ }
+ 
+ /*
+--- a/generic/tkInt.h
++++ b/generic/tkInt.h
+@@ -971,6 +971,23 @@
+ MODULE_SCOPE TkMainInfo		*tkMainWindowList;
+ MODULE_SCOPE Tk_ImageType	tkPhotoImageType;
+ MODULE_SCOPE Tcl_HashTable	tkPredefBitmapTable;
++
++/*
++ * The definition of pi, at least from the perspective of double-precision
++ * floats.
++ */
++
++#ifndef PI
++#ifdef M_PI
++#define PI	M_PI
++#else
++#define PI	3.14159265358979323846
++#endif
++#endif
++
++/*
++ * Exported internals.
++ */
+ 
+ MODULE_SCOPE CONST char *const tkWebColors[20];
+ 
+@@ -1188,6 +1205,19 @@
+ MODULE_SCOPE void	TkUnixSetXftClipRegion(TkRegion clipRegion);
+ #endif
+ 
++MODULE_SCOPE void	TkDrawAngledTextLayout(Display *display,
++			    Drawable drawable, GC gc, Tk_TextLayout layout,
++			    int x, int y, double angle, int firstChar,
++			    int lastChar);
++MODULE_SCOPE void	TkpDrawAngledChars(Display *display,Drawable drawable,
++			    GC gc, Tk_Font tkfont, const char *source,
++			    int numBytes, double x, double y, double angle);
++MODULE_SCOPE void	TkUnderlineAngledTextLayout(Display *display,
++			    Drawable drawable, GC gc, Tk_TextLayout layout,
++			    int x, int y, double angle, int underline);
++MODULE_SCOPE int	TkIntersectAngledTextLayout(Tk_TextLayout layout,
++			    int x,int y, int width, int height, double angle);
++
+ /*
+  * Unsupported commands.
+  */
+--- a/library/mkpsenc.tcl
++++ b/library/mkpsenc.tcl
+@@ -1250,7 +1250,7 @@
+     } if
+ } bind def
+ 
+-% x y strings spacing xoffset yoffset justify stipple DrawText --
++% angle x y strings spacing xoffset yoffset justify stipple DrawText --
+ % This procedure does all of the real work of drawing text.  The
+ % color and font must already have been set by the caller, and the
+ % following arguments must be on the stack:
+@@ -1301,6 +1301,7 @@
+     % positioning are still on the stack.
+ 
+     translate
++    rotate
+     lineLength xoffset mul
+     strings length 1 sub spacing mul height add yoffset mul translate
+ 
+--- a/win/tkWinDraw.c
++++ b/win/tkWinDraw.c
+@@ -17,7 +17,6 @@
+  * These macros convert between X's bizarre angle units to radians.
+  */
+ 
+-#define PI 3.14159265358979
+ #define XAngleToRadians(a) ((double)(a) / 64 * PI / 180);
+ 
+ /*
+--- a/win/tkWinFont.c
++++ b/win/tkWinFont.c
+@@ -50,7 +50,7 @@
+     int isSymbolFont;		/* Non-zero if this is a symbol font. */
+     int isWideFont;		/* 1 if this is a double-byte font, 0
+ 				 * otherwise. */
+-    BOOL (WINAPI *textOutProc)(HDC, int, int, TCHAR *, int);
++    BOOL (WINAPI *textOutProc)(HDC hdc, int x, int y, TCHAR *str, int len);
+ 				/* The procedure to use to draw text after it
+ 				 * has been converted from UTF-8 to the
+ 				 * encoding of this font. */
+@@ -94,10 +94,12 @@
+ typedef struct SubFont {
+     char **fontMap;		/* Pointer to font map from the FontFamily,
+ 				 * cached here to save a dereference. */
+-    HFONT hFont;		/* The specific screen font that will be used
++    HFONT hFont0;		/* The specific screen font that will be used
+ 				 * when displaying/measuring chars belonging
+ 				 * to the FontFamily. */
+     FontFamily *familyPtr;	/* The FontFamily for this SubFont. */
++    HFONT hFontAngled;
++    double angle;
+ } SubFont;
+ 
+ /*
+@@ -123,7 +125,6 @@
+ 				 * attributes. Usually points to
+ 				 * staticSubFonts, but may point to malloced
+ 				 * space if there are lots of SubFonts. */
+-
+     HWND hwnd;			/* Toplevel window of application that owns
+ 				 * this font, used for getting HDC for
+ 				 * offscreen measurements. */
+@@ -203,7 +204,7 @@
+ static int		FontMapLookup(SubFont *subFontPtr, int ch);
+ static void		FreeFontFamily(FontFamily *familyPtr);
+ static HFONT		GetScreenFont(CONST TkFontAttributes *faPtr,
+-			    CONST char *faceName, int pixelSize);
++			    CONST char *faceName, int pixelSize, double angle);
+ static void		InitFont(Tk_Window tkwin, HFONT hFont,
+ 			    int overstrike, WinFont *tkFontPtr);
+ static void		InitSubFont(HDC hdc, HFONT hFont, int base,
+@@ -217,10 +218,13 @@
+ 			    USHORT **startCount, USHORT **endCount,
+ 			    int *symbolPtr);
+ static void		MultiFontTextOut(HDC hdc, WinFont *fontPtr,
+-			    CONST char *source, int numBytes, int x, int y);
++			    CONST char *source, int numBytes, double x, double y,
++			    double angle);
+ static void		ReleaseFont(WinFont *fontPtr);
+ static void		ReleaseSubFont(SubFont *subFontPtr);
+ static int		SeenName(CONST char *name, Tcl_DString *dsPtr);
++static inline HFONT	SelectFont(HDC hdc, WinFont *fontPtr,
++			    SubFont *subFontPtr, double angle);
+ static void		SwapLong(PULONG p);
+ static void		SwapShort(USHORT *p);
+ static int CALLBACK	WinFontCanUseProc(ENUMLOGFONT *lfPtr,
+@@ -317,13 +321,13 @@
+ 
+ /*
+  *---------------------------------------------------------------------------
++ *
+  * CreateNamedSystemFont --
+  *
+  *	This function registers a Windows logical font description with the Tk
+  *	named font mechanism.
+  *
+- * Side effects
+- *
++ * Side effects:
+  *	A new named font is added to the Tk font registry.
+  *
+  *---------------------------------------------------------------------------
+@@ -338,7 +342,7 @@
+ {
+     HFONT hFont;
+     int r;
+-    
++
+     hFont = CreateFontIndirect(logFontPtr);
+     r = CreateNamedSystemFont(interp, tkwin, name, hFont);
+     DeleteObject((HGDIOBJ)hFont);
+@@ -347,13 +351,13 @@
+ 
+ /*
+  *---------------------------------------------------------------------------
++ *
+  * CreateNamedSystemFont --
+  *
+- *	This function registers a Windows font with the Tk
+- *	named font mechanism.
+- *
+- * Side effects
+- *
++ *	This function registers a Windows font with the Tk named font
++ *	mechanism.
++ *
++ * Side effects:
+  *	A new named font is added to the Tk font registry.
+  *
+  *---------------------------------------------------------------------------
+@@ -368,7 +372,7 @@
+ {
+     WinFont winfont;
+     int r;
+-    
++
+     TkDeleteNamedFont(NULL, tkwin, name);
+     InitFont(tkwin, hFont, 0, &winfont);
+     r = TkCreateNamedFont(interp, tkwin, name, &winfont.font.fa);
+@@ -378,10 +382,12 @@
+ 
+ /*
+  *---------------------------------------------------------------------------
++ *
+  * TkWinSystemFonts --
+  *
+  *	Create some platform specific named fonts that to give access to the
+- *	system fonts. These are all defined for the Windows desktop parameters.
++ *	system fonts. These are all defined for the Windows desktop
++ *	parameters.
+  *
+  *---------------------------------------------------------------------------
+  */
+@@ -457,7 +463,7 @@
+ 	CreateNamedSystemLogFont(interp, tkwin, "TkFixedFont", &lfFixed);
+     }
+ 
+-    /* 
++    /*
+      * Setup the remaining standard Tk font names as named fonts.
+      */
+ 
+@@ -562,7 +568,7 @@
+     ReleaseDC(hwnd, hdc);
+ 
+     hFont = GetScreenFont(faPtr, faceName,
+-	    TkFontGetPixels(tkwin, faPtr->size));
++	    TkFontGetPixels(tkwin, faPtr->size), 0.0);
+     if (tkFontPtr == NULL) {
+ 	fontPtr = (WinFont *) ckalloc(sizeof(WinFont));
+     } else {
+@@ -740,7 +746,7 @@
+     Tk_Window tkwin,		/* Window on the font's display */
+     Tk_Font tkfont,		/* Font to query */
+     Tcl_UniChar c,		/* Character of interest */
+-    TkFontAttributes* faPtr)	/* Output: Font attributes */
++    TkFontAttributes *faPtr)	/* Output: Font attributes */
+ {
+     WinFont *fontPtr = (WinFont *) tkfont;
+ 				/* Structure describing the logical font */
+@@ -748,12 +754,12 @@
+ 				/* GDI device context */
+     SubFont *lastSubFontPtr = &fontPtr->subFontArray[0];
+ 				/* Pointer to subfont array in case
+-				 * FindSubFontForChar needs to fix up
+-				 * the memory allocation */
+-    SubFont *thisSubFontPtr = FindSubFontForChar(fontPtr, c,
+-						 &lastSubFontPtr);
+-				/* Pointer to the subfont to use for
+-				 * the given character */
++				 * FindSubFontForChar needs to fix up the
++				 * memory allocation */
++    SubFont *thisSubFontPtr =
++	    FindSubFontForChar(fontPtr, c, &lastSubFontPtr);
++				/* Pointer to the subfont to use for the given
++				 * character */
+     FontFamily *familyPtr = thisSubFontPtr->familyPtr;
+     HFONT oldfont;		/* Saved font from the device context */
+     TEXTMETRIC tm;		/* Font metrics of the selected subfont */
+@@ -762,7 +768,7 @@
+      * Get the font attributes.
+      */
+ 
+-    oldfont = SelectObject(hdc, thisSubFontPtr->hFont);
++    oldfont = SelectObject(hdc, thisSubFontPtr->hFont0);
+     GetTextMetrics(hdc, &tm);
+     SelectObject(hdc, oldfont);
+     ReleaseDC(fontPtr->hwnd, hdc);
+@@ -840,7 +846,7 @@
+ 
+     hdc = GetDC(fontPtr->hwnd);
+     lastSubFontPtr = &fontPtr->subFontArray[0];
+-    oldFont = SelectObject(hdc, lastSubFontPtr->hFont);
++    oldFont = SelectObject(hdc, lastSubFontPtr->hFont0);
+ 
+     /*
+      * A three step process:
+@@ -875,7 +881,7 @@
+ 	    lastSubFontPtr = thisSubFontPtr;
+ 	    start = p;
+ 
+-	    SelectObject(hdc, lastSubFontPtr->hFont);
++	    SelectObject(hdc, lastSubFontPtr->hFont0);
+ 	}
+ 	p = next;
+     }
+@@ -1104,14 +1110,14 @@
+     SetROP2(dc, tkpWinRopModes[gc->function]);
+ 
+     if ((gc->clip_mask != None) &&
+-	    ((TkpClipMask*)gc->clip_mask)->type == TKP_CLIP_REGION) {
+-	SelectClipRgn(dc, (HRGN)((TkpClipMask*)gc->clip_mask)->value.region);
++	    ((TkpClipMask *) gc->clip_mask)->type == TKP_CLIP_REGION) {
++	SelectClipRgn(dc, (HRGN)((TkpClipMask *)gc->clip_mask)->value.region);
+     }
+ 
+     if ((gc->fill_style == FillStippled
+ 	    || gc->fill_style == FillOpaqueStippled)
+ 	    && gc->stipple != None) {
+-	TkWinDrawable *twdPtr = (TkWinDrawable *)gc->stipple;
++	TkWinDrawable *twdPtr = (TkWinDrawable *) gc->stipple;
+ 	HBRUSH oldBrush, stipple;
+ 	HBITMAP oldBitmap, bitmap;
+ 	HDC dcMem;
+@@ -1156,11 +1162,11 @@
+ 	 */
+ 
+ 	PatBlt(dcMem, 0, 0, size.cx, size.cy, BLACKNESS);
+-	MultiFontTextOut(dc, fontPtr, source, numBytes, x, y);
++	MultiFontTextOut(dc, fontPtr, source, numBytes, x, y, 0.0);
+ 	BitBlt(dc, x, y - tm.tmAscent, size.cx, size.cy, dcMem,
+ 		0, 0, 0xEA02E9);
+ 	PatBlt(dcMem, 0, 0, size.cx, size.cy, WHITENESS);
+-	MultiFontTextOut(dc, fontPtr, source, numBytes, x, y);
++	MultiFontTextOut(dc, fontPtr, source, numBytes, x, y, 0.0);
+ 	BitBlt(dc, x, y - tm.tmAscent, size.cx, size.cy, dcMem,
+ 		0, 0, 0x8A0E06);
+ 
+@@ -1177,7 +1183,7 @@
+ 	SetTextAlign(dc, TA_LEFT | TA_BASELINE);
+ 	SetTextColor(dc, gc->foreground);
+ 	SetBkMode(dc, TRANSPARENT);
+-	MultiFontTextOut(dc, fontPtr, source, numBytes, x, y);
++	MultiFontTextOut(dc, fontPtr, source, numBytes, x, y, 0.0);
+     } else {
+ 	HBITMAP oldBitmap, bitmap;
+ 	HDC dcMem;
+@@ -1201,8 +1207,151 @@
+ 	bitmap = CreateCompatibleBitmap(dc, size.cx, size.cy);
+ 	oldBitmap = SelectObject(dcMem, bitmap);
+ 
+-	MultiFontTextOut(dcMem, fontPtr, source, numBytes, 0, tm.tmAscent);
++	MultiFontTextOut(dcMem, fontPtr, source, numBytes, 0, tm.tmAscent,
++		0.0);
+ 	BitBlt(dc, x, y - tm.tmAscent, size.cx, size.cy, dcMem,
++		0, 0, (DWORD) tkpWinBltModes[gc->function]);
++
++	/*
++	 * Destroy the temporary bitmap and restore the device context.
++	 */
++
++	SelectObject(dcMem, oldBitmap);
++	DeleteObject(bitmap);
++	DeleteDC(dcMem);
++    }
++    TkWinReleaseDrawableDC(drawable, dc, &state);
++}
++
++void
++TkpDrawAngledChars(
++    Display *display,		/* Display on which to draw. */
++    Drawable drawable,		/* Window or pixmap in which to draw. */
++    GC gc,			/* Graphics context for drawing characters. */
++    Tk_Font tkfont,		/* Font in which characters will be drawn;
++				 * must be the same as font used in GC. */
++    const char *source,		/* UTF-8 string to be displayed. Need not be
++				 * '\0' terminated. All Tk meta-characters
++				 * (tabs, control characters, and newlines)
++				 * should be stripped out of the string that
++				 * is passed to this function. If they are not
++				 * stripped out, they will be displayed as
++				 * regular printing characters. */
++    int numBytes,		/* Number of bytes in string. */
++    double x, double y,		/* Coordinates at which to place origin of
++				 * string when drawing. */
++    double angle)
++{
++    HDC dc;
++    WinFont *fontPtr;
++    TkWinDCState state;
++
++    fontPtr = (WinFont *) gc->font;
++    display->request++;
++
++    if (drawable == None) {
++	return;
++    }
++
++    dc = TkWinGetDrawableDC(display, drawable, &state);
++
++    SetROP2(dc, tkpWinRopModes[gc->function]);
++
++    if ((gc->clip_mask != None) &&
++	    ((TkpClipMask *) gc->clip_mask)->type == TKP_CLIP_REGION) {
++	SelectClipRgn(dc, (HRGN)((TkpClipMask *)gc->clip_mask)->value.region);
++    }
++
++    if ((gc->fill_style == FillStippled
++	    || gc->fill_style == FillOpaqueStippled)
++	    && gc->stipple != None) {
++	TkWinDrawable *pattern = (TkWinDrawable *) gc->stipple;
++	RECT bounds, clip;
++	HDC memory;
++	HBITMAP bitmap;
++	HBRUSH brush;
++	int width, i;
++	double sinA = sin(angle * PI/180.0), cosA = cos(angle * PI/180.0);
++	int ascent = fontPtr->font.fm.ascent, descent = fontPtr->font.fm.descent;
++
++	Tk_MeasureChars(tkfont, source, numBytes, -1, 0, &width);
++	bounds.left = bounds.right = (LONG) x;
++	bounds.top = bounds.bottom = (LONG) y;
++	for (i = 0; i < 4; i++) {
++	    double u = (i & 1) ? width : 0;
++	    double v = (i & 2) ? descent : -ascent;
++	    double dx = x + u*cosA + v*sinA;
++	    double dy = y - u*sinA + v*cosA;
++
++	    if (dx < bounds.left) bounds.left = (LONG) floor(dx);
++	    if (dx > bounds.right) bounds.right = (LONG) ceil(dx);
++	    if (dy < bounds.top) bounds.top = (LONG) floor(dy);
++	    if (dy > bounds.bottom) bounds.bottom = (LONG) ceil(dy);
++	}
++	/* Include pixel overhang and crop the temporary bitmap to the target. */
++	InflateRect(&bounds, ascent, ascent);
++	if (pattern->type != TWD_BITMAP || !GetClipBox(dc, &clip)
++		|| !IntersectRect(&bounds, &bounds, &clip)) {
++	    TkWinReleaseDrawableDC(drawable, dc, &state);
++	    return;
++	}
++	width = bounds.right - bounds.left;
++	i = bounds.bottom - bounds.top;
++	memory = CreateCompatibleDC(dc);
++	bitmap = CreateCompatibleBitmap(dc, width, i);
++	brush = CreatePatternBrush(pattern->bitmap.handle);
++	if (memory != NULL && bitmap != NULL && brush != NULL) {
++	    HGDIOBJ oldBitmap = SelectObject(memory, bitmap);
++	    HGDIOBJ oldBrush = SelectObject(dc, brush);
++	    POINT oldOrigin;
++
++	    SetBrushOrgEx(dc, gc->ts_x_origin, gc->ts_y_origin, &oldOrigin);
++	    BitBlt(memory, 0, 0, width, i, dc, bounds.left, bounds.top, SRCCOPY);
++	    SetTextAlign(memory, TA_LEFT | TA_BASELINE);
++	    SetTextColor(memory, gc->foreground);
++	    SetBkMode(memory, TRANSPARENT);
++	    MultiFontTextOut(memory, fontPtr, source, numBytes,
++		    x - bounds.left, y - bounds.top, angle);
++	    /* Copy source pixels only where the stipple brush is set. */
++	    BitBlt(dc, bounds.left, bounds.top, width, i, memory, 0, 0, 0x00CA0749);
++	    SetBrushOrgEx(dc, oldOrigin.x, oldOrigin.y, NULL);
++	    SelectObject(dc, oldBrush);
++	    SelectObject(memory, oldBitmap);
++	}
++	if (brush != NULL) DeleteObject(brush);
++	if (bitmap != NULL) DeleteObject(bitmap);
++	if (memory != NULL) DeleteDC(memory);
++    } else if (gc->function == GXcopy) {
++	SetTextAlign(dc, TA_LEFT | TA_BASELINE);
++	SetTextColor(dc, gc->foreground);
++	SetBkMode(dc, TRANSPARENT);
++	MultiFontTextOut(dc, fontPtr, source, numBytes, (int)x, (int)y, angle);
++    } else {
++	HBITMAP oldBitmap, bitmap;
++	HDC dcMem;
++	TEXTMETRIC tm;
++	SIZE size;
++
++	dcMem = CreateCompatibleDC(dc);
++
++	SetTextAlign(dcMem, TA_LEFT | TA_BASELINE);
++	SetTextColor(dcMem, gc->foreground);
++	SetBkMode(dcMem, TRANSPARENT);
++	SetBkColor(dcMem, RGB(0, 0, 0));
++
++	/*
++	 * Compute the bounding box and create a compatible bitmap.
++	 */
++
++	GetTextExtentPoint(dcMem, source, numBytes, &size);
++	GetTextMetrics(dcMem, &tm);
++	size.cx -= tm.tmOverhang;
++	bitmap = CreateCompatibleBitmap(dc, size.cx, size.cy);
++	oldBitmap = SelectObject(dcMem, bitmap);
++
++	MultiFontTextOut(dcMem, fontPtr, source, numBytes, 0, tm.tmAscent,
++		angle);
++	BitBlt(dc, (int)x, (int)y - tm.tmAscent, size.cx, size.cy, dcMem,
+ 		0, 0, (DWORD) tkpWinBltModes[gc->function]);
+ 
+ 	/*
+@@ -1256,8 +1405,8 @@
+ 				 * drawing. */
+ {
+     (void) numBytes; /*unused*/
+-    Tk_DrawChars(display, drawable, gc, tkfont,
+-	    source + rangeStart, rangeLength, x, y);
++    Tk_DrawChars(display, drawable, gc, tkfont, source + rangeStart,
++	    rangeLength, x, y);
+ }
+ 
+ /*
+@@ -1287,8 +1436,9 @@
+ 				 * following string. */
+     CONST char *source,		/* Potentially multilingual UTF-8 string. */
+     int numBytes,		/* Length of string in bytes. */
+-    int x, int y)		/* Coordinates at which to place origin of
++    double x, double y,		/* Coordinates at which to place origin of
+ 				 * string when drawing. */
++    double angle)
+ {
+     Tcl_UniChar ch;
+     SIZE size;
+@@ -1298,16 +1448,17 @@
+     CONST char *p, *end, *next;
+     SubFont *lastSubFontPtr, *thisSubFontPtr;
+     TEXTMETRIC tm;
++    double sinA = sin(angle * PI/180.0), cosA = cos(angle * PI/180.0);
+ 
+     lastSubFontPtr = &fontPtr->subFontArray[0];
+-    oldFont = SelectObject(hdc, lastSubFontPtr->hFont);
++    oldFont = SelectFont(hdc, fontPtr, lastSubFontPtr, angle);
+     GetTextMetrics(hdc, &tm);
+ 
+     end = source + numBytes;
+     for (p = source; p < end; ) {
+ 	next = p + Tcl_UtfToUniChar(p, &ch);
+ 	thisSubFontPtr = FindSubFontForChar(fontPtr, ch, &lastSubFontPtr);
+-	if (thisSubFontPtr != lastSubFontPtr) {
++	if (thisSubFontPtr != lastSubFontPtr || p - source > 200) {
+ 	    if (p > source) {
+ 		familyPtr = lastSubFontPtr->familyPtr;
+  		Tcl_UtfToExternalDString(familyPtr->encoding, source,
+@@ -1319,12 +1470,13 @@
+ 			Tcl_DStringValue(&runString),
+ 			Tcl_DStringLength(&runString) >> familyPtr->isWideFont,
+ 			&size);
+-		x += size.cx;
++		x += cosA*size.cx;
++		y -= sinA*size.cx;
+ 		Tcl_DStringFree(&runString);
+ 	    }
+ 	    lastSubFontPtr = thisSubFontPtr;
+ 	    source = p;
+-	    SelectObject(hdc, lastSubFontPtr->hFont);
++	    SelectFont(hdc, fontPtr, lastSubFontPtr, angle);
+ 	    GetTextMetrics(hdc, &tm);
+ 	}
+ 	p = next;
+@@ -1339,6 +1491,31 @@
+ 	Tcl_DStringFree(&runString);
+     }
+     SelectObject(hdc, oldFont);
++}
++
++static inline HFONT
++SelectFont(
++    HDC hdc,
++    WinFont *fontPtr,
++    SubFont *subFontPtr,
++    double angle)
++{
++    if (angle == 0.0) {
++	return SelectObject(hdc, subFontPtr->hFont0);
++    } else if (angle == subFontPtr->angle) {
++	return SelectObject(hdc, subFontPtr->hFontAngled);
++    } else {
++	if (subFontPtr->hFontAngled) {
++	    DeleteObject(subFontPtr->hFontAngled);
++	}
++	subFontPtr->hFontAngled = GetScreenFont(&fontPtr->font.fa,
++		subFontPtr->familyPtr->faceName, fontPtr->pixelSize, angle);
++	if (subFontPtr->hFontAngled == NULL) {
++	    return SelectObject(hdc, subFontPtr->hFont0);
++	}
++	subFontPtr->angle = angle;
++	return SelectObject(hdc, subFontPtr->hFontAngled);
++    }
+ }
+ 
+ /*
+@@ -1501,7 +1678,7 @@
+  *-------------------------------------------------------------------------
+  */
+ 
+-static void
++static inline void
+ InitSubFont(
+     HDC hdc,			/* HDC in which font can be selected. */
+     HFONT hFont,		/* The screen font. */
+@@ -1510,9 +1687,11 @@
+     SubFont *subFontPtr)	/* Filled with SubFont constructed from above
+     				 * attributes. */
+ {
+-    subFontPtr->hFont	    = hFont;
++    subFontPtr->hFont0	    = hFont;
+     subFontPtr->familyPtr   = AllocFontFamily(hdc, hFont, base);
+     subFontPtr->fontMap	    = subFontPtr->familyPtr->fontMap;
++    subFontPtr->hFontAngled = NULL;
++    subFontPtr->angle	    = 0.0;
+ }
+ 
+ /*
+@@ -1532,11 +1711,14 @@
+  *---------------------------------------------------------------------------
+  */
+ 
+-static void
++static inline void
+ ReleaseSubFont(
+     SubFont *subFontPtr)	/* The SubFont to delete. */
+ {
+-    DeleteObject(subFontPtr->hFont);
++    DeleteObject(subFontPtr->hFont0);
++    if (subFontPtr->hFontAngled) {
++	DeleteObject(subFontPtr->hFontAngled);
++    }
+     FreeFontFamily(subFontPtr->familyPtr);
+ }
+ 
+@@ -2046,7 +2228,8 @@
+ 		if (endCount[j] >= i) {
+ 		    if (startCount[j] <= i) {
+ 			bitOffset = i & (FONTMAP_BITSPERPAGE - 1);
+-			subFontPtr->fontMap[row][bitOffset >> 3] |= 1 << (bitOffset & 7);
++			subFontPtr->fontMap[row][bitOffset >> 3] |=
++				1 << (bitOffset & 7);
+ 		    }
+ 		    break;
+ 		}
+@@ -2235,7 +2418,8 @@
+      * Load this font and see if it has the desired character.
+      */
+ 
+-    hFont = GetScreenFont(&fontPtr->font.fa, faceName, fontPtr->pixelSize);
++    hFont = GetScreenFont(&fontPtr->font.fa, faceName, fontPtr->pixelSize,
++	    0.0);
+     InitSubFont(hdc, hFont, 0, &subFont);
+     if (((ch < 256) && (subFont.familyPtr->isSymbolFont))
+ 	    || (FontMapLookup(&subFont, ch) == 0)) {
+@@ -2251,9 +2435,9 @@
+     if (fontPtr->numSubFonts >= SUBFONT_SPACE) {
+ 	SubFont *newPtr;
+ 
+-    	newPtr = (SubFont *) ckalloc(sizeof(SubFont)
+-		* (fontPtr->numSubFonts + 1));
+-	memcpy((char *) newPtr, fontPtr->subFontArray,
++    	newPtr = (SubFont *)
++		ckalloc(sizeof(SubFont) * (fontPtr->numSubFonts + 1));
++	memcpy(newPtr, fontPtr->subFontArray,
+ 		fontPtr->numSubFonts * sizeof(SubFont));
+ 	if (fontPtr->subFontArray != fontPtr->staticSubFonts) {
+ 	    ckfree((char *) fontPtr->subFontArray);
+@@ -2295,8 +2479,10 @@
+ 				/* Desired font attributes for new HFONT. */
+     CONST char *faceName,	/* Overrides font family specified in font
+ 				 * attributes. */
+-    int pixelSize)		/* Overrides size specified in font
++    int pixelSize,		/* Overrides size specified in font
+ 				 * attributes. */
++    double angle)		/* What is the desired orientation of the
++				 * font. */
+ {
+     Tcl_DString ds;
+     HFONT hFont;
+@@ -2305,8 +2491,8 @@
+     memset(&lf, 0, sizeof(lf));
+     lf.lfHeight		= -pixelSize;
+     lf.lfWidth		= 0;
+-    lf.lfEscapement	= 0;
+-    lf.lfOrientation	= 0;
++    lf.lfEscapement	= (int) floor(angle * 10 + 0.5);
++    lf.lfOrientation	= (int) floor(angle * 10 + 0.5);
+     lf.lfWeight = (faPtr->weight == TK_FW_NORMAL) ? FW_NORMAL : FW_BOLD;
+     lf.lfItalic		= faPtr->slant;
+     lf.lfUnderline	= faPtr->underline;
+@@ -2724,14 +2910,14 @@
+  *-------------------------------------------------------------------------
+  */
+ 
+-static void
++static inline void
+ SwapShort(
+     PUSHORT p)
+ {
+     *p = (SHORT)(HIBYTE(*p) + (LOBYTE(*p) << 8));
+ }
+ 
+-static void
++static inline void
+ SwapLong(
+     PULONG p)
+ {

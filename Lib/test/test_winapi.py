@@ -4,10 +4,12 @@ import errno
 import os
 import pathlib
 import re
+import sys
 import unittest
 from test.support import import_helper, os_helper, requires_resource
 
 _winapi = import_helper.import_module('_winapi', required_on=['win'])
+WIN9X = sys.getwindowsversion().platform == 1
 
 MAXIMUM_WAIT_OBJECTS = 64
 MAXIMUM_BATCHED_WAIT_OBJECTS = (MAXIMUM_WAIT_OBJECTS - 1) ** 2
@@ -104,8 +106,26 @@ class WinAPIBatchedWaitForMultipleObjectsTests(unittest.TestCase):
 
 
 class WinAPITests(unittest.TestCase):
+    def get_program_files(self):
+        directory = os.getenv('ProgramFiles')
+        if not directory:
+            import winreg
+            # Older Windows versions do not always export this variable.
+            try:
+                with winreg.OpenKey(
+                    winreg.HKEY_LOCAL_MACHINE,
+                    r'Software\Microsoft\Windows\CurrentVersion',
+                ) as key:
+                    directory, _ = winreg.QueryValueEx(key, 'ProgramFilesDir')
+            except OSError:
+                self.skipTest('Program Files directory is not configured')
+        path = pathlib.Path(directory)
+        if not path.is_dir():
+            self.skipTest('Program Files directory does not exist')
+        return path
+
     def test_getlongpathname(self):
-        testfn = pathlib.Path(os.getenv("ProgramFiles")).parents[-1] / "PROGRA~1"
+        testfn = self.get_program_files().parents[-1] / 'PROGRA~1'
         if not os.path.isdir(testfn):
             raise unittest.SkipTest("require x:\\PROGRA~1 to test")
 
@@ -121,9 +141,7 @@ class WinAPITests(unittest.TestCase):
         self.assertIn(pathlib.Path(actual), candidates)
 
     def test_getshortpathname(self):
-        testfn = pathlib.Path(os.getenv("ProgramFiles"))
-        if not os.path.isdir(testfn):
-            raise unittest.SkipTest("require '%ProgramFiles%' to test")
+        testfn = self.get_program_files()
 
         # pathlib.Path will be rejected - only str is accepted
         with self.assertRaises(TypeError):
@@ -134,8 +152,11 @@ class WinAPITests(unittest.TestCase):
         # Should contain "PROGRA~" but we can't predict the number
         self.assertIsNotNone(re.match(r".\:\\PROGRA~\d", actual.upper()), actual)
 
+    @unittest.skipIf(WIN9X, 'Windows 9x lacks named pipe servers')
     def test_namedpipe(self):
         pipe_name = rf"\\.\pipe\LOCAL\{os_helper.TESTFN}"
+        # PIPE_REJECT_REMOTE_CLIENTS is unavailable before Vista.
+        pipe_mode = 8 if sys.getwindowsversion()[:2] >= (6, 0) else 0
 
         # Pipe does not exist, so this raises
         with self.assertRaises(FileNotFoundError):
@@ -144,7 +165,7 @@ class WinAPITests(unittest.TestCase):
         pipe = _winapi.CreateNamedPipe(
             pipe_name,
             _winapi.PIPE_ACCESS_DUPLEX,
-            8, # 8=PIPE_REJECT_REMOTE_CLIENTS
+            pipe_mode,
             2, # two instances available
             32, 32, 0, 0)
         self.addCleanup(_winapi.CloseHandle, pipe)
@@ -223,6 +244,7 @@ class WinAPITests(unittest.TestCase):
         self.assertGreater(max_x, 0)
         self.assertGreater(max_y, 0)
 
+    @unittest.skipIf(WIN9X, 'Windows 9x lacks the NT event log')
     def test_event_source_registration(self):
         source_name = "PythonTestEventSource"
 
@@ -238,6 +260,7 @@ class WinAPITests(unittest.TestCase):
             _winapi.DeregisterEventSource(_winapi.INVALID_HANDLE_VALUE)
         self.assertEqual(cm.exception.errno, errno.EBADF)
 
+    @unittest.skipIf(WIN9X, 'Windows 9x lacks the NT event log')
     def test_report_event(self):
         source_name = "PythonTestEventSource"
 

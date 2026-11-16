@@ -1,13 +1,17 @@
 # Test the internal _wmi module on Windows
 # This is used by the platform module, and potentially others
 
+import locale
+import sys
 import unittest
 from test import support
 from test.support import import_helper
 
 
-# Do this first so test will be skipped if module doesn't exist
-_wmi = import_helper.import_module('_wmi', required_on=['win'])
+# Windows versions before Windows 2000 may lack a registered WMI provider.
+wmi_required = sys.platform == 'win32' and sys.getwindowsversion()[:2] >= (5, 0)
+_wmi = import_helper.import_module(
+    '_wmi', required_on=('win',) if wmi_required else ())
 
 
 def wmi_exec_query(query):
@@ -25,6 +29,13 @@ def wmi_exec_query(query):
 
 
 class WmiTests(unittest.TestCase):
+    def test_preserves_locale(self):
+        self.addCleanup(locale.setlocale, locale.LC_ALL,
+                        locale.setlocale(locale.LC_ALL))
+        locale.setlocale(locale.LC_ALL, 'C')
+        wmi_exec_query("SELECT Version FROM Win32_OperatingSystem")
+        self.assertEqual(locale.setlocale(locale.LC_ALL), 'C')
+
     def test_wmi_query_os_version(self):
         r = wmi_exec_query("SELECT Version FROM Win32_OperatingSystem").split("\0")
         self.assertEqual(1, len(r))

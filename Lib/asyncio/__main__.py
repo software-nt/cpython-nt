@@ -1,7 +1,6 @@
 import argparse
 import ast
 import asyncio
-import asyncio.tools
 import concurrent.futures
 import contextvars
 import inspect
@@ -182,6 +181,9 @@ if __name__ == '__main__':
         help="Number of retries on transient attach errors",
     )
     args = parser.parse_args()
+    if args.command in ("ps", "pstree"):
+        import asyncio.tools
+
     match args.command:
         case "ps":
             asyncio.tools.display_awaited_by_tasks_table(args.pid, retries=args.retries)

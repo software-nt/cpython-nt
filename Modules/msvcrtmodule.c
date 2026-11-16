@@ -338,7 +338,12 @@ msvcrt_putch_impl(PyObject *module, char char_value)
 
     _Py_BEGIN_SUPPRESS_IPH
     errno = 0;
+#ifdef _Py_LEGACY_WINDOWS
+    // Some system CRTs report success even without an attached console.
+    res = GetConsoleOutputCP() ? _putch(char_value) : EOF;
+#else
     res = _putch(char_value);
+#endif
     _Py_END_SUPPRESS_IPH
 
     if (res == EOF) {
@@ -366,7 +371,11 @@ msvcrt_putwch_impl(PyObject *module, int unicode_char)
 
     _Py_BEGIN_SUPPRESS_IPH
     errno = 0;
+#ifdef _Py_LEGACY_WINDOWS
+    res = GetConsoleOutputCP() ? _putwch(unicode_char) : WEOF;
+#else
     res = _putwch(unicode_char);
+#endif
     _Py_END_SUPPRESS_IPH
 
     if (res == WEOF) {

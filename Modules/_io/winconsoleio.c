@@ -64,6 +64,49 @@ char _get_console_type(HANDLE handle) {
     return 'w';
 }
 
+static char
+console_name_type(const wchar_t *name)
+{
+    if (!_wcsicmp(name, L"CONIN$")) {
+        return 'r';
+    }
+    if (!_wcsicmp(name, L"CONOUT$")) {
+        return 'w';
+    }
+    if (!_wcsicmp(name, L"CON")) {
+        return 'x';
+    }
+    return '\0';
+}
+
+#ifdef _Py_LEGACY_WIN9X
+static char
+win9x_console_path_type(const wchar_t *path)
+{
+    const wchar_t *basename = wcsrchr(path, L'\\');
+    if (basename == NULL) {
+        return '\0';
+    }
+    char type = console_name_type(basename + 1);
+    if (!type) {
+        return '\0';
+    }
+
+    HANDLE handle;
+    char actual = '\0';
+    Py_BEGIN_ALLOW_THREADS
+    // GetConsoleMode requires read access for both console buffers.
+    handle = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                         NULL, OPEN_EXISTING, 0, NULL);
+    if (handle != INVALID_HANDLE_VALUE) {
+        actual = _get_console_type(handle);
+        CloseHandle(handle);
+    }
+    Py_END_ALLOW_THREADS
+    return actual && (type == 'x' || type == actual) ? type : '\0';
+}
+#endif
+
 char _PyIO_get_console_type(PyObject *path_or_fd) {
     int fd = PyLong_AsLong(path_or_fd);
     PyErr_Clear();
@@ -88,14 +131,7 @@ char _PyIO_get_console_type(PyObject *path_or_fd) {
         return '\0';
     }
 
-    char m = '\0';
-    if (!_wcsicmp(decoded_wstr, L"CONIN$")) {
-        m = 'r';
-    } else if (!_wcsicmp(decoded_wstr, L"CONOUT$")) {
-        m = 'w';
-    } else if (!_wcsicmp(decoded_wstr, L"CON")) {
-        m = 'x';
-    }
+    char m = console_name_type(decoded_wstr);
     if (m) {
         PyMem_Free(decoded_wstr);
         return m;
@@ -121,13 +157,15 @@ char _PyIO_get_console_type(PyObject *path_or_fd) {
             name[1] == L'\\' && name[0] == L'\\') {
             name += 4;
         }
-        if (!_wcsicmp(name, L"CONIN$")) {
-            m = 'r';
-        } else if (!_wcsicmp(name, L"CONOUT$")) {
-            m = 'w';
-        } else if (!_wcsicmp(name, L"CON")) {
-            m = 'x';
+        m = console_name_type(name);
+#ifdef _Py_LEGACY_WIN9X
+        extern BOOL legacy_win9x(void);
+        if (!m && legacy_win9x()) {
+            // Win9x can open an alias like C:\\CON even when
+            // GetFullPathName leaves the directory in the name.
+            m = win9x_console_path_type(pname_buf);
         }
+#endif
     }
 
     if (pname_buf != name_buf)

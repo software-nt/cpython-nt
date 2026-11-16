@@ -7,11 +7,14 @@ Licensed to the PSF under a contributor agreement.
 import logging
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import sysconfig
 import types
 import shlex
+lazy from importlib import resources
+lazy from pathlib import Path
 
 
 CORE_VENV_DEPS = ('pip',)
@@ -354,10 +357,9 @@ class EnvBuilder:
             exe_stem = os.path.splitext(exename)[0]
             exe_d = '_d' if os.path.normcase(exe_stem).endswith('_d') else ''
             if sysconfig.is_python_build():
-                scripts = dirname
+                scripts = Path(dirname)
             else:
-                scripts = os.path.join(os.path.dirname(__file__),
-                                       'scripts', 'nt')
+                scripts = resources.files(__name__) / 'scripts' / 'nt'
             if not sysconfig.get_config_var("Py_GIL_DISABLED"):
                 python_exe = os.path.join(dirname, f'python{exe_d}.exe')
                 pythonw_exe = os.path.join(dirname, f'pythonw{exe_d}.exe')
@@ -367,8 +369,8 @@ class EnvBuilder:
                     'pythonw.exe': pythonw_exe,
                     f'pythonw{exe_d}.exe': pythonw_exe,
                 }
-                python_exe = os.path.join(scripts, f'venvlauncher{exe_d}.exe')
-                pythonw_exe = os.path.join(scripts, f'venvwlauncher{exe_d}.exe')
+                python_exe = scripts / f'venvlauncher{exe_d}.exe'
+                pythonw_exe = scripts / f'venvwlauncher{exe_d}.exe'
                 copy_sources = {
                     'python.exe': python_exe,
                     f'python{exe_d}.exe': python_exe,
@@ -392,8 +394,8 @@ class EnvBuilder:
                     f'pythonw{exe_t}.exe': pythonw_exe,
                     f'pythonw{exe_t}{exe_d}.exe': pythonw_exe,
                 }
-                python_exe = os.path.join(scripts, f'venvlaunchert{exe_d}.exe')
-                pythonw_exe = os.path.join(scripts, f'venvwlaunchert{exe_d}.exe')
+                python_exe = scripts / f'venvlaunchert{exe_d}.exe'
+                pythonw_exe = scripts / f'venvwlaunchert{exe_d}.exe'
                 copy_sources = {
                     'python.exe': python_exe,
                     f'python{exe_d}.exe': python_exe,
@@ -438,7 +440,12 @@ class EnvBuilder:
                 for dest, src in copy_sources.items():
                     dest = os.path.join(binpath, dest)
                     try:
-                        shutil.copy2(src, dest)
+                        with resources.as_file(src) as path:
+                            shutil.copy2(path, dest)
+                        # Launchers from read-only media must still be removable.
+                        mode = os.stat(dest).st_mode
+                        if not mode & stat.S_IWRITE:
+                            os.chmod(dest, mode | stat.S_IWRITE)
                     except OSError:
                         logger.warning('Unable to copy %r to %r', src, dest)
 
@@ -469,7 +476,13 @@ class EnvBuilder:
         env['PYTHONSAFEPATH'] = '1'
         kwargs['cwd'] = context.env_dir
         kwargs['executable'] = context.env_exec_cmd
-        subprocess.check_output(args, **kwargs)
+        if os.name == 'nt' and sys.getwindowsversion().major < 6:
+            # Use the parent's streams on systems without selective handle
+            # inheritance. Keep other inheritable handles out of the child.
+            kwargs.pop('stderr', None)
+            subprocess.check_call(args, **kwargs)
+        else:
+            subprocess.check_output(args, **kwargs)
 
     def _setup_pip(self, context):
         """Installs or upgrades pip in a virtual environment"""
@@ -487,9 +500,8 @@ class EnvBuilder:
         'scripts' directory in the venv package is used as the source of
         scripts to install.
         """
-        path = os.path.abspath(os.path.dirname(__file__))
-        path = os.path.join(path, 'scripts')
-        self.install_scripts(context, path)
+        with resources.as_file(resources.files(__name__) / 'scripts') as path:
+            self.install_scripts(context, os.fspath(path))
 
     def post_setup(self, context):
         """
@@ -533,6 +545,9 @@ class EnvBuilder:
         def quote_bat(s):
             return s
 
+        def quote_command_com(s):
+            return s.replace('%', '%%')
+
         def quote_fish(s):
             # gh-160782: fish reads \\ and \' as escapes inside single quotes
             s = s.replace('\\', '\\\\').replace("'", "\\'")
@@ -544,7 +559,27 @@ class EnvBuilder:
         if script_path.endswith('.ps1'):
             quote = quote_ps1
         elif script_path.endswith('.bat'):
-            quote = quote_bat
+            if (os.name == 'nt' and sys.getwindowsversion().platform == 1
+                    and os.path.basename(os.path.dirname(script_path)) == 'win9x'):
+                from _winapi import GetShortPathName
+                if '__VENV_BIN_PATH__' in text:
+                    replacements['__VENV_BIN_PATH__'] = GetShortPathName(context.bin_path)
+                # COMMAND.COM interprets these characters as redirection or
+                # line breaks in an unquoted SET command.
+                prompt = context.prompt.translate(str.maketrans({
+                    char: '?' for char in '<>|"\r\n\0'
+                }))
+                replacements['__VENV_PROMPT__'] = prompt.encode('mbcs', 'replace').decode('mbcs')
+                quote = quote_command_com
+            else:
+                quote = quote_bat
+                if '__VENV_SET_ENV__' in text:
+                    command = '@set "VIRTUAL_ENV=__VENV_DIR__"'
+                    if os.name == 'nt' and sys.getwindowsversion().major < 6:
+                        # Old cmd.exe cannot reliably read a UTF-8 path from
+                        # the batch file. Resolve it from the script location.
+                        command = '@for %%a in ("%~dp0..") do @set "VIRTUAL_ENV=%%~fa"'
+                    text = text.replace('__VENV_SET_ENV__', command)
         elif script_path.endswith('.fish'):
             quote = quote_fish
         else:
@@ -571,6 +606,10 @@ class EnvBuilder:
         """
         binpath = context.bin_path
         plen = len(path)
+        platform_dir = os.name
+        if (os.name == 'nt' and sys.getwindowsversion().platform == 1
+                and os.path.isdir(os.path.join(path, 'win9x'))):
+            platform_dir = 'win9x'
         if os.name == 'nt':
             def skip_file(f):
                 f = os.path.normcase(f)
@@ -582,7 +621,7 @@ class EnvBuilder:
         for root, dirs, files in os.walk(path):
             if root == path:  # at top-level, remove irrelevant dirs
                 for d in dirs[:]:
-                    if d not in ('common', os.name):
+                    if d not in ('common', platform_dir):
                         dirs.remove(d)
                 continue  # ignore files in top level
             for f in files:
@@ -600,14 +639,16 @@ class EnvBuilder:
                 if os.name == 'nt' and srcfile.endswith(('.exe', '.pdb')):
                     shutil.copy2(srcfile, dstfile)
                     continue
-                with open(srcfile, 'rb') as f:
-                    data = f.read()
+                with open(srcfile, 'rb') as stream:
+                    data = stream.read()
                 try:
                     context.script_path = srcfile
-                    new_data = (
-                        self.replace_variables(data.decode('utf-8'), context)
-                            .encode('utf-8')
-                    )
+                    text = self.replace_variables(data.decode('utf-8'), context)
+                    if platform_dir == 'win9x' and f.endswith('.bat'):
+                        text = text.replace('\r\n', '\n').replace('\n', '\r\n')
+                        new_data = text.encode('mbcs')
+                    else:
+                        new_data = text.encode('utf-8')
                 except UnicodeError as e:
                     logger.warning('unable to copy script %r, '
                                    'may be binary: %s', srcfile, e)

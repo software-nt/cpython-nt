@@ -1147,8 +1147,15 @@ class GeneralModuleTests(unittest.TestCase):
 
         # we don't test socket_helper.HOSTv6 because there's a chance it doesn't have
         # a matching name entry (e.g. 'ip6-localhost')
-        for host in [socket_helper.HOSTv4]:
-            self.assertIn(host, socket.gethostbyaddr(host)[2])
+        host = socket_helper.HOSTv4
+        try:
+            _, _, addresses = socket.gethostbyaddr(host)
+        except socket.herror as exc:
+            # Win9x can have no reverse record for loopback (WSANO_DATA).
+            if not os_helper.is_win9x or exc.errno != 11004:
+                raise
+        else:
+            self.assertIn(host, addresses)
 
     def test_host_resolution_bad_address(self):
         # These are all malformed IP addresses and expected not to resolve to
@@ -1551,18 +1558,7 @@ class GeneralModuleTests(unittest.TestCase):
         # Testing getsockname()
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.addCleanup(sock.close)
-
-        # Since find_unused_port() is inherently subject to race conditions, we
-        # call it a couple times if necessary.
-        for i in itertools.count():
-            port = socket_helper.find_unused_port()
-            try:
-                sock.bind(("0.0.0.0", port))
-            except OSError as e:
-                if e.errno != errno.EADDRINUSE or i == 5:
-                    raise
-            else:
-                break
+        sock.bind(("0.0.0.0", 0))
 
         name = sock.getsockname()
         # XXX(nnorwitz): http://tinyurl.com/os5jz seems to indicate
@@ -1574,7 +1570,7 @@ class GeneralModuleTests(unittest.TestCase):
             # Probably name lookup wasn't set up right; skip this test
             self.skipTest('name lookup failure')
         self.assertIn(name[0], ("0.0.0.0", my_ip_addr), '%s invalid' % name[0])
-        self.assertEqual(name[1], port)
+        self.assertGreater(name[1], 0)
 
     def testGetSockOpt(self):
         # Testing getsockopt()
@@ -1687,7 +1683,12 @@ class GeneralModuleTests(unittest.TestCase):
         s = socket.socket()
         self.addCleanup(s.close)
         self.assertRaises(ValueError, s.ioctl, -1, None)
-        s.ioctl(socket.SIO_KEEPALIVE_VALS, (1, 100, 100))
+        try:
+            s.ioctl(socket.SIO_KEEPALIVE_VALS, (1, 100, 100))
+        except OSError as exc:
+            # SIO_KEEPALIVE_VALS was introduced in Windows 2000.
+            if sys.getwindowsversion().major >= 5 or exc.winerror not in (10022, 10045):
+                raise
 
     @unittest.skipUnless(os.name == "nt", "Windows specific")
     @unittest.skipUnless(hasattr(socket, 'SIO_LOOPBACK_FAST_PATH'),
@@ -1699,9 +1700,9 @@ class GeneralModuleTests(unittest.TestCase):
             s.ioctl(socket.SIO_LOOPBACK_FAST_PATH, True)
         except OSError as exc:
             WSAEOPNOTSUPP = 10045
-            if exc.winerror == WSAEOPNOTSUPP:
-                self.skipTest("SIO_LOOPBACK_FAST_PATH is defined but "
-                              "doesn't implemented in this Windows version")
+            if (exc.winerror == WSAEOPNOTSUPP or
+                (sys.getwindowsversion()[:2] < (6, 2) and exc.winerror == 10022)):
+                self.skipTest("Windows does not support SIO_LOOPBACK_FAST_PATH")
             raise
         self.assertRaises(TypeError, s.ioctl, socket.SIO_LOOPBACK_FAST_PATH, None)
 
@@ -1727,7 +1728,11 @@ class GeneralModuleTests(unittest.TestCase):
         # port number or None
         # Issue #26936: this fails on Android before API level 23.
         if not (support.is_android and platform.android_ver().api_level < 23):
-            socket.getaddrinfo(HOST, "http")
+            # The Win9x and NT 4 services files can omit HTTP.
+            service = "http"
+            if support.MS_WINDOWS and sys.getwindowsversion().major < 5:
+                service = "ftp"
+            socket.getaddrinfo(HOST, service)
         socket.getaddrinfo(HOST, 80)
         socket.getaddrinfo(HOST, None)
         # test family and socktype filters
@@ -5984,7 +5989,12 @@ class UnbufferedFileObjectClassTestCase(FileObjectClassTestCase):
         self.serv_skipped = None
         self.serv_conn.setblocking(False)
         # Try to saturate the socket buffer pipe with repeated large writes.
-        BIG = b"x" * support.SOCK_MAX_SIZE
+        size = support.SOCK_MAX_SIZE
+        if os_helper.is_win9x:
+            # Keep each send within the old Winsock buffer allocation limit.
+            self.serv_conn.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+            size = 16 * 1024
+        BIG = b"x" * size
         LIMIT = 10
         # The first write() succeeds since a chunk of data can be buffered
         n = self.write_file.write(BIG)
@@ -6709,8 +6719,7 @@ class ContextManagersTest(ThreadedTCPSocketTest):
     def testCreateConnectionClose(self):
         conn, addr = self.serv.accept()
         self.addCleanup(conn.close)
-        data = conn.recv(1024)
-        conn.sendall(data)
+        self.assertEqual(conn.recv(1024), b'')
 
     def _testCreateConnectionClose(self):
         address = self.serv.getsockname()
@@ -6721,6 +6730,14 @@ class ContextManagersTest(ThreadedTCPSocketTest):
 
 
 class InheritanceTest(unittest.TestCase):
+    def assertNoninheritable(self, sock):
+        try:
+            self.assertFalse(sock.get_inheritable())
+        except OSError as exc:
+            # Win9x cannot query inheritance flags on Winsock sockets.
+            if not os_helper.is_win9x or exc.winerror != 120:
+                raise
+
     @unittest.skipUnless(hasattr(socket, "SOCK_CLOEXEC"),
                          "SOCK_CLOEXEC not defined")
     @support.requires_linux_version(2, 6, 28)
@@ -6733,7 +6750,7 @@ class InheritanceTest(unittest.TestCase):
     def test_default_inheritable(self):
         sock = socket.socket()
         with sock:
-            self.assertEqual(sock.get_inheritable(), False)
+            self.assertNoninheritable(sock)
 
     def test_dup(self):
         sock = socket.socket()
@@ -6741,12 +6758,19 @@ class InheritanceTest(unittest.TestCase):
             newsock = sock.dup()
             sock.close()
             with newsock:
-                self.assertEqual(newsock.get_inheritable(), False)
+                self.assertEqual(newsock.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE),
+                                 socket.SOCK_STREAM)
+                self.assertNoninheritable(newsock)
 
     def test_set_inheritable(self):
         sock = socket.socket()
         with sock:
-            sock.set_inheritable(True)
+            try:
+                sock.set_inheritable(True)
+            except OSError as exc:
+                if not os_helper.is_win9x or exc.winerror != 120:
+                    raise
+                return
             self.assertEqual(sock.get_inheritable(), True)
 
             sock.set_inheritable(False)
@@ -6783,8 +6807,8 @@ class InheritanceTest(unittest.TestCase):
         s1, s2 = socket.socketpair()
         self.addCleanup(s1.close)
         self.addCleanup(s2.close)
-        self.assertEqual(s1.get_inheritable(), False)
-        self.assertEqual(s2.get_inheritable(), False)
+        self.assertNoninheritable(s1)
+        self.assertNoninheritable(s2)
 
 
 @unittest.skipUnless(hasattr(socket, "SOCK_NONBLOCK"),
@@ -6957,7 +6981,10 @@ class SendfileUsingSendTest(ThreadedTCPSocketTest):
     Test the send() implementation of socket.sendfile().
     """
 
-    FILESIZE = (10 * 1024 * 1024)  # 10 MiB
+    # Loopback transfers are slow on Win9x. Keep enough data to exercise
+    # multiple sends and fill the socket buffers in the timeout case.
+    FILESIZE = 512 * 1024 if os_helper.is_win9x else 10 * 1024 * 1024
+    COUNT = 256 * 1024 + 7 if os_helper.is_win9x else 5_000_007
     BUFSIZE = 8192
     FILEDATA = b""
     TIMEOUT = support.LOOPBACK_TIMEOUT
@@ -7085,14 +7112,14 @@ class SendfileUsingSendTest(ThreadedTCPSocketTest):
         sock = socket.create_connection(address,
                                         timeout=support.LOOPBACK_TIMEOUT)
         with sock, file:
-            count = 5000007
+            count = self.COUNT
             meth = self.meth_from_sock(sock)
             sent = meth(file, count=count)
             self.assertEqual(sent, count)
             self.assertEqual(file.tell(), count)
 
     def testCount(self):
-        count = 5000007
+        count = self.COUNT
         conn = self.accept_conn()
         data = self.recv_data(conn)
         self.assertEqual(len(data), count)
@@ -7452,7 +7479,13 @@ class TestQuickackFlag(unittest.TestCase):
         sock = socket.socket(family=socket.AF_INET, type=socket.SOCK_STREAM,
                              proto=socket.IPPROTO_TCP)
         with sock:
-            self.check_set_quickack(sock)
+            try:
+                self.check_set_quickack(sock)
+            except OSError as exc:
+                if (not support.MS_WINDOWS or sys.getwindowsversion()[:2] > (5, 0)
+                    or exc.winerror not in (10022, 10042, 10045)):
+                    raise
+                self.skipTest("Winsock does not support setting TCP_QUICKACK")
 
 
 @unittest.skipUnless(sys.platform.startswith("win"), "requires Windows")
@@ -7483,8 +7516,24 @@ class TestMSWindowsTCPFlags(unittest.TestCase):
 class CreateServerTest(unittest.TestCase):
 
     def test_address(self):
-        port = socket_helper.find_unused_port()
-        with socket.create_server(("127.0.0.1", port)) as sock:
+        # Another bind can claim the port after find_unused_port releases it.
+        address_in_use = (errno.EADDRINUSE,
+                          getattr(errno, 'WSAEADDRINUSE', errno.EADDRINUSE))
+        legacy_windows = (support.MS_WINDOWS and sys.getwindowsversion()[:2] <= (5, 0))
+        for attempt in range(6):
+            # Windows 2000 can reject reopening a just-closed ephemeral port.
+            if legacy_windows:
+                port = random.randrange(49152, 65536)
+            else:
+                port = socket_helper.find_unused_port()
+            try:
+                sock = socket.create_server(("127.0.0.1", port))
+            except OSError as exc:
+                if exc.errno not in address_in_use or attempt == 5:
+                    raise
+            else:
+                break
+        with sock:
             self.assertEqual(sock.getsockname()[0], "127.0.0.1")
             self.assertEqual(sock.getsockname()[1], port)
         if socket_helper.IPV6_ENABLED:
@@ -7560,8 +7609,8 @@ class CreateServerFunctionalTest(unittest.TestCase):
             self.assertEqual(sock.recv(1024), b'foo')
 
     def test_tcp4(self):
-        port = socket_helper.find_unused_port()
-        with socket.create_server(("", port)) as sock:
+        with socket.create_server(("", 0)) as sock:
+            _, port = sock.getsockname()
             self.echo_server(sock)
             self.echo_client(("127.0.0.1", port), socket.AF_INET)
 

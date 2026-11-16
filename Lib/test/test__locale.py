@@ -373,6 +373,17 @@ class _LocaleTests(unittest.TestCase):
         if not tested:
             self.skipTest('no suitable locales')
 
+    @unittest.skipUnless(sys.platform == 'win32' and
+                         sys.getwindowsversion().major < 5,
+                         'requires the legacy Windows locale parser')
+    def test_legacy_windows_locale_codepage(self):
+        for category in (LC_NUMERIC, LC_ALL):
+            with self.subTest(category=category):
+                old_locale = setlocale(category)
+                with self.assertRaises(Error):
+                    setlocale(category, 'fr_FR.ISO8859-1')
+                self.assertEqual(setlocale(category), old_locale)
+
 
 if __name__ == '__main__':
     unittest.main()

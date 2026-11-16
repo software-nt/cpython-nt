@@ -156,16 +156,13 @@ class RunTests:
             yield from self.case_groups
 
     def json_file_use_stdout(self) -> bool:
-        # Use STDOUT in two cases:
-        #
-        # - If --python command line option is used;
-        # - On Emscripten and WASI.
-        #
-        # On other platforms, UNIX_FD or WINDOWS_HANDLE can be used.
+        # A pre-Vista worker cannot selectively inherit a separate JSON
+        # handle alongside its redirected standard streams.
         return (
             bool(self.python_cmd)
             or support.is_emscripten
             or support.is_wasi
+            or (sys.platform == 'win32' and sys.getwindowsversion().major < 6)
         )
 
     def create_python_cmd(self) -> list[str]:

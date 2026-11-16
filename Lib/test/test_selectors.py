@@ -292,6 +292,9 @@ class BaseSelectorTestCase:
 
         sock1, sock2 = self.make_socketpair()
         sock2.send(b"foo")
+        # Wait for the peer's data to arrive before selecting for both events.
+        sock1.settimeout(support.SHORT_TIMEOUT)
+        self.assertEqual(sock1.recv(1, socket.MSG_PEEK), b"f")
         my_key = s.register(sock1, selectors.EVENT_READ | selectors.EVENT_WRITE)
 
         seen_read, seen_write = False, False

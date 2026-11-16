@@ -16,6 +16,11 @@
 typedef NTSTATUS (NTAPI *FileInfoOp)(HANDLE, PIO_STATUS_BLOCK, void *, ULONG,
                                         FILE_INFORMATION_CLASS);
 typedef ULONG (NTAPI *NtStatusToError)(NTSTATUS);
+typedef BOOLEAN (NTAPI *GetNtPath)(PCWSTR, PUNICODE_STRING, PCWSTR *, void *);
+typedef void (NTAPI *FreeNtPath)(PUNICODE_STRING);
+typedef NTSTATUS (NTAPI *CreatePipeFile)(
+    PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, PIO_STATUS_BLOCK, ULONG,
+    ULONG, ULONG, ULONG, ULONG, ULONG, ULONG, ULONG, ULONG, PLARGE_INTEGER);
 
 __declspec(noreturn) void legacy_unavailable(const char *name)
 {
@@ -287,6 +292,18 @@ void WINAPI legacy_DeleteProcThreadAttributeList(LPPROC_THREAD_ATTRIBUTE_LIST li
     }
 }
 
+HANDLE WINAPI legacy_OpenThread(DWORD access, BOOL inherit, DWORD thread_id)
+{
+    typedef HANDLE (WINAPI *Open)(DWORD, BOOL, DWORD);
+    Open native = (Open)GetProcAddress(
+        GetModuleHandleA("kernel32.dll"), "OpenThread");
+    if (native != NULL) {
+        return native(access, inherit, thread_id);
+    }
+    SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
+    return NULL;
+}
+
 DWORD WINAPI legacy_GetActiveProcessorCount(WORD group)
 {
     typedef DWORD (WINAPI *GetCount)(WORD);
@@ -382,6 +399,41 @@ int legacy_wcscpy_s(wchar_t *destination, size_t capacity, const wchar_t *source
     return errno = ERANGE;
 }
 
+int legacy_wcsncpy_s(wchar_t *destination, size_t capacity,
+                     const wchar_t *source, size_t count)
+{
+    if (count == 0 && destination == NULL && capacity == 0) {
+        return 0;
+    }
+    if (destination == NULL || capacity == 0) {
+        return errno = EINVAL;
+    }
+    if (count == 0) {
+        destination[0] = L'\0';
+        return 0;
+    }
+    if (source == NULL) {
+        destination[0] = L'\0';
+        return errno = EINVAL;
+    }
+
+    size_t limit = count < capacity - 1 ? count : capacity - 1;
+    size_t length = 0;
+    while (length < limit && source[length] != L'\0') {
+        destination[length] = source[length];
+        length++;
+    }
+    destination[length] = L'\0';
+    if (length == count || source[length] == L'\0') {
+        return 0;
+    }
+    if (count == (size_t)-1) {  /* _TRUNCATE */
+        return STRUNCATE;
+    }
+    destination[0] = L'\0';
+    return errno = ERANGE;
+}
+
 BOOL WINAPI legacy_GetFileInformationByHandleEx(HANDLE file, FILE_INFO_BY_HANDLE_CLASS type,
                                                void *buffer, DWORD size)
 {
@@ -403,12 +455,19 @@ BOOL WINAPI legacy_GetFileInformationByHandleEx(HANDLE file, FILE_INFO_BY_HANDLE
         native_type = FileAttributeTagInformation;
         break;
     case FileIdInfo: {
+        typedef BOOL (WINAPI *GetFileInfo)(HANDLE, FILE_INFO_BY_HANDLE_CLASS,
+                                           void *, DWORD);
         BY_HANDLE_FILE_INFORMATION info;
         FILE_ID_INFO *id = buffer;
         ULARGE_INTEGER index;
         if (size < sizeof(*id)) {
             SetLastError(ERROR_INSUFFICIENT_BUFFER);
             return FALSE;
+        }
+        GetFileInfo get_info = (GetFileInfo)GetProcAddress(
+            GetModuleHandleA("kernel32.dll"), "GetFileInformationByHandleEx");
+        if (get_info && get_info(file, type, buffer, size)) {
+            return TRUE;
         }
         if (!GetFileInformationByHandle(file, &info))
             return FALSE;
@@ -478,15 +537,115 @@ legacy_SetFileInformationByHandle(HANDLE file, FILE_INFO_BY_HANDLE_CLASS type,
     return TRUE;
 }
 
+DWORD WINAPI legacy_GetLongPathNameW(LPCWSTR path, LPWSTR buffer, DWORD capacity);
+
+/* Find the drive whose DOS device target is the volume of the file handle.
+   The boundary check rules out partial matches such as HarddiskVolume1
+   matching HarddiskVolume10. Prefer the volume root to a SUBST mapping. */
+static wchar_t
+legacy_dos_drive(const UNICODE_STRING *name, size_t *prefix_length)
+{
+    typedef DWORD (WINAPI *QueryDevice)(LPCWSTR, LPWSTR, DWORD);
+    QueryDevice query = (QueryDevice)GetProcAddress(
+        GetModuleHandleA("kernel32.dll"), "QueryDosDeviceW");
+    if (!query) {
+        return 0;
+    }
+    size_t length = name->Length / sizeof(wchar_t);
+    wchar_t drive[3] = {L'A', L':', L'\0'};
+    wchar_t best = 0;
+    size_t best_length = length;
+    DWORD drives = GetLogicalDrives();
+    for (; drives; drives >>= 1, drive[0]++) {
+        wchar_t target[MAX_PATH];
+        if (!(drives & 1) || !query(drive, target, MAX_PATH)) {
+            continue;
+        }
+        size_t target_length = wcslen(target);
+        if (target_length && target_length < best_length &&
+            name->Buffer[target_length] == L'\\' &&
+            _wcsnicmp(name->Buffer, target, target_length) == 0)
+        {
+            best = drive[0];
+            best_length = target_length;
+        }
+    }
+    *prefix_length = best_length;
+    return best;
+}
+
 DWORD WINAPI legacy_GetFinalPathNameByHandleW(HANDLE file, LPWSTR path, DWORD capacity, DWORD flags)
 {
     typedef DWORD (WINAPI *GetFinalPath)(HANDLE, LPWSTR, DWORD, DWORD);
-    GetFinalPath get_path = (GetFinalPath)GetProcAddress(GetModuleHandleW(L"kernel32.dll"),
+    GetFinalPath get_path = (GetFinalPath)GetProcAddress(GetModuleHandleA("kernel32.dll"),
                                                         "GetFinalPathNameByHandleW");
     if (get_path)
         return get_path(file, path, capacity, flags);
-    SetLastError(ERROR_NOT_SUPPORTED);
-    return 0;
+
+    HMODULE ntdll = GetModuleHandleA("ntdll.dll");
+    typedef NTSTATUS (NTAPI *QueryObject)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+    QueryObject query = ntdll ? (QueryObject)GetProcAddress(ntdll, "NtQueryObject") : NULL;
+    if (!query || flags != VOLUME_NAME_DOS ||
+        (GetFileType(file) & ~FILE_TYPE_REMOTE) != FILE_TYPE_DISK)
+    {
+        SetLastError(ERROR_NOT_SUPPORTED);
+        return 0;
+    }
+
+    struct {
+        UNICODE_STRING name;
+        wchar_t storage[MAX_PATH];
+    } local;
+    UNICODE_STRING *name = &local.name;
+    ULONG required = 0;
+    enum { object_name_information = 1 };
+    NTSTATUS status = query(file, object_name_information, name, sizeof(local), &required);
+    if (status < 0 && required > sizeof(local)) {
+        name = malloc(required);
+        if (!name) {
+            SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+            return 0;
+        }
+        status = query(file, object_name_information, name, required, &required);
+    }
+
+    DWORD result = 0;
+    if (status >= 0 && name->Length && name->Buffer) {
+        size_t offset;
+        wchar_t drive = legacy_dos_drive(name, &offset);
+        if (drive) {
+            size_t suffix_length = name->Length / sizeof(wchar_t) - offset;
+            size_t length = 6 + suffix_length;  /* \\?\ plus the drive letter and colon */
+            if (length >= capacity) {
+                result = (DWORD)length + 1;
+            } else {
+                wmemcpy(path, L"\\\\?\\A:", 6);
+                path[4] = drive;
+                wmemcpy(path + 6, name->Buffer + offset, suffix_length);
+                path[length] = L'\0';
+                result = (DWORD)length;
+
+                /* Some file systems return 8.3 names for parent components. */
+                wchar_t expanded[MAX_PATH];
+                DWORD count = legacy_GetLongPathNameW(path, expanded, MAX_PATH);
+                if (count && count < MAX_PATH) {
+                    if (count < capacity) {
+                        wmemcpy(path, expanded, count + 1);
+                        result = count;
+                    } else {
+                        result = count + 1;
+                    }
+                }
+            }
+        }
+    }
+    if (name != &local.name) {
+        free(name);
+    }
+    if (!result) {
+        SetLastError(ERROR_NOT_SUPPORTED);
+    }
+    return result;
 }
 
 BOOL WINAPI
@@ -536,19 +695,9 @@ legacy_GetVolumePathNameW(LPCWSTR path, LPWSTR volume, DWORD capacity)
     return TRUE;
 }
 
-DWORD WINAPI
-legacy_GetLongPathNameW(LPCWSTR path, LPWSTR buffer, DWORD capacity)
+static DWORD
+legacy_expand_path(LPCWSTR path, LPWSTR buffer, DWORD capacity, BOOL normalize_case)
 {
-    typedef DWORD (WINAPI *GetLongPath)(LPCWSTR, LPWSTR, DWORD);
-    GetLongPath get_path = (GetLongPath)GetProcAddress(
-        GetModuleHandleA("kernel32.dll"), "GetLongPathNameW");
-    if (get_path) {
-        DWORD length = get_path(path, buffer, capacity);
-        if (length || GetLastError() != ERROR_CALL_NOT_IMPLEMENTED) {
-            return length;
-        }
-    }
-
     size_t input_length = wcslen(path);
     if (!input_length || input_length >= MAX_PATH) {
         SetLastError(input_length ? ERROR_FILENAME_EXCED_RANGE : ERROR_INVALID_NAME);
@@ -597,8 +746,8 @@ legacy_GetLongPathNameW(LPCWSTR path, LPWSTR buffer, DWORD capacity)
                 return 0;
             }
             FindClose(find);
-            if (*data.cAlternateFileName &&
-                _wcsicmp(data.cAlternateFileName, part) == 0)
+            if (normalize_case || (*data.cAlternateFileName &&
+                _wcsicmp(data.cAlternateFileName, part) == 0))
             {
                 name = data.cFileName;
             }
@@ -620,6 +769,42 @@ legacy_GetLongPathNameW(LPCWSTR path, LPWSTR buffer, DWORD capacity)
     wmemcpy(buffer, long_path, length + 1);
     return (DWORD)length;
 }
+
+DWORD WINAPI
+legacy_GetLongPathNameW(LPCWSTR path, LPWSTR buffer, DWORD capacity)
+{
+    typedef DWORD (WINAPI *GetLongPath)(LPCWSTR, LPWSTR, DWORD);
+    GetLongPath get_path = (GetLongPath)GetProcAddress(
+        GetModuleHandleA("kernel32.dll"), "GetLongPathNameW");
+    if (get_path) {
+        DWORD length = get_path(path, buffer, capacity);
+        if (length || GetLastError() != ERROR_CALL_NOT_IMPLEMENTED) {
+            return length;
+        }
+    }
+    return legacy_expand_path(path, buffer, capacity, FALSE);
+}
+
+#ifdef _Py_LEGACY_WIN9X
+DWORD
+legacy_win9x_finalpath(LPCWSTR path, LPWSTR buffer, DWORD capacity)
+{
+    if (wcsncmp(path, L"\\\\?\\", 4) == 0) {
+        SetLastError(ERROR_BAD_NETPATH);
+        return 0;
+    }
+    wchar_t absolute[MAX_PATH];
+    DWORD length = GetFullPathNameW(path, MAX_PATH, absolute, NULL);
+    if (!length) {
+        return 0;
+    }
+    if (length >= MAX_PATH) {
+        SetLastError(ERROR_FILENAME_EXCED_RANGE);
+        return 0;
+    }
+    return legacy_expand_path(absolute, buffer, capacity, TRUE);
+}
+#endif
 
 HANDLE WINAPI
 legacy_FindFirstVolumeW(LPWSTR volume, DWORD capacity)
@@ -727,6 +912,135 @@ legacy_RegDeleteKeyExW(HKEY key, LPCWSTR sub_key, REGSAM access, DWORD reserved)
                       : ERROR_CALL_NOT_IMPLEMENTED;
 }
 
+LSTATUS WINAPI legacy_RegDeleteTreeW(HKEY key, LPCWSTR sub_key);
+
+static LSTATUS
+delete_registry_children(HKEY key)
+{
+    // Allow 256 characters and the terminator, as in winreg.EnumKey.
+    wchar_t name[257];
+    for (;;) {
+        DWORD size = sizeof(name) / sizeof(name[0]);
+        LSTATUS status = RegEnumKeyExW(key, 0, name, &size, NULL,
+                                       NULL, NULL, NULL);
+        if (status == ERROR_NO_MORE_ITEMS) {
+            return ERROR_SUCCESS;
+        }
+        if (status != ERROR_SUCCESS) {
+            return status;
+        }
+        status = legacy_RegDeleteTreeW(key, name);
+        if (status != ERROR_SUCCESS) {
+            return status;
+        }
+    }
+}
+
+static LSTATUS
+delete_registry_values(HKEY key)
+{
+    DWORD capacity = 256;
+    wchar_t *name = malloc(capacity * sizeof(*name));
+    if (!name) {
+        return ERROR_NOT_ENOUGH_MEMORY;
+    }
+    LSTATUS status;
+    for (;;) {
+        DWORD size = capacity;
+        status = RegEnumValueW(key, 0, name, &size, NULL, NULL, NULL, NULL);
+        if (status == ERROR_NO_MORE_ITEMS) {
+            status = ERROR_SUCCESS;
+            break;
+        }
+        if (status == ERROR_MORE_DATA && capacity <= MAXDWORD / 4) {
+            capacity *= 2;
+            wchar_t *larger = realloc(name, capacity * sizeof(*name));
+            if (!larger) {
+                status = ERROR_NOT_ENOUGH_MEMORY;
+                break;
+            }
+            name = larger;
+            continue;
+        }
+        if (status != ERROR_SUCCESS) {
+            break;
+        }
+        status = RegDeleteValueW(key, name);
+        if (status != ERROR_SUCCESS) {
+            break;
+        }
+    }
+    free(name);
+    return status;
+}
+
+LSTATUS WINAPI
+legacy_RegDeleteTreeW(HKEY key, LPCWSTR sub_key)
+{
+    typedef LSTATUS (WINAPI *DeleteTree)(HKEY, LPCWSTR);
+    DeleteTree native = (DeleteTree)GetProcAddress(
+        GetModuleHandleA("advapi32.dll"), "RegDeleteTreeW");
+    if (native) {
+        return native(key, sub_key);
+    }
+    if (!sub_key || !*sub_key) {
+        LSTATUS status = delete_registry_children(key);
+        return status == ERROR_SUCCESS ? delete_registry_values(key) : status;
+    }
+
+    DWORD options = REG_OPTION_OPEN_LINK;
+#ifdef _Py_LEGACY_WIN9X
+    extern BOOL legacy_win9x(void);
+    if (legacy_win9x()) {
+        options = 0;
+    }
+#endif
+    typedef NTSTATUS (NTAPI *DeleteKey)(HANDLE);
+    DeleteKey delete_key = NULL;
+    NtStatusToError status_to_error = NULL;
+    if (options != 0) {
+        HMODULE ntdll = GetModuleHandleA("ntdll.dll");
+        delete_key = (DeleteKey)GetProcAddress(ntdll, "NtDeleteKey");
+        status_to_error = (NtStatusToError)GetProcAddress(
+            ntdll, "RtlNtStatusToDosError");
+        if (!delete_key || !status_to_error) {
+            return ERROR_CALL_NOT_IMPLEMENTED;
+        }
+    }
+
+    // Open links themselves so recursion stays within the requested tree.
+    HKEY child;
+    LSTATUS status = RegOpenKeyExW(key, sub_key, options, DELETE |
+                                  KEY_ENUMERATE_SUB_KEYS | KEY_QUERY_VALUE |
+                                  KEY_SET_VALUE, &child);
+    if (status == ERROR_SUCCESS) {
+        status = delete_registry_children(child);
+        if (delete_key && status == ERROR_SUCCESS) {
+            status = status_to_error(delete_key(child));
+        }
+        RegCloseKey(child);
+        if (!delete_key && status == ERROR_SUCCESS) {
+            status = RegDeleteKeyW(key, sub_key);
+        }
+    }
+    return status;
+}
+
+#ifdef _Py_LEGACY_WIN9X
+static unsigned int
+legacy_invariant_case(unsigned int ch, BOOL upper)
+{
+    extern unsigned int _PyUnicode_ToLowercase(unsigned int);
+    extern unsigned int _PyUnicode_ToUppercase(unsigned int);
+    unsigned int mapped = upper ? _PyUnicode_ToUppercase(ch)
+                                : _PyUnicode_ToLowercase(ch);
+    unsigned int original = upper ? _PyUnicode_ToLowercase(mapped)
+                                  : _PyUnicode_ToUppercase(mapped);
+    /* Keep distinct names such as the ohm sign and capital omega distinct. */
+    return original == ch ? mapped : ch;
+}
+#endif
+
 int WINAPI legacy_CompareStringOrdinal(LPCWSTR left, int left_length,
                                       LPCWSTR right, int right_length, BOOL ignore_case)
 {
@@ -735,6 +1049,30 @@ int WINAPI legacy_CompareStringOrdinal(LPCWSTR left, int left_length,
         GetModuleHandleA("kernel32.dll"), "CompareStringOrdinal");
     if (compare)
         return compare(left, left_length, right, right_length, ignore_case);
+#ifdef _Py_LEGACY_WIN9X
+    extern BOOL legacy_win9x(void);
+    if (legacy_win9x()) {
+        if (!left || !right || left_length < -1 || right_length < -1) {
+            SetLastError(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        size_t left_size = left_length == -1 ? wcslen(left) : (size_t)left_length;
+        size_t right_size = right_length == -1 ? wcslen(right) : (size_t)right_length;
+        for (size_t i = 0; i < left_size && i < right_size; i++) {
+            unsigned int a = left[i];
+            unsigned int b = right[i];
+            if (ignore_case) {
+                a = legacy_invariant_case(a, TRUE);
+                b = legacy_invariant_case(b, TRUE);
+            }
+            if (a != b) {
+                return a < b ? CSTR_LESS_THAN : CSTR_GREATER_THAN;
+            }
+        }
+        return left_size == right_size ? CSTR_EQUAL
+             : left_size < right_size ? CSTR_LESS_THAN : CSTR_GREATER_THAN;
+    }
+#endif
     return CompareStringW(LOCALE_SYSTEM_DEFAULT, ignore_case ? NORM_IGNORECASE : 0,
                           left, left_length, right, right_length);
 }
@@ -743,8 +1081,6 @@ BOOL WINAPI
 legacy_CreateHardLinkW(LPCWSTR link, LPCWSTR target, LPSECURITY_ATTRIBUTES security)
 {
     typedef BOOL (WINAPI *CreateLink)(LPCWSTR, LPCWSTR, LPSECURITY_ATTRIBUTES);
-    typedef BOOLEAN (NTAPI *GetNtPath)(PCWSTR, PUNICODE_STRING, PCWSTR *, void *);
-    typedef void (NTAPI *FreeNtPath)(PUNICODE_STRING);
     HMODULE kernel32 = GetModuleHandleA("kernel32.dll");
     CreateLink create_link = (CreateLink)GetProcAddress(kernel32, "CreateHardLinkW");
     if (create_link) {
@@ -814,6 +1150,166 @@ BOOLEAN WINAPI legacy_CreateSymbolicLinkW(LPCWSTR link, LPCWSTR target, DWORD fl
         return create_link(link, target, flags);
     SetLastError(ERROR_NOT_SUPPORTED);
     return FALSE;
+}
+
+BOOL
+legacy_os_pipe(PHANDLE read, PHANDLE write, LPSECURITY_ATTRIBUTES attributes)
+{
+    DWORD version = GetVersion();
+    if ((version & 0x80000000) || LOBYTE(version) >= 6) {
+        return CreatePipe(read, write, attributes, 0);
+    }
+
+    HMODULE ntdll = GetModuleHandleA("ntdll.dll");
+    CreatePipeFile create = (CreatePipeFile)GetProcAddress(ntdll, "NtCreateNamedPipeFile");
+    NtStatusToError convert_error = (NtStatusToError)GetProcAddress(
+        ntdll, "RtlNtStatusToDosError");
+    BYTE nonce[16];
+    if (!create || !convert_error ||
+        legacy_BCryptGenRandom(NULL, nonce, sizeof(nonce), 2) < 0) {
+        return CreatePipe(read, write, attributes, 0);
+    }
+
+    /* CreatePipe on old NT omits FILE_READ_ATTRIBUTES on the writer.
+       The native creation API lets us request both attribute rights for
+       each endpoint without granting read or write access in reverse. */
+    static const wchar_t hex[] = L"0123456789abcdef";
+    wchar_t path[] = L"\\??\\pipe\\cpython-00000000000000000000000000000000";
+    wchar_t *suffix = path + sizeof(path) / sizeof(path[0]) - 1 - 2 * sizeof(nonce);
+    for (size_t i = 0; i < sizeof(nonce); ++i) {
+        suffix[2 * i] = hex[nonce[i] >> 4];
+        suffix[2 * i + 1] = hex[nonce[i] & 15];
+    }
+
+    UNICODE_STRING name = { sizeof(path) - sizeof(path[0]), sizeof(path), path };
+    OBJECT_ATTRIBUTES object;
+    ULONG flags = OBJ_CASE_INSENSITIVE;
+    if (attributes->bInheritHandle) {
+        flags |= OBJ_INHERIT;
+    }
+    InitializeObjectAttributes(&object, &name, flags, NULL, attributes->lpSecurityDescriptor);
+    IO_STATUS_BLOCK io;
+    LARGE_INTEGER timeout;
+    timeout.QuadPart = -500000;  /* 50 ms in 100 ns units */
+    HANDLE reader;
+    NTSTATUS status = create(&reader, GENERIC_READ | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE,
+                             &object, &io, FILE_SHARE_WRITE, FILE_CREATE,
+                             FILE_SYNCHRONOUS_IO_NONALERT,
+                             0, 0, 0,  /* byte stream, byte read mode, blocking */
+                             1, 4096, 4096, &timeout);
+    if (status < 0) {
+        SetLastError(convert_error(status));
+        return FALSE;
+    }
+
+    /* Convert the NT path prefix \??\ to the Win32 prefix \\.\. */
+    path[1] = L'\\';
+    path[2] = L'.';
+    HANDLE writer = CreateFileW(path, GENERIC_WRITE | FILE_READ_ATTRIBUTES,
+                                0, attributes, OPEN_EXISTING, 0, NULL);
+    if (writer == INVALID_HANDLE_VALUE) {
+        DWORD error = GetLastError();
+        CloseHandle(reader);
+        SetLastError(error);
+        return FALSE;
+    }
+    *read = reader;
+    *write = writer;
+    return TRUE;
+}
+
+HANDLE
+legacy_create_named_pipe(LPCWSTR path, DWORD open_mode, DWORD pipe_mode,
+                         DWORD instances, DWORD outbound, DWORD inbound,
+                         DWORD timeout_ms, LPSECURITY_ATTRIBUTES security)
+{
+    DWORD version = GetVersion();
+    if ((version & 0x80000000) || LOBYTE(version) >= 5 ||
+        !(open_mode & FILE_FLAG_FIRST_PIPE_INSTANCE)) {
+        return CreateNamedPipeW(path, open_mode, pipe_mode, instances,
+                                outbound, inbound, timeout_ms, security);
+    }
+
+    /* NT 4 ignores FILE_FLAG_FIRST_PIPE_INSTANCE. FILE_CREATE provides
+       the same atomic check while allowing later instances on this name. */
+    const DWORD security_access = WRITE_DAC | WRITE_OWNER | ACCESS_SYSTEM_SECURITY;
+    const DWORD supported_open = PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE |
+                                 FILE_FLAG_OVERLAPPED | FILE_FLAG_WRITE_THROUGH |
+                                 security_access;
+    const DWORD supported_mode = PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_NOWAIT;
+    DWORD direction = open_mode & PIPE_ACCESS_DUPLEX;
+    if (!direction || (open_mode & ~supported_open) || (pipe_mode & ~supported_mode) ||
+        !instances || instances > PIPE_UNLIMITED_INSTANCES) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return INVALID_HANDLE_VALUE;
+    }
+    if (!path ||
+        (wcsncmp(path, L"\\\\.\\", 4) != 0 && wcsncmp(path, L"\\\\?\\", 4) != 0) ||
+        _wcsnicmp(path + 4, L"pipe\\", 5) != 0 || !path[9]) {
+        SetLastError(ERROR_INVALID_NAME);
+        return INVALID_HANDLE_VALUE;
+    }
+
+    HMODULE ntdll = GetModuleHandleA("ntdll.dll");
+    GetNtPath get_path = (GetNtPath)GetProcAddress(ntdll, "RtlDosPathNameToNtPathName_U");
+    FreeNtPath free_path = (FreeNtPath)GetProcAddress(ntdll, "RtlFreeUnicodeString");
+    CreatePipeFile create = (CreatePipeFile)GetProcAddress(ntdll, "NtCreateNamedPipeFile");
+    NtStatusToError convert_error = (NtStatusToError)GetProcAddress(
+        ntdll, "RtlNtStatusToDosError");
+    if (!get_path || !free_path || !create || !convert_error) {
+        SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
+        return INVALID_HANDLE_VALUE;
+    }
+
+    UNICODE_STRING name;
+    if (!get_path(path, &name, NULL, NULL)) {
+        SetLastError(ERROR_PATH_NOT_FOUND);
+        return INVALID_HANDLE_VALUE;
+    }
+    ULONG flags = OBJ_CASE_INSENSITIVE;
+    if (security && security->bInheritHandle) {
+        flags |= OBJ_INHERIT;
+    }
+    OBJECT_ATTRIBUTES object;
+    InitializeObjectAttributes(&object, &name, flags, NULL,
+                               security ? security->lpSecurityDescriptor : NULL);
+    ACCESS_MASK access = SYNCHRONIZE | (open_mode & security_access);
+    ULONG sharing = 0;
+    if (direction & PIPE_ACCESS_INBOUND) {
+        access |= GENERIC_READ;
+        sharing |= FILE_SHARE_WRITE;
+    }
+    if (direction & PIPE_ACCESS_OUTBOUND) {
+        access |= GENERIC_WRITE;
+        sharing |= FILE_SHARE_READ;
+    }
+    ULONG options = (open_mode & FILE_FLAG_OVERLAPPED) ? 0 : FILE_SYNCHRONOUS_IO_NONALERT;
+    if (open_mode & FILE_FLAG_WRITE_THROUGH) {
+        options |= FILE_WRITE_THROUGH;
+    }
+    if (instances == PIPE_UNLIMITED_INSTANCES) {
+        instances = (DWORD)-1;
+    }
+
+    LARGE_INTEGER timeout;
+    timeout.QuadPart = -10000LL * (timeout_ms ? timeout_ms : 50);
+    IO_STATUS_BLOCK io;
+    HANDLE pipe;
+    NTSTATUS status = create(&pipe, access, &object, &io, sharing, FILE_CREATE,
+                             options, !!(pipe_mode & PIPE_TYPE_MESSAGE),
+                             !!(pipe_mode & PIPE_READMODE_MESSAGE),
+                             !!(pipe_mode & PIPE_NOWAIT), instances, inbound,
+                             outbound, &timeout);
+    free_path(&name);
+    if (status < 0) {
+        DWORD error = convert_error(status);
+        if (error == ERROR_ALREADY_EXISTS || error == ERROR_FILE_EXISTS) {
+            error = ERROR_ACCESS_DENIED;
+        }
+        SetLastError(error);
+        return INVALID_HANDLE_VALUE;
+    }
+    return pipe;
 }
 
 BOOL WINAPI legacy_ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -975,8 +1471,6 @@ int WINAPI legacy_LCMapStringEx(LPCWSTR locale, DWORD flags, LPCWSTR source,
 #ifdef _Py_LEGACY_WIN9X
     if (length == 0 && (GetLastError() == ERROR_CALL_NOT_IMPLEMENTED ||
                         GetLastError() == ERROR_INVALID_PARAMETER)) {
-        extern unsigned int _PyUnicode_ToLowercase(unsigned int);
-        extern unsigned int _PyUnicode_ToUppercase(unsigned int);
         if (source_length == -1) {
             source_length = (int)wcslen(source) + 1;
         }
@@ -992,9 +1486,8 @@ int WINAPI legacy_LCMapStringEx(LPCWSTR locale, DWORD flags, LPCWSTR source,
             return 0;
         }
         for (int i = 0; i < source_length; i++) {
-            destination[i] = (wchar_t)(flags == LCMAP_LOWERCASE
-                ? _PyUnicode_ToLowercase(source[i])
-                : _PyUnicode_ToUppercase(source[i]));
+            destination[i] = (wchar_t)legacy_invariant_case(
+                source[i], flags == LCMAP_UPPERCASE);
         }
         return source_length;
     }
@@ -1002,10 +1495,49 @@ int WINAPI legacy_LCMapStringEx(LPCWSTR locale, DWORD flags, LPCWSTR source,
     return length;
 }
 
+static const wchar_t *
+skip_path_component(const wchar_t *part)
+{
+    const wchar_t *separator = wcschr(part, L'\\');
+    return separator ? separator + 1 : part + wcslen(part);
+}
+
 HRESULT WINAPI legacy_PathCchSkipRoot(const wchar_t *path, const wchar_t **end)
 {
     if (path == NULL || end == NULL)
         return E_INVALIDARG;
+
+    const wchar_t *drive = path;
+    const wchar_t *server = NULL;
+    if (wcsncmp(path, L"\\\\?\\", 4) == 0) {
+        drive = path + 4;
+        if (_wcsnicmp(drive, L"UNC\\", 4) == 0) {
+            server = drive + 4;
+        }
+    }
+    else if (wcsncmp(path, L"\\\\.\\", 4) == 0) {
+        const wchar_t *device = path + 4;
+        *end = *device == L'\\' ? device : skip_path_component(device);
+        return S_OK;
+    }
+    else if (path[0] == L'\\') {
+        if (path[1] != L'\\') {
+            *end = path + 1;
+            return S_OK;
+        }
+        server = path + 2;
+    }
+
+    if (server) {
+        const wchar_t *share = skip_path_component(server);
+        *end = *share == L'\\' ? share : skip_path_component(share);
+        return S_OK;
+    }
+    if (((drive[0] >= L'A' && drive[0] <= L'Z') ||
+         (drive[0] >= L'a' && drive[0] <= L'z')) && drive[1] == L':') {
+        *end = drive + (drive[2] == L'\\' ? 3 : 2);
+        return S_OK;
+    }
     *end = PathSkipRootW(path);
     return *end != NULL ? S_OK : E_INVALIDARG;
 }

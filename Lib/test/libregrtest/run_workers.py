@@ -113,6 +113,7 @@ class WorkerThread(threading.Thread):
         self.pending = runner.pending
         self.output = runner.output
         self.timeout = runner.worker_timeout
+        self.tmp_dir = runner.tmp_dir
         self.log = runner.log
         self.test_name = _NOT_RUNNING
         self.start_time = time.monotonic()
@@ -305,14 +306,22 @@ class WorkerThread(threading.Thread):
             # Don't check for leaked temporary files and directories if Python is
             # run on WASI. WASI doesn't pass environment variables like TMPDIR to
             # worker processes.
-            tmp_dir = tempfile.mkdtemp(prefix="test_python_")
+            tmp_dir = tempfile.mkdtemp(prefix="test_python_", dir=self.tmp_dir)
             tmp_dir = os.path.abspath(tmp_dir)
             try:
                 retcode = self._run_process(worker_runtests,
                                             stdout_fd, tmp_dir)
             finally:
                 tmp_files = os.listdir(tmp_dir)
-                os_helper.rmtree(tmp_dir)
+                try:
+                    os_helper.rmtree(tmp_dir)
+                except PermissionError as exc:
+                    if getattr(exc, 'winerror', None) != 32:
+                        raise
+                    # A worker's child can still have the directory open.
+                    print_warning(f'Cannot remove worker directory {tmp_dir}: {exc}')
+                    if not tmp_files:
+                        tmp_files = [tmp_dir]
         else:
             retcode = self._run_process(worker_runtests, stdout_fd)
             tmp_files = []
@@ -504,9 +513,10 @@ def get_running(workers: list[WorkerThread]) -> str | None:
 class RunWorkers:
     def __init__(self, num_workers: int, runtests: RunTests,
                  logger: Logger, results: TestResults,
-                 reporter: Reporter) -> None:
+                 reporter: Reporter, *, tmp_dir: StrPath) -> None:
         self.num_workers = num_workers
         self.runtests = runtests
+        self.tmp_dir = tmp_dir
         self.logger = logger
         self.log = logger.log
         self.display_progress = logger.display_progress

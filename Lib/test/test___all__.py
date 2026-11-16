@@ -112,6 +112,12 @@ class AllTest(unittest.TestCase):
         ignored = []
         failed_imports = []
         lib_dir = os.path.dirname(os.path.dirname(__file__))
+        if ('idlelib' not in SKIP_MODULES
+            and os.path.isdir(os.path.join(lib_dir, 'idlelib'))):
+            # Keep imports from reading or creating the user's IDLE config.
+            import idlelib
+            self.enterContext(support.swap_attr(idlelib, 'testing', True))
+
         for path, modname in self.walk_modules(lib_dir, ""):
             m = modname
             denied = False

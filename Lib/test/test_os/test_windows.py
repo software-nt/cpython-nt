@@ -18,7 +18,8 @@ import uuid
 from test import support
 from test.support import import_helper
 from test.support import os_helper
-from .utils import create_file
+from test.support.script_helper import CLOSE_FDS
+from .utils import create_file, restrict_legacy_file_access
 
 
 class Win32KillTests(unittest.TestCase):
@@ -54,10 +55,13 @@ class Win32KillTests(unittest.TestCase):
                                  "input()".format(msg)],
                                 stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE,
-                                stdin=subprocess.PIPE)
+                                stdin=subprocess.PIPE,
+                                close_fds=CLOSE_FDS)
         self.addCleanup(proc.stdout.close)
         self.addCleanup(proc.stderr.close)
         self.addCleanup(proc.stdin.close)
+        self.addCleanup(proc.wait, timeout=support.SHORT_TIMEOUT)
+        self.addCleanup(proc.kill)
 
         count, max = 0, 100
         while count < max and proc.poll() is None:
@@ -77,7 +81,7 @@ class Win32KillTests(unittest.TestCase):
             self.fail("Did not receive communication from the subprocess")
 
         os.kill(proc.pid, sig)
-        self.assertEqual(proc.wait(), sig)
+        self.assertEqual(proc.wait(timeout=support.SHORT_TIMEOUT), sig)
 
     def test_kill_sigterm(self):
         # SIGTERM doesn't mean anything special, but make sure it works
@@ -180,17 +184,20 @@ class Win32ListdirTests(unittest.TestCase):
 
     def test_listdir_extended_path(self):
         """Test when the path starts with '\\\\?\\'."""
-        # See: http://msdn.microsoft.com/en-us/library/windows/desktop/aa365247(v=vs.85).aspx#maxpath
-        # unicode
         path = '\\\\?\\' + os.path.abspath(os_helper.TESTFN)
+        if sys.getwindowsversion().platform == 1:
+            for name in (path, os.fsencode(path)):
+                with self.subTest(path=name):
+                    self.assertRaises(OSError, os.listdir, name)
+            return
+
         self.assertEqual(
                 sorted(os.listdir(path)),
                 self.created_paths)
 
         # bytes
-        path = b'\\\\?\\' + os.fsencode(os.path.abspath(os_helper.TESTFN))
         self.assertEqual(
-                sorted(os.listdir(path)),
+                sorted(os.listdir(os.fsencode(path))),
                 [os.fsencode(path) for path in self.created_paths])
 
 
@@ -199,7 +206,28 @@ class Win32ListdriveTests(unittest.TestCase):
     """Test listdrive, listmounts and listvolume on Windows."""
 
     def setUp(self):
-        # Get drives and volumes from fsutil
+        self.version = sys.getwindowsversion()
+        if self.version.major < 5 or self.version[:2] == (5, 0):
+            ctypes = import_helper.import_module('ctypes')
+            kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+            mask = kernel.GetLogicalDrives()
+            if not mask:
+                raise ctypes.WinError(ctypes.get_last_error())
+            self.known_drives = {chr(ord('A') + bit) + ':\\'
+                                 for bit in range(26) if mask & (1 << bit)}
+            self.known_volumes = set()
+            if self.version[:2] == (5, 0):
+                system32 = os.path.join(os.environ['SystemRoot'], 'System32')
+                out = subprocess.check_output(
+                    [os.path.join(system32, 'mountvol.exe')], cwd=system32,
+                    encoding='mbcs', errors='ignore', close_fds=CLOSE_FDS,
+                )
+                self.known_volumes = {line.strip() for line in out.splitlines()
+                                      if line.strip().startswith('\\\\?\\Volume{')}
+                self.assertTrue(self.known_volumes)
+            return
+
+        # Get drives and volumes from fsutil.
         out = subprocess.check_output(
             ["fsutil.exe", "volume", "list"],
             cwd=os.path.join(os.getenv("SystemRoot", "\\Windows"), "System32"),
@@ -214,12 +242,20 @@ class Win32ListdriveTests(unittest.TestCase):
     def test_listdrives(self):
         drives = os.listdrives()
         self.assertIsInstance(drives, list)
+        if os_helper.is_win9x:
+            # GetLogicalDriveStringsA returns lowercase letters on Windows 9x.
+            drives = [drive.upper() for drive in drives]
         self.assertSetEqual(
             self.known_drives,
             self.known_drives & set(drives),
         )
 
     def test_listvolumes(self):
+        if self.version.major < 5:
+            with self.assertRaises(OSError) as caught:
+                os.listvolumes()
+            self.assertEqual(caught.exception.winerror, 120)
+            return
         volumes = os.listvolumes()
         self.assertIsInstance(volumes, list)
         self.assertSetEqual(
@@ -228,6 +264,13 @@ class Win32ListdriveTests(unittest.TestCase):
         )
 
     def test_listmounts(self):
+        if self.version.major < 5 or self.version[:2] == (5, 0):
+            volume = next(iter(self.known_volumes),
+                          '\\\\?\\Volume{00000000-0000-0000-0000-000000000000}\\')
+            with self.assertRaises(OSError) as caught:
+                os.listmounts(volume)
+            self.assertEqual(caught.exception.winerror, 120)
+            return
         for volume in os.listvolumes():
             try:
                 mounts = os.listmounts(volume)
@@ -421,17 +464,17 @@ class Win32SymlinkTests(unittest.TestCase):
 
 
 class Win32JunctionTests(unittest.TestCase):
-    junction = 'junctiontest'
-    junction_target = os.path.dirname(os.path.abspath(__file__))
-
     def setUp(self):
-        assert os.path.exists(self.junction_target)
-        assert not os.path.lexists(self.junction)
+        scratch = self.enterContext(os_helper.temp_dir())
+        self.junction_target = os.path.join(scratch, 'target')
+        self.junction = os.path.join(scratch, 'junction')
+        os.mkdir(self.junction_target)
 
     def tearDown(self):
-        if os.path.lexists(self.junction):
+        if os.path.isjunction(self.junction):
             os.unlink(self.junction)
 
+    @os_helper.skip_unless_junction
     def test_create_junction(self):
         _winapi.CreateJunction(self.junction_target, self.junction)
         self.assertTrue(os.path.lexists(self.junction))
@@ -445,6 +488,7 @@ class Win32JunctionTests(unittest.TestCase):
         self.assertEqual(os.path.normcase("\\\\?\\" + self.junction_target),
                          os.path.normcase(os.readlink(self.junction)))
 
+    @os_helper.skip_unless_junction
     def test_unlink_removes_junction(self):
         _winapi.CreateJunction(self.junction_target, self.junction)
         self.assertTrue(os.path.exists(self.junction))
@@ -452,6 +496,14 @@ class Win32JunctionTests(unittest.TestCase):
 
         os.unlink(self.junction)
         self.assertFalse(os.path.exists(self.junction))
+
+    @unittest.skipUnless(sys.getwindowsversion().major < 5,
+                         "requires a pre-Windows 2000 system")
+    def test_unsupported_junction_leaves_no_directory(self):
+        with self.assertRaises(OSError) as caught:
+            _winapi.CreateJunction(self.junction_target, self.junction)
+        self.assertEqual(caught.exception.winerror, 50)
+        self.assertFalse(os.path.lexists(self.junction))
 
 
 class Win32ChmodTests(unittest.TestCase):
@@ -480,11 +532,17 @@ class Win32ChmodTests(unittest.TestCase):
         ctypes = import_helper.import_module('ctypes')
         wintypes = import_helper.import_module('ctypes.wintypes')
         kernel32 = ctypes.WinDLL('Kernel32.dll', use_last_error=True)
-        SetFileAttributesW = kernel32.SetFileAttributesW
-        SetFileAttributesW.argtypes = (wintypes.LPCWSTR, wintypes.DWORD)
-        SetFileAttributesW.restype = wintypes.BOOL
+        if os_helper.is_win9x:
+            set_attributes = kernel32.SetFileAttributesA
+            set_attributes.argtypes = (wintypes.LPCSTR, wintypes.DWORD)
+            path = self.fname.encode('mbcs')
+        else:
+            set_attributes = kernel32.SetFileAttributesW
+            set_attributes.argtypes = (wintypes.LPCWSTR, wintypes.DWORD)
+            path = self.fname
+        set_attributes.restype = wintypes.BOOL
 
-        if not SetFileAttributesW(self.fname, stat.FILE_ATTRIBUTE_READONLY):
+        if not set_attributes(path, stat.FILE_ATTRIBUTE_READONLY):
             raise ctypes.WinError(ctypes.get_last_error())
         attributes = os.stat(self.fname).st_file_attributes
         if attributes != stat.FILE_ATTRIBUTE_READONLY:
@@ -505,6 +563,15 @@ class Win32ChmodTests(unittest.TestCase):
         fd = os.open(self.fname, os.O_RDWR)
         try:
             self._set_readonly_only_attribute()
+            if os_helper.is_win9x:
+                for chmod in (os.fchmod, os.chmod):
+                    with self.assertRaises(OSError) as caught:
+                        chmod(fd, stat.S_IWRITE | stat.S_IREAD)
+                    self.assertEqual(caught.exception.winerror, 120)
+                self.assertEqual(os.stat(self.fname).st_file_attributes,
+                                 stat.FILE_ATTRIBUTE_READONLY)
+                return
+
             os.fchmod(fd, stat.S_IWRITE | stat.S_IREAD)
             self._assert_writable()
 
@@ -516,6 +583,7 @@ class Win32ChmodTests(unittest.TestCase):
 
 
 class Win32NtTests(unittest.TestCase):
+    @unittest.skipIf(os_helper.is_win9x, "requires process handle counts")
     def test_getfinalpathname_handles(self):
         nt = import_helper.import_module('nt')
         before_count = os_helper.handle_count()
@@ -586,36 +654,43 @@ class Win32NtTests(unittest.TestCase):
                 proc.terminate()
 
     @support.requires_subprocess()
+    @unittest.skipIf(os_helper.is_win9x, "requires persistent Windows ACLs")
     def test_stat_inaccessible_file(self):
         filename = os_helper.TESTFN
-        ICACLS = os.path.expandvars(r"%SystemRoot%\System32\icacls.exe")
 
         with open(filename, "wb") as f:
             f.write(b'Test data')
 
         stat1 = os.stat(filename)
 
-        try:
-            # Remove all permissions from the file
-            subprocess.check_output([ICACLS, filename, "/inheritance:r"],
-                                    stderr=subprocess.STDOUT)
-        except subprocess.CalledProcessError as ex:
-            if support.verbose:
-                print(ICACLS, filename, "/inheritance:r", "failed.")
-                print(ex.stdout.decode("oem", "replace").rstrip())
-            try:
-                os.unlink(filename)
-            except OSError:
+        if sys.getwindowsversion().major < 6:
+            self.addCleanup(os_helper.unlink, filename)
+            self.enterContext(restrict_legacy_file_access(filename))
+            with self.assertRaises(PermissionError), open(filename, 'rb'):
                 pass
-            self.skipTest("Unable to create inaccessible file")
+        else:
+            ICACLS = os.path.expandvars(r"%SystemRoot%\System32\icacls.exe")
+            try:
+                # Remove all permissions from the file
+                subprocess.check_output([ICACLS, filename, "/inheritance:r"],
+                                        stderr=subprocess.STDOUT)
+            except subprocess.CalledProcessError as ex:
+                if support.verbose:
+                    print(ICACLS, filename, "/inheritance:r", "failed.")
+                    print(ex.stdout.decode("oem", "replace").rstrip())
+                try:
+                    os.unlink(filename)
+                except OSError:
+                    pass
+                self.skipTest("Unable to create inaccessible file")
 
-        def cleanup():
-            # Give delete permission to the owner (us)
-            subprocess.check_output([ICACLS, filename, "/grant", "*WD:(D)"],
-                                    stderr=subprocess.STDOUT)
-            os.unlink(filename)
+            def cleanup():
+                # Give delete permission to the owner (us)
+                subprocess.check_output([ICACLS, filename, "/grant", "*WD:(D)"],
+                                        stderr=subprocess.STDOUT)
+                os.unlink(filename)
 
-        self.addCleanup(cleanup)
+            self.addCleanup(cleanup)
 
         if support.verbose:
             print("File:", filename)
@@ -682,6 +757,22 @@ class Win32DeviceEncodingTests(unittest.TestCase):
             self.assertIsNone(encoding)
 
 
+class Win32DirectoryStatTests(unittest.TestCase):
+    def test_directory_volume_serial(self):
+        with os_helper.temp_dir() as scratch:
+            filename = os.path.join(scratch, "file")
+            create_file(filename)
+            device = os.stat(filename).st_dev
+            drive = os.path.splitdrive(os.path.abspath(scratch))[0]
+            for path in (scratch, scratch + '\\', drive + '\\'):
+                with self.subTest(path=path):
+                    self.assertTrue(os.path.exists(path))
+                    self.assertTrue(os.path.lexists(path))
+                    info = os.stat(path)
+                    self.assertTrue(stat.S_ISDIR(info.st_mode))
+                    self.assertEqual(info.st_dev, device)
+
+
 class Win32StatExecutableTests(unittest.TestCase):
     # gh-84419: Windows strips trailing dots and spaces from the last
     # component of the path, so they should be ignored when guessing
@@ -716,8 +807,12 @@ class Win32StatExecutableTests(unittest.TestCase):
         filename = os.path.abspath(os_helper.TESTFN + '.exe')
         create_file(filename)
         self.addCleanup(os_helper.unlink, filename)
-        self.assertEqual(os.stat('\\\\?\\' + filename).st_mode & 0o111, 0o111)
-        self.assertRaises(OSError, os.stat, '\\\\?\\' + filename + ' ')
+        path = '\\\\?\\' + filename
+        if sys.getwindowsversion().platform == 1:
+            self.assertRaises(OSError, os.stat, path)
+        else:
+            self.assertEqual(os.stat(path).st_mode & 0o111, 0o111)
+        self.assertRaises(OSError, os.stat, path + ' ')
 
 
 if __name__ == "__main__":

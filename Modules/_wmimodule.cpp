@@ -15,9 +15,13 @@
 
 #define _WIN32_DCOM
 #include <Windows.h>
-#include <comdef.h>
+#include <oleauto.h>
 #include <Wbemidl.h>
+#ifndef _Py_LEGACY_WINDOWS
 #include <propvarutil.h>
+#else
+#include <locale.h>
+#endif
 
 #include <Python.h>
 
@@ -47,6 +51,36 @@ struct _query_data {
     HANDLE initEvent;
     HANDLE connectEvent;
 };
+
+
+#ifdef _Py_LEGACY_WINDOWS
+static HRESULT
+variant_to_string(VARIANT& value, WCHAR *buffer, UINT size)
+{
+    VARIANT converted;
+    VariantInit(&converted);
+    buffer[0] = L'\0';
+    HRESULT hr = VariantChangeType(&converted, &value,
+                                   VARIANT_NOVALUEPROP | VARIANT_ALPHABOOL,
+                                   VT_BSTR);
+    if (SUCCEEDED(hr)) {
+        UINT length = SysStringLen(converted.bstrVal);
+        if (length >= size) {
+            hr = HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
+        } else if (length) {
+            memcpy(buffer, converted.bstrVal, length * sizeof(WCHAR));
+            buffer[length] = L'\0';
+        }
+    } else if (hr == DISP_E_TYPEMISMATCH || hr == DISP_E_BADVARTYPE) {
+        // Leave properties without a scalar representation empty.
+        hr = S_OK;
+    }
+    VariantClear(&converted);
+    return hr;
+}
+#else
+#define variant_to_string VariantToString
+#endif
 
 
 static DWORD WINAPI
@@ -96,12 +130,17 @@ _query_thread(LPVOID param)
             IID_IWbemLocator, (LPVOID *)&locator
         );
     }
+    BSTR namespacePath = SysAllocString(L"ROOT\\CIMV2");
+    BSTR queryLanguage = SysAllocString(L"WQL");
+    if (SUCCEEDED(hr) && (!namespacePath || !queryLanguage)) {
+        hr = E_OUTOFMEMORY;
+    }
     if (SUCCEEDED(hr) && !SetEvent(data.initEvent)) {
         hr = HRESULT_FROM_WIN32(GetLastError());
     }
     if (SUCCEEDED(hr)) {
         hr = locator->ConnectServer(
-            bstr_t(L"ROOT\\CIMV2"),
+            namespacePath,
             NULL, NULL, 0, NULL, 0, 0, &services
         );
     }
@@ -117,7 +156,7 @@ _query_thread(LPVOID param)
     }
     if (SUCCEEDED(hr)) {
         hr = services->ExecQuery(
-            bstr_t("WQL"),
+            queryLanguage,
             bstrQuery,
             WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
             NULL,
@@ -166,7 +205,7 @@ _query_thread(LPVOID param)
             }
             if (SUCCEEDED(hr) && (flavor & WBEM_FLAVOR_MASK_ORIGIN) != WBEM_FLAVOR_ORIGIN_SYSTEM) {
                 WCHAR propStr[8192];
-                hr = VariantToString(propValue, propStr, sizeof(propStr) / sizeof(propStr[0]));
+                hr = variant_to_string(propValue, propStr, Py_ARRAY_LENGTH(propStr));
                 if (SUCCEEDED(hr)) {
                     DWORD cbStr1, cbStr2;
                     cbStr1 = (DWORD)(wcslen(propName) * sizeof(propName[0]));
@@ -190,6 +229,8 @@ _query_thread(LPVOID param)
     if (bstrQuery) {
         SysFreeString(bstrQuery);
     }
+    SysFreeString(namespacePath);
+    SysFreeString(queryLanguage);
     if (enumerator) {
         enumerator->Release();
     }
@@ -262,7 +303,18 @@ _wmi_exec_query_impl(PyObject *module, PyObject *query)
         return NULL;
     }
 
+#ifdef _Py_LEGACY_WINDOWS
+    // Some WMI providers change the process-wide MSVCRT locale. Keep the
+    // GIL while they run so Python threads cannot change it during the query.
+    const char *current_locale = setlocale(LC_ALL, NULL);
+    char *saved_locale = current_locale ? _strdup(current_locale) : NULL;
+    if (!saved_locale) {
+        PyMem_Free((void *)data.query);
+        return PyErr_NoMemory();
+    }
+#else
     Py_BEGIN_ALLOW_THREADS
+#endif
 
     data.initEvent = CreateEvent(NULL, TRUE, FALSE, NULL);
     data.connectEvent = CreateEvent(NULL, TRUE, FALSE, NULL);
@@ -345,7 +397,12 @@ _wmi_exec_query_impl(PyObject *module, PyObject *query)
     CloseHandle(data.connectEvent);
     hThread = NULL;
 
+#ifdef _Py_LEGACY_WINDOWS
+    setlocale(LC_ALL, saved_locale);
+    free(saved_locale);
+#else
     Py_END_ALLOW_THREADS
+#endif
 
     PyMem_Free((void *)data.query);
 
@@ -386,6 +443,24 @@ static PyModuleDef wmi_def = {
 extern "C" {
     PyMODINIT_FUNC PyInit__wmi(void)
     {
+#ifdef _Py_LEGACY_WINDOWS
+        WCHAR key[MAX_PATH] = L"CLSID\\";
+        // NT 4 does not bundle WMI. Avoid starting a query when the WMI
+        // locator is not registered on the system.
+        const size_t prefix_length = wcslen(key);
+        if (!StringFromGUID2(CLSID_WbemLocator, key + prefix_length,
+                             Py_ARRAY_LENGTH(key) - prefix_length)) {
+            PyErr_SetString(PyExc_ImportError, "cannot resolve WMI locator class");
+            return NULL;
+        }
+        HKEY locator;
+        if (RegOpenKeyExW(HKEY_CLASSES_ROOT, key, 0, KEY_QUERY_VALUE,
+                          &locator) != ERROR_SUCCESS) {
+            PyErr_SetString(PyExc_ImportError, "the WMI locator is not registered");
+            return NULL;
+        }
+        RegCloseKey(locator);
+#endif
         return PyModuleDef_Init(&wmi_def);
     }
 }

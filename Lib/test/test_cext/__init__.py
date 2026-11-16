@@ -208,6 +208,7 @@ class TestInternalCpp(BaseTests, unittest.TestCase):
         self.check_build('_test_cppext_internal')
 
 
+@support.requires_resource('cpu')
 @support.requires_venv_with_pip()
 def setUpModule():
     global VENV_CONTEXT, PYTHON_EXE

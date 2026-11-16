@@ -37,7 +37,7 @@ from test.support import (
     is_apple, import_helper, os_helper, threading_helper
 )
 from test.support.script_helper import kill_python, spawn_python
-from test.support.socket_helper import find_unused_port
+from test.support.socket_helper import IPV6_ENABLED, find_unused_port
 
 try:
     import ssl
@@ -90,14 +90,18 @@ class TestServerThread(threading.Thread):
         self.tls = tls
 
     def run(self):
-        if self.tls:
-            certfile, keyfile, password = self.tls
-            self.server = create_https_server(
-                certfile, keyfile, password,
-                request_handler=self.request_handler,
-            )
-        else:
-            self.server = HTTPServer(('localhost', 0), self.request_handler)
+        address = ('127.0.0.1', 0)
+        # A reverse lookup during server_bind can block on DNS. The fixture
+        # already knows the name of its loopback server.
+        with mock.patch.object(socket, 'getfqdn', return_value='localhost'):
+            if self.tls:
+                certfile, keyfile, password = self.tls
+                self.server = create_https_server(
+                    certfile, keyfile, password, address=address,
+                    request_handler=self.request_handler,
+                )
+            else:
+                self.server = HTTPServer(address, self.request_handler)
         self.test_object.HOST, self.test_object.PORT = self.server.socket.getsockname()
         self.test_object.server_started.set()
         self.test_object = None
@@ -1439,6 +1443,7 @@ class ScriptTestCase(unittest.TestCase):
         "127.0.0.1",
     )
 
+    @unittest.skipUnless(IPV6_ENABLED, 'IPv6 not available')
     @mock.patch('builtins.print')
     def test_server_test_ipv6(self, _):
         for bind in self.ipv6_addrs:

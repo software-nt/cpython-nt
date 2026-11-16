@@ -10,6 +10,7 @@ import sys
 import xml.etree.ElementTree as ET
 from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
 
+from build_pip import patch_pip_wheel
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -30,26 +31,28 @@ FALLBACKS = {
     "GetTickCount64", "GetVolumePathNameW", "GetVolumePathNamesForVolumeNameW",
     "InitializeProcThreadAttributeList", "K32GetProcessMemoryInfo",
     "LCMapStringEx",
-    "NeedCurrentDirectoryForExePathW",
-    "PathCchCombineEx", "PathCchSkipRoot", "RegDeleteKeyExW",
+    "NeedCurrentDirectoryForExePathW", "OpenThread",
+    "PathCchCombineEx", "PathCchSkipRoot", "RegDeleteKeyExW", "RegDeleteTreeW",
     "RemoveDllDirectory", "RemoveVectoredExceptionHandler",
     "SetFileInformationByHandle", "SetFilePointerEx", "SetThreadStackGuarantee",
     "SetWaitableTimerEx", "UpdateProcThreadAttribute",
-    "_getwch", "_getwche", "_putwch", "_ungetwch", "_wputenv_s", "wcscpy_s",
+    "_getwch", "_getwche", "_putwch", "_ungetwch", "_wputenv_s",
+    "wcscpy_s", "wcsncpy_s",
 }
-UNIMPLEMENTED = {
-    "OpenThread", "PssCaptureSnapshot", "PssFreeSnapshot", "PssQuerySnapshot",
-    "RegDeleteTreeW",
-    "wcsncpy_s",
-}
+UNIMPLEMENTED = set()
 WIN9X_FALLBACKS = {
     "CreateDirectoryW", "CreateEventW", "CreateFileMappingW", "CreateFileW", "DeleteFileW",
-    "FindFirstFileW", "FindNextFileW", "GetCurrentDirectoryW",
-    "GetDiskFreeSpaceExW", "GetFileAttributesExW", "GetFileAttributesW",
-    "GetFullPathNameW", "GetLogicalDriveStringsW", "GetModuleFileNameW", "GetVersionExW", "MoveFileExW",
-    "OpenFileMappingW", "RegOpenKeyExW", "RemoveDirectoryW",
+    "ExpandEnvironmentStringsW", "FindFirstFileW", "FindNextFileW", "GetCurrentDirectoryW",
+    "GetDiskFreeSpaceExW", "GetDriveTypeW", "GetFileAttributesExW", "GetFileAttributesW",
+    "GetFullPathNameW", "GetLogicalDriveStringsW", "GetModuleFileNameW", "GetShortPathNameW",
+    "GetVersionExW", "MoveFileExW",
+    "OpenFileMappingW",
+    "RegConnectRegistryW", "RegCreateKeyW", "RegCreateKeyExW", "RegDeleteKeyW",
+    "RegDeleteValueW", "RegEnumKeyExW", "RegEnumValueW", "RegOpenKeyExW",
+    "RegQueryInfoKeyW", "RegQueryValueExW", "RegSetValueExW",
+    "RemoveDirectoryW",
     "SetCurrentDirectoryW", "SetEnvironmentVariableW", "SetFileAttributesW", "SwitchToThread",
-    "_wfopen", "_wopen",
+    "_wexecv", "_wexecve", "_wfopen", "_wopen", "_wputenv", "_wspawnv", "_wspawnve",
 }
 
 
@@ -167,13 +170,45 @@ def import_redirects(nm, response, work, fallbacks):
     return redirects, stubs
 
 
-def package_stdlib(destination, compression):
+def package_stdlib(destination, compression, venv_launchers=(), pip_launchers=()):
     lib = ROOT / "Lib"
     with ZipFile(destination, "w", compression=compression) as archive:
         for source in sorted(lib.rglob("*.py")):
             path = source.relative_to(lib)
             if "test" not in path.parts and "tests" not in path.parts:
                 archive.write(source, path.as_posix())
+        for wheel in sorted((lib / "ensurepip" / "_bundled").glob("pip-*.whl")):
+            archive.writestr(wheel.relative_to(lib).as_posix(),
+                             patch_pip_wheel(wheel, pip_launchers), ZIP_STORED)
+        for source in sorted((lib / "venv" / "scripts").rglob("*")):
+            if source.is_file() and source.suffix not in (".exe", ".pdb", ".py"):
+                archive.write(source, source.relative_to(lib).as_posix())
+        for launcher in venv_launchers:
+            archive.write(launcher, f"venv/scripts/nt/{launcher.name}")
+
+
+def build_launchers(target, link, common, launcher_flags, work, win9x, *, script=False):
+    directory = work / ("script-launchers" if script else "venv-launchers")
+    directory.mkdir(exist_ok=True)
+    platform_sources = [HERE / "win9x.c"] if win9x else []
+    if win9x:
+        launcher_flags = [*launcher_flags, "-D_Py_LEGACY_LAUNCHER"]
+    launchers = []
+    for windowed in (False, True):
+        flags = ["-mwindows", "-D_WINDOWS", '-DEXENAME=L"pythonw.exe"'] if windowed else []
+        name = "venvwlauncher.exe" if windowed else "venvlauncher.exe"
+        if script:
+            flags += ["-D_Py_LEGACY_SCRIPT_LAUNCHER", "-Wl,--strip-all"]
+            name = "w32.exe" if windowed else "t32.exe"
+        launcher = directory / name
+        subprocess.run([
+            *target, *link, *common, *launcher_flags, *flags,
+            "-ffunction-sections", "-Wl,--gc-sections",
+            ROOT / "PC" / "venvlauncher.c", *platform_sources,
+            "-lshlwapi", "-o", launcher,
+        ], check=True)
+        launchers.append(launcher)
+    return launchers
 
 
 def zlib_configuration(source, work):
@@ -410,6 +445,14 @@ def build_extensions(target, link, common, import_library, package, work,
             *extra_sources.get(name, ()), *tls, import_library, *flags,
             "-o", dlls / (name + ".pyd"),
         ], check=True)
+    if not win9x:
+        cpp_flags = ["-std=c++17", "-fno-exceptions", "-fno-rtti",
+                     *(flag for flag in common if flag != "-std=c11")]
+        subprocess.run([
+            *target, *link, *cpp_flags, "-shared", *project_sources("_wmi"),
+            import_library, "-lole32", "-loleaut32", "-lwbemuuid", "-ladvapi32",
+            "-o", dlls / "_wmi.pyd",
+        ], check=True)
 
 
 def main():
@@ -446,9 +489,13 @@ def main():
     clang = llvm / "clang.exe"
     lld_link = llvm / "lld-link.exe"
     nm = llvm / "llvm-nm.exe"
+    objcopy = llvm / "llvm-objcopy.exe"
     sysroot = args.sysroot.resolve()
     msbuild = args.msbuild.resolve()
-    for path in (clang, llvm / "ld.lld.exe", lld_link, nm, msbuild):
+    required_tools = (clang, llvm / "ld.lld.exe", lld_link, nm, msbuild)
+    if args.win9x:
+        required_tools += (objcopy,)
+    for path in required_tools:
         if not path.is_file():
             parser.error(f"tool not found: {path}")
     if not (sysroot / "i686-w64-mingw32").is_dir():
@@ -514,14 +561,24 @@ def main():
         )),
         f"-I{frozen}", f"-I{frozen / 'Python'}",
     ]
-    compat = [HERE / "compat.c", HERE / "conio.c"]
+    compat = [HERE / "compat.c", HERE / "conio.c", HERE / "fma.c", HERE / "tan.c"]
     compat_flags = []
     launcher_flags = ["-municode"]
     if args.win9x:
         compat_flags = ["-D_Py_LEGACY_WIN9X"]
         common.extend([*compat_flags, "-femulated-tls", f"-I{HERE}"])
-        compat.extend([HERE / "win9x.c", HERE / "win9x_no_image_tls.c"])
+        compat.extend([HERE / "win9x.c", HERE / "win9x_no_image_tls.c",
+                       HERE / "win9x_registry.c", HERE / "win9x_utime.c"])
         launcher_flags = []
+        utime_object = work / "win9x_utime_dos.o"
+        subprocess.run([
+            clang, "--target=i386-unknown-linux-gnu", "-c", HERE / "win9x_utime.s",
+            "-o", utime_object,
+        ], check=True)
+        subprocess.run([
+            objcopy, "-O", "binary", "--only-section=.text", utime_object,
+            package / "PYUTIME.COM",
+        ], check=True)
     zlib_flags = zlib_configuration(zlib_source, work) if zlib_source else []
     response = compile_core(
         target, [*common, "-DPy_BUILD_CORE", "-DPy_BUILD_CORE_BUILTIN", "-D_USRDLL"],
@@ -546,6 +603,17 @@ def main():
         *target, *link, *common, *launcher_flags, ROOT / "Programs/python.c",
         import_library, "-o", package / "python.exe",
     ], check=True)
+    windowed_source = ROOT / ("Programs/python.c" if args.win9x else "PC/WinMain.c")
+    subprocess.run([
+        *target, *link, *common, *launcher_flags, "-mwindows", "-D_WINDOWS",
+        windowed_source, import_library, "-o", package / "pythonw.exe",
+    ], check=True)
+    venv_launchers = build_launchers(
+        target, link, common, launcher_flags, work, args.win9x,
+    )
+    pip_launchers = build_launchers(
+        target, link, common, launcher_flags, work, args.win9x, script=True,
+    )
     build_extensions(target, link, common, import_library, package, work,
                      args.win9x, externals)
     build_stable_abi(clang, lld_link, version, package, work)
@@ -553,8 +621,10 @@ def main():
         build_test_extensions(target, link, common, import_library, package,
                               work, args.win9x)
     compression = ZIP_DEFLATED if zlib_source else ZIP_STORED
-    package_stdlib(package / f"python{version}.zip", compression)
+    package_stdlib(package / f"python{version}.zip", compression, venv_launchers, pip_launchers)
     shutil.copyfile(HERE / "smoke.py", package / "smoke.py")
+    shutil.copyfile(HERE / "smoke_pip.py", package / "smoke_pip.py")
+    shutil.copyfile(HERE / "fma.LICENSE", package / "fma.LICENSE")
     print(f"Legacy Windows startup build: {package}")
 
 

@@ -8,6 +8,7 @@ import contextlib
 import decimal
 import errno
 import fractions
+import io
 import itertools
 import locale
 import os
@@ -39,7 +40,8 @@ from test.support import requires_non_root_user
 from test.support import threading_helper
 from test.support import warnings_helper
 from platform import win32_is_iot
-from .utils import create_file
+from .utils import (create_file, legacy_file_dacl, legacy_token_user_sid,
+                    restrict_legacy_file_access)
 
 try:
     import resource
@@ -66,7 +68,7 @@ try:
 except ImportError:
     mmap = None
 
-from test.support.script_helper import assert_python_ok
+from test.support.script_helper import CLOSE_FDS, assert_python_ok
 from test.support import unix_shell
 from test.support.os_helper import FakePath
 
@@ -165,10 +167,12 @@ class MiscTests(unittest.TestCase):
                         # On Windows, chdir() can fail
                         # even if mkdir() succeeded
                         os.chdir(path)
-                    except FileNotFoundError:
+                    except FileNotFoundError as exc:
                         # On Windows, catch ERROR_PATH_NOT_FOUND (3) and
                         # ERROR_FILENAME_EXCED_RANGE (206) errors
                         # ("The filename or extension is too long")
+                        if os_helper.is_win9x and len(path.encode('mbcs')) >= 260:
+                            self.assertEqual(exc.winerror, 206)
                         break
                     except OSError as exc:
                         # DragonFly BSD raises EFAULT for a too long path.
@@ -227,29 +231,27 @@ class FileTests(unittest.TestCase):
         os.close(f)
         self.assertTrue(os.access(os_helper.TESTFN, os.W_OK))
 
-    @unittest.skipIf(
-        support.is_wasi, "WASI does not support dup."
-    )
     def test_closerange(self):
-        first = os.open(os_helper.TESTFN, os.O_CREAT|os.O_RDWR)
+        path = os_helper.TESTFN
+        first = os.open(path, os.O_CREAT | os.O_RDWR)
         # We must allocate two consecutive file descriptors, otherwise
         # it will mess up other file descriptors (perhaps even the three
         # standard ones).
-        second = os.dup(first)
         try:
-            retries = 0
-            while second != first + 1:
+            for _ in range(11):
+                second = os.open(path, os.O_RDWR)
+                if second == first + 1:
+                    os.close(second)
+                    break
                 os.close(first)
-                retries += 1
-                if retries > 10:
-                    # XXX test skipped
-                    self.skipTest("couldn't allocate two consecutive fds")
-                first, second = second, os.dup(second)
+                first = second
+            else:
+                self.skipTest("couldn't allocate two consecutive fds")
+            # close a fd that is open, and one that isn't
+            os.closerange(first, first + 2)
+            self.assertRaises(OSError, os.write, first, b"a")
         finally:
-            os.close(second)
-        # close a fd that is open, and one that isn't
-        os.closerange(first, first + 2)
-        self.assertRaises(OSError, os.write, first, b"a")
+            os.closerange(first, first + 1)
 
     @support.cpython_only
     def test_rename(self):
@@ -308,6 +310,19 @@ class FileTests(unittest.TestCase):
         # Verify behavior of a readinto which would block on a non-blocking fd.
         r, w = os.pipe()
         try:
+            if os_helper.is_win9x:
+                with self.assertRaises(OSError) as caught:
+                    os.set_blocking(r, False)
+                self.assertEqual(caught.exception.winerror, 120)
+                os.write(w, b"spam")
+                data = bytearray(4)
+                self.assertEqual(os.readinto(r, data), 4)
+                self.assertEqual(data, b"spam")
+                os.close(w)
+                w = None
+                self.assertEqual(os.readinto(r, bytearray(5)), 0)
+                return
+
             os.set_blocking(r, False)
             with self.assertRaises(BlockingIOError):
                 os.readinto(r, bytearray(5))
@@ -450,6 +465,14 @@ class FileTests(unittest.TestCase):
 
         create_file(os_helper.TESTFN, b"1")
         create_file(TESTFN2, b"2")
+
+        if os_helper.is_win9x:
+            with self.assertRaises(FileExistsError):
+                os.replace(os_helper.TESTFN, TESTFN2)
+            with open(os_helper.TESTFN, 'rb') as source, open(TESTFN2, 'rb') as target:
+                self.assertEqual(source.read(), b"1")
+                self.assertEqual(target.read(), b"2")
+            return
 
         os.replace(os_helper.TESTFN, TESTFN2)
         self.assertRaises(FileNotFoundError, os.stat, os_helper.TESTFN)
@@ -1062,6 +1085,7 @@ class StatAttributeTests(unittest.TestCase):
             stat.FILE_ATTRIBUTE_DIRECTORY)
 
     @unittest.skipUnless(sys.platform == "win32", "Win32 specific tests")
+    @unittest.skipIf(os_helper.is_win9x, "requires persistent Windows ACLs")
     def test_access_denied(self):
         # Default to FindFirstFile WIN32_FIND_DATA when access is
         # denied. See issue 28075.
@@ -1072,13 +1096,18 @@ class StatAttributeTests(unittest.TestCase):
         create_file(fname, b'ABC')
         # Deny the right to [S]YNCHRONIZE on the file to
         # force CreateFile to fail with ERROR_ACCESS_DENIED.
-        DETACHED_PROCESS = 8
-        subprocess.check_call(
-            # bpo-30584: Use security identifier *S-1-5-32-545 instead
-            # of localized "Users" to not depend on the locale.
-            ['icacls.exe', fname, '/deny', '*S-1-5-32-545:(S)'],
-            creationflags=DETACHED_PROCESS
-        )
+        if sys.getwindowsversion().major < 6:
+            self.enterContext(restrict_legacy_file_access(fname, deny_synchronize=True))
+            with self.assertRaises(PermissionError), open(fname, 'rb'):
+                pass
+        else:
+            DETACHED_PROCESS = 8
+            subprocess.check_call(
+                # bpo-30584: Use security identifier *S-1-5-32-545 instead
+                # of localized "Users" to not depend on the locale.
+                ['icacls.exe', fname, '/deny', '*S-1-5-32-545:(S)'],
+                creationflags=DETACHED_PROCESS
+            )
         result = os.stat(fname)
         self.assertNotEqual(result.st_size, 0)
         self.assertTrue(os.path.isfile(fname))
@@ -1088,6 +1117,12 @@ class StatAttributeTests(unittest.TestCase):
         # bpo-38030: os.stat fails for block devices
         # Test a filename like "//./C:"
         fname = "//./" + os.path.splitdrive(os.getcwd())[0]
+        if os_helper.is_win9x:
+            with self.assertRaises(FileNotFoundError) as caught:
+                os.stat(fname)
+            self.assertEqual(caught.exception.filename, fname)
+            return
+
         result = os.stat(fname)
         self.assertEqual(result.st_mode, stat.S_IFBLK)
 
@@ -1118,6 +1153,21 @@ class UtimeTests(unittest.TestCase):
     def _test_utime(self, set_time, filename=None):
         if not filename:
             filename = self.fname
+
+        if os_helper.is_win9x:
+            # Use a local midnight and even seconds for FAT's access-date
+            # and write-time resolutions. Its dates start in 1980.
+            day = int(time.mktime((2001, 2, 3, 0, 0, 0, -1, -1, -1)))
+            os.utime(filename, (day, day + 4))
+            support_atime = os.stat(filename).st_atime == day
+            atime_ns = (day + 86400) * 10**9
+            mtime_ns = (day + 8) * 10**9
+            set_time(filename, (atime_ns, mtime_ns))
+            st = os.stat(filename)
+            self.assertEqual(st.st_mtime_ns, mtime_ns)
+            if support_atime:
+                self.assertEqual(st.st_atime_ns, atime_ns)
+            return
 
         support_subsecond = self.support_subsecond(filename)
         support_atime = self.support_atime(filename)
@@ -1257,6 +1307,26 @@ class UtimeTests(unittest.TestCase):
         self._test_utime(set_time)
 
     def test_utime_directory(self):
+        if os_helper.is_win9x:
+            from concurrent.futures import ThreadPoolExecutor
+
+            # FAT directory timestamps are stored in local time with a
+            # two-second write-time resolution and a 1980 minimum date.
+            mtime = int(time.mktime((2001, 2, 3, 12, 34, 56, -1, -1, -1)))
+            ns = (mtime * 10**9, mtime * 10**9)
+            with os_helper.temp_dir() as other:
+                barrier = threading.Barrier(2)
+
+                def update(directory):
+                    barrier.wait(timeout=support.SHORT_TIMEOUT)
+                    os.utime(directory + "\\", ns=ns)
+                    return os.stat(directory).st_mtime
+
+                with ThreadPoolExecutor(max_workers=2) as executor:
+                    self.assertEqual(list(executor.map(update, (self.dirname, other))),
+                                     [mtime, mtime])
+            return
+
         def set_time(filename, ns):
             # test calling os.utime() on a directory
             os.utime(filename, ns=ns)
@@ -1269,7 +1339,9 @@ class UtimeTests(unittest.TestCase):
         # Call os.utime() to set the timestamp to the current system clock
         set_time(self.fname)
 
-        if not self.support_subsecond(self.fname):
+        if os_helper.is_win9x:
+            delta = 2.05  # FAT write-time resolution plus clock tolerance.
+        elif not self.support_subsecond(self.fname):
             delta = 1.0
         else:
             # On Windows, the usual resolution of time.time() is 15.6 ms.
@@ -1330,7 +1402,61 @@ class UtimeTests(unittest.TestCase):
         for large in times:
             with self.subTest(large=large):
                 os.utime(self.fname, (large, large))
-                self.assertEqual(os.stat(self.fname).st_mtime, large)
+                st = os.stat(self.fname)
+                self.assertEqual(st.st_mtime, large)
+                self.assertEqual(st[8], large)
+
+                mtime_ns = large * 10**9 + 123_400
+                os.utime(self.fname, ns=(mtime_ns, mtime_ns))
+                self.assertEqual(os.stat(self.fname).st_mtime_ns, mtime_ns)
+                with open(self.fname, 'rb') as stream:
+                    st = os.fstat(stream.fileno())
+                    self.assertEqual(st[8], large)
+                    self.assertEqual(st.st_mtime_ns, mtime_ns)
+
+        fractional = 5_000_000_000.25
+        os.utime(self.fname, (fractional, fractional))
+        self.assertEqual(os.stat(self.fname).st_mtime, fractional)
+
+        mtime_ns = 5_000_000_000_000_123_400
+        for convert in (self.ns_to_sec_decimal, self.ns_to_sec_fraction):
+            mtime = convert(mtime_ns)
+            with self.subTest(mtime=mtime):
+                os.utime(self.fname, (mtime, mtime))
+                self.assertEqual(os.stat(self.fname).st_mtime_ns, mtime_ns)
+
+    @unittest.skipUnless(os_helper.is_win9x, 'requires Windows 9x')
+    def test_win9x_large_time(self):
+        # Dates past 2038, after February 2100, and at the end of VFAT's range.
+        for mtime in (2_222_164_800, 4_115_534_400, 4_294_967_294):
+            with self.subTest(mtime=mtime):
+                mtime_ns = mtime * 10**9
+                os.utime(self.fname, (mtime, mtime))
+                os.utime(self.dirname, ns=(mtime_ns, mtime_ns))
+                self.assertEqual(os.stat(self.fname).st_mtime_ns, mtime_ns)
+                self.assertEqual(os.stat(self.dirname).st_mtime_ns, mtime_ns)
+                with open(self.fname, 'rb') as stream:
+                    self.assertEqual(os.fstat(stream.fileno()).st_mtime_ns, mtime_ns)
+
+        for path in (self.fname, self.dirname):
+            original = os.stat(path).st_mtime_ns
+            with self.subTest(path=path):
+                with self.assertRaises(OSError) as caught:
+                    os.utime(path, (2**32, 2**32))
+                self.assertEqual(caught.exception.winerror, 13)
+                self.assertEqual(os.stat(path).st_mtime_ns, original)
+
+    @unittest.skipUnless(sys.platform == 'win32', 'requires Windows FILETIME')
+    def test_filetime_overflow(self):
+        original = os.stat(self.fname).st_mtime_ns
+        for seconds in (-11_644_473_601, 10**12):
+            with self.subTest(seconds=seconds):
+                with self.assertRaises(OverflowError):
+                    os.utime(self.fname, (seconds, seconds))
+                ns = seconds * 10**9
+                with self.assertRaises(OverflowError):
+                    os.utime(self.fname, ns=(ns, ns))
+                self.assertEqual(os.stat(self.fname).st_mtime_ns, original)
 
     def test_utime_invalid_arguments(self):
         # seconds and nanoseconds parameters are mutually exclusive
@@ -1525,12 +1651,12 @@ class EnvironTests(mapping_tests.BasicTestMappingProtocol):
 
             os.putenv(name, value)
             proc = subprocess.run([sys.executable, '-c', code], check=True,
-                                  stdout=subprocess.PIPE, text=True)
+                                  stdout=subprocess.PIPE, text=True, close_fds=CLOSE_FDS)
             self.assertEqual(proc.stdout.rstrip(), repr(value))
 
             os.unsetenv(name)
             proc = subprocess.run([sys.executable, '-c', code], check=True,
-                                  stdout=subprocess.PIPE, text=True)
+                                  stdout=subprocess.PIPE, text=True, close_fds=CLOSE_FDS)
             self.assertEqual(proc.stdout.rstrip(), repr(None))
 
     # On OS X < 10.6, unsetenv() doesn't return a value (bpo-13415).
@@ -1682,6 +1808,48 @@ class EnvironTests(mapping_tests.BasicTestMappingProtocol):
 
         self._test_underlying_process_env('_A_', '')
         self._test_underlying_process_env(overridden_key, original_value)
+
+    @unittest.skipUnless(sys.platform == 'win32' and sys.getwindowsversion().major < 6,
+                         'requires the legacy Windows environment')
+    def test_reload_environ_native_variables(self):
+        from test.support import import_helper
+        ctypes = import_helper.import_module('ctypes')
+        kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+        if os_helper.is_win9x:
+            setenv = kernel.SetEnvironmentVariableA
+            setenv.argtypes = (ctypes.c_char_p, ctypes.c_char_p)
+
+            def set_native(name, value):
+                return setenv(name.encode('mbcs'),
+                              None if value is None else value.encode('mbcs'))
+        else:
+            set_native = kernel.SetEnvironmentVariableW
+            set_native.argtypes = (ctypes.c_wchar_p, ctypes.c_wchar_p)
+
+        os.reload_environ()
+        self.addCleanup(os.reload_environ)
+        for name, value in [('PYTHON_TEST_NATIVE_ENV', 'native value'),
+                            ('=Z:', 'Z:\\env-probe')]:
+            with self.subTest(name=name):
+                self.addCleanup(set_native, name, os.environ.get(name))
+                if not set_native(name, value):
+                    raise ctypes.WinError(ctypes.get_last_error())
+                os.reload_environ()
+                self.assertEqual(os.environ[name], value)
+                del os.environ[name]
+                os.reload_environ()
+                self.assertNotIn(name, os.environ)
+
+    @unittest.skipUnless(os_helper.is_win9x, 'requires Windows 9x')
+    @support.requires_subprocess()
+    def test_reload_environ_after_clear(self):
+        assert_python_ok('-c', textwrap.dedent("""
+            import os
+            os.environ.clear()
+            os.putenv('PYTHON_TEST_ENV_AFTER_CLEAR', 'restored')
+            os.reload_environ()
+            assert os.environ['PYTHON_TEST_ENV_AFTER_CLEAR'] == 'restored'
+        """))
 
     def test_reload_environ(self):
         # Test os.reload_environ()
@@ -2354,10 +2522,25 @@ class MakedirTests(unittest.TestCase):
         os.remove(path)
 
     @unittest.skipUnless(os.name == 'nt', "requires Windows")
+    @unittest.skipIf(os_helper.is_win9x, "requires persistent Windows ACLs")
     def test_win32_mkdir_700(self):
-        base = os_helper.TESTFN
         path = os.path.abspath(os.path.join(os_helper.TESTFN, 'dir'))
         os.mkdir(path, mode=0o700)
+        version = sys.getwindowsversion()
+        if version.major < 6:
+            control, entries = legacy_file_dacl(path)
+            if version.major >= 5:
+                # Windows 2000 added protection against automatic inheritance.
+                self.assertTrue(control & 0x1000)  # SE_DACL_PROTECTED
+            local_system = bytes.fromhex('010100000000000512000000')
+            administrators = bytes.fromhex('01020000000000052000000020020000')
+            user = legacy_token_user_sid()
+            # Allow full access and inherit these ACEs on files and directories.
+            expected = [(0, 3, 0x1f01ff, sid)
+                        for sid in (local_system, administrators, user)]
+            self.assertCountEqual(entries, expected)
+            return
+
         out = subprocess.check_output(["cacls.exe", path, "/s"], encoding="oem")
         os.rmdir(path)
         out = out.strip().rsplit(" ", 1)[1]
@@ -2715,6 +2898,29 @@ class ExecTests(unittest.TestCase):
     @unittest.skipIf(USING_LINUXTHREADS, "linuxthreads bug: see issue #4970")
     def test_execvpe_with_bad_program(self):
         self._test_bad_program(lambda name: os.execvpe(name, ['nosuchapp'], {}))
+
+    @unittest.skipUnless(sys.platform == 'win32', 'Win32 specific test')
+    @support.requires_subprocess()
+    def test_exec_windows(self):
+        child = "import os; print(os.environ['PYTHON_TEST_EXEC_ENV'])"
+        # Exercise execve on the Win9x ANSI adapter. See gh-137934 for the UCRT.
+        cases = (False, True) if os_helper.is_win9x else (False,)
+        for use_env in cases:
+            with self.subTest(use_env=use_env):
+                launcher = textwrap.dedent(f"""
+                    import os, subprocess, sys
+                    argv = [subprocess.list2cmdline([arg])
+                            for arg in (sys.executable, '-c', {child!r})]
+                    os.environ['PYTHON_TEST_EXEC_ENV'] = 'inherited'
+                    if {use_env!r}:
+                        env = dict(os.environ, PYTHON_TEST_EXEC_ENV='explicit')
+                        os.execve(sys.executable, argv, env)
+                    else:
+                        os.execv(sys.executable, argv)
+                    raise AssertionError('exec returned')
+                """)
+                _, stdout, _ = assert_python_ok('-c', launcher)
+                self.assertEqual(stdout.strip(), b'explicit' if use_env else b'inherited')
 
     @unittest.skipUnless(os.name == 'posix', 'POSIX specific test')
     @unittest.skipIf(USING_LINUXTHREADS, "linuxthreads bug: see issue #4970")
@@ -3098,6 +3304,15 @@ class LinkTests(unittest.TestCase):
     def _test_link(self, file1, file2):
         create_file(file1)
 
+        if os_helper.is_win9x:
+            with self.assertRaises(OSError) as caught:
+                os.link(file1, file2)
+            self.assertEqual(caught.exception.winerror, 50)
+            self.assertEqual(caught.exception.filename, file1)
+            self.assertEqual(caught.exception.filename2, file2)
+            self.assertFalse(os.path.lexists(file2))
+            return
+
         try:
             os.link(file1, file2)
         except PermissionError as e:
@@ -3387,6 +3602,14 @@ class DeviceEncodingTests(unittest.TestCase):
             (hasattr(locale, 'nl_langinfo') and hasattr(locale, 'CODESET'))),
             'test requires a tty and either Windows or nl_langinfo(CODESET)')
     def test_device_encoding(self):
+        if support.MS_WINDOWS:
+            # The CRT can report a character device such as NUL as a tty.
+            try:
+                with io._WindowsConsoleIO(0, closefd=False):
+                    pass
+            except ValueError:
+                self.assertIsNone(os.device_encoding(0))
+                return
         encoding = os.device_encoding(0)
         self.assertIsNotNone(encoding)
         self.assertTrue(codecs.lookup(encoding))
@@ -3399,7 +3622,8 @@ class PidTests(unittest.TestCase):
         p = subprocess.Popen([sys._base_executable, '-c',
                               'import os; print(os.getppid())'],
                              stdout=subprocess.PIPE,
-                             stderr=subprocess.PIPE)
+                             stderr=subprocess.PIPE,
+                             close_fds=CLOSE_FDS)
         stdout, error = p.communicate()
         # We are the parent of our subprocess
         self.assertEqual(error, b'')
@@ -3583,6 +3807,34 @@ class SpawnTests(unittest.TestCase):
         exitcode = os.spawnve(os.P_WAIT, program, args, self.env)
         self.assertEqual(exitcode, self.exitcode)
 
+    @requires_native_spawnv
+    @unittest.skipUnless(os_helper.is_win9x, 'requires Windows 9x')
+    def test_spawnve_win9x_ansi(self):
+        argument = 'caf\xe9 test'
+        if argument.encode('mbcs', 'replace').decode('mbcs') != argument:
+            self.skipTest('requires an ANSI code page that can represent the argument')
+
+        filename = os_helper.TESTFN_ASCII + ' caf\xe9.py'
+        self.addCleanup(os_helper.unlink, filename)
+        key = 'PYTHON_TEST_SPAWN_ENV'
+        value = argument + '=value'
+        code = ("import os, sys\n"
+                f"assert sys.argv[1:] == [{argument!r}]\n"
+                f"assert os.environ[{key!r}] == {value!r}\n")
+        with open(filename, 'w', encoding='utf-8') as script:
+            script.write(code)
+
+        program = sys.executable
+        args = self.quote_args([program, filename, argument])
+        env = dict(os.environ)
+        env[key] = value
+        self.assertEqual(os.spawnve(os.P_WAIT, program, args, env), 0)
+
+        env[key] = '\U0001d11e'
+        with self.assertRaises(OSError) as caught:
+            os.spawnve(os.P_WAIT, program, args, env)
+        self.assertEqual(caught.exception.errno, errno.EILSEQ)
+
     @warnings_helper.ignore_fork_in_thread_deprecation_warnings()
     @requires_os_func('spawnl')
     def test_spawnl_noargs(self):
@@ -3711,6 +3963,17 @@ class LoginTests(unittest.TestCase):
             else:
                 raise
         self.assertNotEqual(len(user_name), 0)
+        if os_helper.is_win9x:
+            from test.support import import_helper
+
+            ctypes = import_helper.import_module('ctypes')
+            get_user_name = ctypes.WinDLL('advapi32', use_last_error=True).GetUserNameA
+            get_user_name.argtypes = (ctypes.c_char_p, ctypes.POINTER(ctypes.c_ulong))
+            buffer = ctypes.create_string_buffer(1024)
+            size = ctypes.c_ulong(len(buffer))
+            if not get_user_name(buffer, ctypes.byref(size)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            self.assertEqual(user_name, buffer.value.decode('mbcs'))
 
 
 @unittest.skipUnless(hasattr(os, 'getpriority') and hasattr(os, 'setpriority'),
@@ -4112,7 +4375,8 @@ class TermsizeTests(unittest.TestCase):
         try:
             size = (
                 subprocess.check_output(
-                    ["stty", "size"], stderr=subprocess.DEVNULL, text=True
+                    ["stty", "size"], stderr=subprocess.DEVNULL, text=True,
+                    close_fds=CLOSE_FDS,
                 ).split()
             )
         except (FileNotFoundError, subprocess.CalledProcessError,
@@ -4618,6 +4882,7 @@ class OSErrorTests(unittest.TestCase):
             (self.filenames, os.stat,),
             (self.filenames, os.unlink,),
             (self.filenames, os.listdir,),
+            (self.filenames, os.scandir,),
             (self.filenames, os.rename, "dst"),
             (self.filenames, os.replace, "dst"),
             (self.filenames, os.utime, None),
@@ -4715,9 +4980,41 @@ class CPUCountTests(unittest.TestCase):
 # FD inheritance check is only useful for systems with process support.
 @support.requires_subprocess()
 class FDInheritanceTests(unittest.TestCase):
+    def _check_win9x_handle_inheritance(self, handle, file_type, inherited,
+                                        *, size=-1):
+        from test.support import import_helper
+        import_helper.import_module('ctypes')
+        code = textwrap.dedent("""
+            import ctypes
+            import sys
+            kernel = ctypes.WinDLL('kernel32')
+            kernel.GetFileType.argtypes = (ctypes.c_void_p,)
+            kernel.GetFileSize.argtypes = (ctypes.c_void_p, ctypes.c_void_p)
+            kernel.GetFileSize.restype = ctypes.c_uint32
+            handle, file_type, size = map(int, sys.argv[1:])
+            found = (kernel.GetFileType(handle) == file_type
+                     and (size < 0 or kernel.GetFileSize(handle, None) == size))
+            sys.exit(42 if found else 43)
+        """)
+        result = subprocess.run(
+            [sys.executable, '-E', '-B', '-c', code, str(handle), str(file_type), str(size)],
+            input=b'', stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            close_fds=False, timeout=support.SHORT_TIMEOUT,
+        )
+        self.assertEqual(result.returncode, 42 if inherited else 43, result.stderr)
+
     def test_get_set_inheritable(self):
         fd = os.open(__file__, os.O_RDONLY)
         self.addCleanup(os.close, fd)
+        if os_helper.is_win9x:
+            with self.assertRaises(OSError) as caught:
+                os.get_inheritable(fd)
+            self.assertEqual(caught.exception.winerror, 120)
+            with self.assertRaises(OSError) as caught:
+                os.set_inheritable(fd, True)
+            self.assertEqual(caught.exception.winerror, 120)
+            return
+
         self.assertEqual(os.get_inheritable(fd), False)
 
         os.set_inheritable(fd, True)
@@ -4777,15 +5074,26 @@ class FDInheritanceTests(unittest.TestCase):
     def test_open(self):
         fd = os.open(__file__, os.O_RDONLY)
         self.addCleanup(os.close, fd)
-        self.assertEqual(os.get_inheritable(fd), False)
+        if os_helper.is_win9x:
+            import msvcrt
+            self._check_win9x_handle_inheritance(
+                msvcrt.get_osfhandle(fd), 1, False, size=os.path.getsize(__file__),
+            )
+        else:
+            self.assertFalse(os.get_inheritable(fd))
 
     @unittest.skipUnless(hasattr(os, 'pipe'), "need os.pipe()")
     def test_pipe(self):
         rfd, wfd = os.pipe()
         self.addCleanup(os.close, rfd)
         self.addCleanup(os.close, wfd)
-        self.assertEqual(os.get_inheritable(rfd), False)
-        self.assertEqual(os.get_inheritable(wfd), False)
+        if os_helper.is_win9x:
+            import msvcrt
+            for fd in (rfd, wfd):
+                self._check_win9x_handle_inheritance(msvcrt.get_osfhandle(fd), 3, False)
+        else:
+            self.assertFalse(os.get_inheritable(rfd))
+            self.assertFalse(os.get_inheritable(wfd))
 
     def test_dup(self):
         fd1 = os.open(__file__, os.O_RDONLY)
@@ -4793,7 +5101,39 @@ class FDInheritanceTests(unittest.TestCase):
 
         fd2 = os.dup(fd1)
         self.addCleanup(os.close, fd2)
-        self.assertEqual(os.get_inheritable(fd2), False)
+        if os_helper.is_win9x:
+            import _winapi
+            import msvcrt
+            size = os.path.getsize(__file__)
+            # Check that the child can detect an explicitly inheritable handle.
+            process = _winapi.GetCurrentProcess()
+            control = _winapi.DuplicateHandle(
+                process, msvcrt.get_osfhandle(fd1), process, 0, True,
+                _winapi.DUPLICATE_SAME_ACCESS,
+            )
+            self.addCleanup(_winapi.CloseHandle, control)
+            self._check_win9x_handle_inheritance(control, 1, True, size=size)
+            self._check_win9x_handle_inheritance(
+                msvcrt.get_osfhandle(fd2), 1, False, size=size,
+            )
+        else:
+            self.assertFalse(os.get_inheritable(fd2))
+
+    @unittest.skipUnless(os_helper.is_win9x, 'requires Windows 9x')
+    def test_dup_win9x_text_and_append(self):
+        path = os_helper.TESTFN
+        self.addCleanup(os_helper.unlink, path)
+        create_file(path, b'a\r\n')
+        fd = os.open(path, os.O_RDWR | os.O_APPEND | os.O_TEXT)
+        self.addCleanup(os.close, fd)
+        copied = os.dup(fd)
+        self.addCleanup(os.close, copied)
+        self.assertEqual(os.read(copied, 3), b'a\n')
+        self.assertEqual(os.lseek(fd, 0, os.SEEK_CUR), 3)
+        os.lseek(copied, 0, os.SEEK_SET)
+        self.assertEqual(os.write(copied, b'b\n'), 2)
+        with open(path, 'rb') as f:
+            self.assertEqual(f.read(), b'a\r\nb\r\n')
 
     def test_dup_standard_stream(self):
         fd = os.dup(1)
@@ -4807,7 +5147,12 @@ class FDInheritanceTests(unittest.TestCase):
         self.addCleanup(os.close, fd1)
         fd2 = os.dup(fd1)
         self.addCleanup(os.close, fd2)
-        self.assertFalse(os.get_inheritable(fd2))
+        if os_helper.is_win9x:
+            import msvcrt
+            self.assertEqual(os.read(fd2, 1), b'')
+            self._check_win9x_handle_inheritance(msvcrt.get_osfhandle(fd2), 2, False)
+        else:
+            self.assertFalse(os.get_inheritable(fd2))
 
     @unittest.skipUnless(hasattr(os, 'dup2'), "need os.dup2()")
     def test_dup2(self):
@@ -4818,11 +5163,23 @@ class FDInheritanceTests(unittest.TestCase):
         fd2 = os.open(__file__, os.O_RDONLY)
         self.addCleanup(os.close, fd2)
         self.assertEqual(os.dup2(fd, fd2), fd2)
-        self.assertTrue(os.get_inheritable(fd2))
 
         # force non-inheritable
         fd3 = os.open(__file__, os.O_RDONLY)
         self.addCleanup(os.close, fd3)
+        if os_helper.is_win9x:
+            import msvcrt
+            self._check_win9x_handle_inheritance(
+                msvcrt.get_osfhandle(fd2), 1, True, size=os.path.getsize(__file__),
+            )
+            before = msvcrt.get_osfhandle(fd3)
+            with self.assertRaises(OSError) as caught:
+                os.dup2(fd, fd3, inheritable=False)
+            self.assertEqual(caught.exception.winerror, 120)
+            self.assertEqual(msvcrt.get_osfhandle(fd3), before)
+            return
+
+        self.assertTrue(os.get_inheritable(fd2))
         self.assertEqual(os.dup2(fd, fd3, inheritable=False), fd3)
         self.assertFalse(os.get_inheritable(fd3))
 

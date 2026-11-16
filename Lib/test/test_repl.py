@@ -449,6 +449,19 @@ class TestInteractiveModeSyntaxErrors(unittest.TestCase):
 
 
 class TestAsyncioREPL(unittest.TestCase):
+    def test_without_remote_debugging(self):
+        code = """\
+import runpy
+import sys
+sys.modules['_remote_debugging'] = None
+runpy.run_module('asyncio', run_name='__main__', alter_sys=True)
+"""
+        p = spawn_repl("-q", "-c", code, custom=True)
+        p.stdin.write("print('asyncio REPL ready')\n")
+        output = kill_python(p)
+        self.assertEqual(p.returncode, 0, output)
+        self.assertIn(">>> asyncio REPL ready", output)
+
     def test_multiple_statements_fail_early(self):
         user_input = "1 / 0; print(f'afterwards: {1+1}')"
         p = spawn_asyncio_repl()

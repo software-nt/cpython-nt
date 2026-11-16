@@ -6650,6 +6650,11 @@ _ctypes_mod_exec(PyObject *mod)
     if (_ctypes_add_objects(mod) < 0) {
         return -1;
     }
+#ifdef _Py_LEGACY_WINDOWS
+    if (PyModule_AddStringConstant(mod, "_legacy_msvcrt", "msvcrt.dll") < 0) {
+        return -1;
+    }
+#endif
 #ifdef FFI_VERSION_NUMBER
     if (_ctypes_add_version_constants(mod) < 0) {
         return -1;

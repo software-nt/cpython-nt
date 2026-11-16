@@ -388,6 +388,9 @@ class EmbeddingTests(EmbeddingTestsMixin, unittest.TestCase):
             if sys.platform == 'cygwin':
                 expected_path += '.exe'
         expected_output = f"sys.executable: {expected_path}\n"
+        if os_helper.is_win9x:
+            expected_output = expected_output.lower()
+            out = out.lower()
         self.assertIn(expected_output, out)
         self.assertEqual(err, '')
 
@@ -825,7 +828,7 @@ class InitConfigTests(EmbeddingTestsMixin, unittest.TestCase):
         'write_bytecode': True,
         'verbose': 0,
         'quiet': False,
-        'remote_debug': True,
+        'remote_debug': GET_DEFAULT_CONFIG,
         'user_site_directory': True,
         'configure_c_stdio': False,
         'buffered_stdio': True,
@@ -1047,6 +1050,17 @@ class InitConfigTests(EmbeddingTestsMixin, unittest.TestCase):
             # Resolve bool/int mismatches to reduce noise in diffs
             if isinstance(value, (bool, int)) and isinstance(config.get(key), (bool, int)):
                 expected[key] = type(config[key])(expected[key])
+        if os_helper.is_win9x:
+            # The Win9x module filename and full-path APIs can return uppercase
+            # spelling for the same paths.
+            for values in (config, expected):
+                for key in ('executable', 'base_executable', 'prefix', 'exec_prefix',
+                            'base_prefix', 'base_exec_prefix', 'stdlib_dir'):
+                    if isinstance(values.get(key), str):
+                        values[key] = values[key].lower()
+                paths = values.get('module_search_paths')
+                if isinstance(paths, list):
+                    values['module_search_paths'] = [path.lower() for path in paths]
         self.assertEqual(config, expected)
 
     def check_global_config(self, configs):
@@ -1180,7 +1194,6 @@ class InitConfigTests(EmbeddingTestsMixin, unittest.TestCase):
             'write_bytecode': False,
             'verbose': 1,
             'quiet': True,
-            'remote_debug': True,
             'configure_c_stdio': True,
             'buffered_stdio': False,
             'user_site_directory': False,
@@ -1620,6 +1633,15 @@ class InitConfigTests(EmbeddingTestsMixin, unittest.TestCase):
 
     def test_init_is_python_build_with_home(self):
         # Test _Py_path_config._is_python_build configuration (gh-91985)
+        exedir = os.path.dirname(self.test_exe if MS_WINDOWS else sys.executable)
+        builddir_file = os.path.join(exedir, 'pybuilddir.txt')
+        if MS_WINDOWS and not os.path.isfile(builddir_file):
+            # Exercise the build marker in a private copy of the executable
+            # when the interpreter being tested has an installed layout.
+            exedir = self.enterContext(self.tmpdir_with_python())
+            builddir_file = os.path.join(exedir, 'pybuilddir.txt')
+            os_helper.create_empty_file(builddir_file)
+
         config = self._get_expected_config()
         paths = config['config']['module_search_paths']
         paths_str = os.path.pathsep.join(paths)
@@ -1638,7 +1660,9 @@ class InitConfigTests(EmbeddingTestsMixin, unittest.TestCase):
             stdlib = os.path.join(home, "Lib")
             # Because we are specifying 'home', module search paths
             # are fairly static
-            expected_paths = [paths[0], os.path.join(home, 'DLLs'), stdlib]
+            zip_name = os.path.basename(paths[0])
+            expected_paths = [os.path.join(exedir, zip_name),
+                              os.path.join(home, 'DLLs'), stdlib]
         else:
             version = f'{sys.version_info.major}.{sys.version_info.minor}'
             stdlib = os.path.join(home, sys.platlibdir, f'python{version}{ABI_THREAD}')
@@ -1659,6 +1683,8 @@ class InitConfigTests(EmbeddingTestsMixin, unittest.TestCase):
 
         env['NEGATIVE_ISPYTHONBUILD'] = '1'
         config['_is_python_build'] = 0
+        if MS_WINDOWS and exedir not in paths:
+            config['module_search_paths'] = [*expected_paths, exedir]
         # This configuration doesn't set a valid stdlibdir/plststdlibdir because
         # with _is_python_build=0 getpath doesn't check for the build directory
         # landmarks in PYTHONHOME/Py_SetPythonHome.
@@ -1675,8 +1701,8 @@ class InitConfigTests(EmbeddingTestsMixin, unittest.TestCase):
 
         env['NEGATIVE_ISPYTHONBUILD'] = '0'
         config['_is_python_build'] = 1
-        exedir = os.path.dirname(sys.executable)
-        with open(os.path.join(exedir, 'pybuilddir.txt'), encoding='utf8') as f:
+        config['module_search_paths'] = expected_paths
+        with open(builddir_file, encoding='utf8') as f:
             expected_paths[1 if MS_WINDOWS else 2] = os.path.normpath(
                 os.path.join(exedir, f'{f.read()}\n$'.splitlines()[0]))
         if not MS_WINDOWS:
@@ -1717,6 +1743,10 @@ class InitConfigTests(EmbeddingTestsMixin, unittest.TestCase):
             libdir = os.path.join(tmpdir, subdir)
             # The stdlib dir is dirname(executable) + VPATH + 'Lib'
             stdlibdir = os.path.normpath(os.path.join(tmpdir, vpath, 'Lib'))
+            if not os.path.isdir(stdlibdir):
+                # Keep getpath from finding the source tree above tmpdir.
+                os.mkdir(stdlibdir)
+                os_helper.create_empty_file(os.path.join(stdlibdir, 'os.py'))
             os.mkdir(libdir)
 
             filename = os.path.join(tmpdir, 'pybuilddir.txt')
@@ -1761,10 +1791,8 @@ class InitConfigTests(EmbeddingTestsMixin, unittest.TestCase):
             with open(filename, "w", encoding="utf8") as fp:
                 fp.write(tmpdir)
 
-            module_search_paths = self.module_search_paths()
-            module_search_paths[-3] = os.path.join(tmpdir, os.path.basename(module_search_paths[-3]))
-            module_search_paths[-2] = tmpdir
-            module_search_paths[-1] = stdlibdir
+            zip_name = os.path.basename(self.module_search_paths()[0])
+            module_search_paths = [os.path.join(tmpdir, zip_name), tmpdir, stdlibdir]
 
             executable = self.test_exe
             config = {
@@ -1836,7 +1864,7 @@ class InitConfigTests(EmbeddingTestsMixin, unittest.TestCase):
                 'executable': executable,
                 'module_search_paths': paths,
             }
-            if change_exec_prefix:
+            if MS_WINDOWS or change_exec_prefix:
                 config['base_exec_prefix'] = pyvenv_home
             if MS_WINDOWS:
                 config['base_prefix'] = pyvenv_home

@@ -108,7 +108,8 @@ class SimpleDialog:
             if self.root._windowingsystem == 'aqua' and bitmap == 'error':
                 bitmap = 'stop'
             image = _ICON_IMAGES.get(bitmap) if self.use_ttk else None
-            if image is not None and self.root.winfo_depth() >= 4:
+            if (image is not None and self.root.winfo_depth() >= 4
+                    and image in self.root.image_names()):
                 # tk::MessageBox draws the standard icons with themed images.
                 self.bitmap = ttk.Label(self.root, name='bitmap', image=image)
             else:

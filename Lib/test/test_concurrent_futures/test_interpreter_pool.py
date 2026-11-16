@@ -24,36 +24,25 @@ from .util import BaseTestCase, InterpreterPoolMixin, setup_module
 WINDOWS = sys.platform.startswith('win')
 
 
-@contextlib.contextmanager
-def nonblocking(fd):
-    blocking = os.get_blocking(fd)
-    if blocking:
-        os.set_blocking(fd, False)
-    try:
-        yield
-    finally:
-        if blocking:
-            os.set_blocking(fd, blocking)
+if WINDOWS:
+    import _winapi
+    import msvcrt
 
-
-def read_file_with_timeout(fd, nbytes, timeout):
-    with nonblocking(fd):
-        end = time.time() + timeout
-        try:
-            return os.read(fd, nbytes)
-        except BlockingIOError:
-            pass
-        while time.time() < end:
+    def read_file_with_timeout(fd, nbytes, timeout):
+        # The pipe has a single reader. Peeking keeps it in blocking mode,
+        # which is the only mode available for anonymous pipes on Win9x.
+        handle = msvcrt.get_osfhandle(fd)
+        for _ in support.sleeping_retry(timeout, error=False, max_delay=0.1):
             try:
-                return os.read(fd, nbytes)
-            except BlockingIOError:
-                continue
-        else:
-            raise TimeoutError('nothing to read')
-
-
-if not WINDOWS:
+                available, _ = _winapi.PeekNamedPipe(handle)
+            except BrokenPipeError:
+                return b''
+            if available:
+                return os.read(fd, min(nbytes, available))
+        raise TimeoutError('nothing to read')
+else:
     import select
+
     def read_file_with_timeout(fd, nbytes, timeout):
         r, _, _ = select.select([fd], [], [], timeout)
         if fd not in r:
@@ -72,11 +61,14 @@ def write_msg(fd, msg):
 
 def read_msg(fd, timeout=10.0):
     msg = b''
-    ch = read_file_with_timeout(fd, 1, timeout)
-    while ch != b'\0':
+    deadline = time.monotonic() + timeout
+    while True:
+        ch = read_file_with_timeout(fd, 1, max(0, deadline - time.monotonic()))
+        if ch == b'\0':
+            return msg
+        if not ch:
+            raise EOFError('pipe closed before the end of the message')
         msg += ch
-        ch = os.read(fd, 1)
-    return msg
 
 
 def get_current_name():

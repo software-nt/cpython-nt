@@ -39,6 +39,7 @@ from test.support import gc_collect
 from test.support import threading_helper, import_helper
 from os import SEEK_SET, SEEK_CUR, SEEK_END
 from test.support.os_helper import TESTFN, TESTFN_UNDECODABLE, unlink, temp_dir, FakePath
+from test.support.script_helper import CLOSE_FDS
 
 from .util import memory_database, cx_limit
 from .util import MemoryDatabaseMixin
@@ -2071,6 +2072,7 @@ class MultiprocessTests(unittest.TestCase):
             bufsize=0,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
+            close_fds=CLOSE_FDS,
         )
         self.addCleanup(proc.communicate)
 

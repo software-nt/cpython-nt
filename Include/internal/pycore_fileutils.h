@@ -65,13 +65,14 @@ struct _Py_stat_struct {
     int st_gid;
     unsigned long st_rdev;
     __int64 st_size;
-    time_t st_atime;
+    /* Windows file timestamps have their own range, independent of time_t. */
+    int64_t st_atime;
     int st_atime_nsec;
-    time_t st_mtime;
+    int64_t st_mtime;
     int st_mtime_nsec;
-    time_t st_ctime;
+    int64_t st_ctime;
     int st_ctime_nsec;
-    time_t st_birthtime;
+    int64_t st_birthtime;
     int st_birthtime_nsec;
     unsigned long st_file_attributes;
     unsigned long st_reparse_tag;

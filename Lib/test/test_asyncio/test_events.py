@@ -812,34 +812,26 @@ class EventLoopTestsMixin:
             self.assertEqual(port, expected)
             tr.close()
 
-    @socket_helper.skip_if_tcp_blackhole
     def test_create_connection_local_addr_skip_different_family(self):
         # See https://github.com/python/cpython/issues/86508
-        # A bound but non-listening socket reserves a port that refuses
-        # connections; find_unused_port() could be grabbed by another test.
-        with socket.socket() as sock:
-            sock.bind(('127.0.0.1', 0))
-            port = sock.getsockname()[1]
-            if support.is_apple:
-                # Apple platforms drop connections to a bound but
-                # non-listening port, so connect() would only time out.
-                sock.close()
-            getaddrinfo_orig = self.loop.getaddrinfo
+        getaddrinfo_orig = self.loop.getaddrinfo
 
-            async def getaddrinfo(host, port, *args, **kwargs):
-                if host == 'localhost':
-                    return [(socket.AF_INET6, socket.SOCK_STREAM, 0, '', ('::1', 0, 0, 0)),
-                            (socket.AF_INET, socket.SOCK_STREAM, 0, '', ('127.0.0.1', 0))]
-                return await getaddrinfo_orig(host, port, *args, **kwargs)
+        async def getaddrinfo(host, port, *args, **kwargs):
+            if host == 'localhost':
+                return [(socket.AF_INET6, socket.SOCK_STREAM, 0, '', ('::1', 0, 0, 0)),
+                        (socket.AF_INET, socket.SOCK_STREAM, 0, '', ('127.0.0.1', 0))]
+            return await getaddrinfo_orig(host, port, *args, **kwargs)
 
-            self.loop.getaddrinfo = getaddrinfo
+        self.loop.getaddrinfo = getaddrinfo
 
+        with socket.socket() as listener:
+            socket_helper.bind_port(listener)
+            listener.listen()
             f = self.loop.create_connection(
                 lambda: MyProto(loop=self.loop),
-                '127.0.0.1', port, local_addr=('localhost', 0))
-
-            with self.assertRaises(ConnectionRefusedError):
-                self.loop.run_until_complete(f)
+                *listener.getsockname(), local_addr=('localhost', 0))
+            transport, _ = self.loop.run_until_complete(f)
+            transport.close()
 
     @socket_helper.skip_if_tcp_blackhole
     def test_create_connection_local_addr_nomatch_family(self):
@@ -1027,7 +1019,13 @@ class EventLoopTestsMixin:
         dup = sock.dup()
         self.addCleanup(dup.close)
         self.assertIsInstance(dup, socket.socket)
-        self.assertFalse(sock.get_inheritable())
+        if sys.platform == 'win32' and sys.getwindowsversion().platform == 1:
+            # Windows 9x cannot query socket handle inheritance flags.
+            with self.assertRaises(OSError) as cm:
+                sock.get_inheritable()
+            self.assertEqual(cm.exception.winerror, 120)
+        else:
+            self.assertFalse(sock.get_inheritable())
         with self.assertRaises(ValueError):
             sock.settimeout(1)
         sock.settimeout(0)
@@ -1612,13 +1610,14 @@ class EventLoopTestsMixin:
         ), b'd')
 
         if sys.platform == 'win32':
-            # The bad send to addr_3 should be surfaced to the protocol
-            # via error_received() instead of being silently dropped,
-            # while transport_1 keeps working as shown above.
-            loop.run_until_complete(
-                asyncio.wait_for(protocol_1.error_received_event, 10))
-            self.assertTrue(protocol_1.errors)
-            self.assertIsInstance(protocol_1.errors[0], ConnectionResetError)
+            # Legacy Winsock may drop the ICMP error. The datagram exchange
+            # above verifies that the transport still receives datagrams.
+            if sys.getwindowsversion()[:2] >= (5, 1):
+                loop.run_until_complete(
+                    asyncio.wait_for(protocol_1.error_received_event, 10))
+                self.assertTrue(protocol_1.errors)
+            if protocol_1.errors:
+                self.assertIsInstance(protocol_1.errors[0], ConnectionResetError)
 
         transport_1.close()
         transport_2.close()
@@ -1927,10 +1926,10 @@ class EventLoopTestsMixin:
         self.assertEqual(protocol.received, [b'ping'])
 
         if sys.platform == 'win32':
-            # Other platforms don't report ICMP errors on an
-            # unconnected UDP socket.
-            self.assertEqual(len(protocol.errors), 1)
-            self.assertIsInstance(protocol.errors[0], ConnectionResetError)
+            # Legacy Winsock may drop the ICMP error.
+            if sys.getwindowsversion()[:2] >= (5, 1) or protocol.errors:
+                self.assertEqual(len(protocol.errors), 1)
+                self.assertIsInstance(protocol.errors[0], ConnectionResetError)
 
         transport.close()
         test_utils.run_briefly(loop)
@@ -2709,6 +2708,7 @@ if sys.platform == 'win32':
         def create_event_loop(self):
             return asyncio.SelectorEventLoop()
 
+    @unittest.skipUnless(hasattr(asyncio, 'ProactorEventLoop'), 'requires ProactorEventLoop')
     class ProactorEventLoopTests(EventLoopTestsMixin,
                                  SubprocessTestsMixin,
                                  test_utils.TestCase):

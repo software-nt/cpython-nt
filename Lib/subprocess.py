@@ -77,8 +77,15 @@ else:
 # some platforms do not support subprocesses
 _can_fork_exec = sys.platform not in {"emscripten", "wasi", "ios", "tvos", "visionos", "watchos"}
 
+_LEGACY_CLOSE_FDS = object()
+_DEFAULT_CLOSE_FDS = True
+
 if _mswindows:
     import _winapi
+    _winver = sys.getwindowsversion()
+    _win9x = _winver.platform == 1
+    if _winver.platform == 2 and _winver.major < 6:
+        _DEFAULT_CLOSE_FDS = _LEGACY_CLOSE_FDS
     from _winapi import (CREATE_NEW_CONSOLE, CREATE_NEW_PROCESS_GROUP,  # noqa: F401
                          STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
                          STD_ERROR_HANDLE, SW_HIDE,
@@ -1022,7 +1029,7 @@ class Popen:
 
     def __init__(self, args, bufsize=-1, executable=None,
                  stdin=None, stdout=None, stderr=None,
-                 preexec_fn=None, close_fds=True,
+                 preexec_fn=None, close_fds=_DEFAULT_CLOSE_FDS,
                  shell=False, cwd=None, env=None, universal_newlines=None,
                  startupinfo=None, creationflags=0,
                  restore_signals=True, start_new_session=False,
@@ -1696,6 +1703,10 @@ class Popen:
                 startupinfo = startupinfo.copy()
 
             use_std_handles = -1 not in (p2cread, c2pwrite, errwrite)
+            if close_fds is _LEGACY_CLOSE_FDS:
+                # NT before Vista needs general inheritance to redirect
+                # standard streams. Keep an explicit close_fds request.
+                close_fds = not use_std_handles
             if use_std_handles:
                 startupinfo.dwFlags |= _winapi.STARTF_USESTDHANDLES
                 startupinfo.hStdInput = p2cread
@@ -1707,8 +1718,9 @@ class Popen:
                                     "handle_list" in attribute_list and
                                     attribute_list["handle_list"])
 
-            # If we were given an handle_list or need to create one
-            if have_handle_list or (use_std_handles and close_fds):
+            # Windows 9x passes the STARTF_USESTDHANDLES handles
+            # even when CreateProcess disables general handle inheritance.
+            if have_handle_list or (use_std_handles and close_fds and not _win9x):
                 if attribute_list is None:
                     attribute_list = startupinfo.lpAttributeList = {}
                 handle_list = attribute_list["handle_list"] = \
@@ -1753,9 +1765,14 @@ class Popen:
                 else:
                     comspec = executable
 
-                if not comspec.startswith('"'):
-                    comspec = f'"{comspec}"'
-                args = '{} /c "{}"'.format(comspec, args)
+                if _win9x and os.path.basename(comspec).lower() == 'command.com':
+                    # COMMAND.COM treats the outer quotes used for cmd.exe
+                    # as part of the command instead of removing them.
+                    args = f'{list2cmdline([comspec])} /c {args}'
+                else:
+                    if not comspec.startswith('"'):
+                        comspec = f'"{comspec}"'
+                    args = '{} /c "{}"'.format(comspec, args)
 
             if cwd is not None:
                 cwd = os.fsdecode(cwd)

@@ -3851,6 +3851,14 @@ EventHook(void)
             if (_kbhit()) break;
         }
         else if (type == FILE_TYPE_PIPE) {
+#ifdef _Py_LEGACY_WIN9X
+            /* On Windows 9x, PeekNamedPipe succeeds with zero bytes even
+               after all writers close. Let the blocking stdio read consume
+               any buffered input and detect EOF. */
+            if (GetVersion() & 0x80000000UL) {
+                break;
+            }
+#endif
             DWORD available;
             if (PeekNamedPipe(hStdin, NULL, 0, NULL, &available, NULL)) {
                 if (available > 0) break;

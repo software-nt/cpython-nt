@@ -7,6 +7,7 @@ from test.support import os_helper
 from test.support import strace_helper
 from test.support import warnings_helper
 from test.support.script_helper import assert_python_ok
+from test.support.script_helper import CLOSE_FDS
 import subprocess
 import sys
 import signal
@@ -59,6 +60,7 @@ if not support.has_subprocess_support:
     raise unittest.SkipTest("test module requires subprocess")
 
 mswindows = (sys.platform == "win32")
+WIN9X = mswindows and sys.getwindowsversion().platform == 1
 
 #
 # Depends on the following external programs: Python
@@ -809,7 +811,30 @@ class ProcessTestCase(BaseTestCase):
         newenv["fruit"] = "lemon"
         newenv["FRUIT"] = "orange"
         newenv["frUit"] = "banana"
-        with subprocess.Popen(["CMD", "/c", "SET", "fruit"],
+        if WIN9X:
+            import_helper.import_module('ctypes')
+            # COMMAND.COM cannot filter SET output by variable name.
+            code = textwrap.dedent("""\
+                import ctypes
+                kernel32 = ctypes.windll.kernel32
+                kernel32.GetEnvironmentStringsA.restype = ctypes.c_void_p
+                kernel32.FreeEnvironmentStringsA.argtypes = [ctypes.c_void_p]
+                block = kernel32.GetEnvironmentStringsA()
+                if not block:
+                    raise ctypes.WinError()
+                try:
+                    offset = 0
+                    while entry := ctypes.string_at(block + offset):
+                        if entry.partition(b'=')[0].lower() == b'fruit':
+                            print(entry.decode('mbcs'))
+                        offset += len(entry) + 1
+                finally:
+                    kernel32.FreeEnvironmentStringsA(block)
+                """)
+            cmd = [sys.executable, '-c', code]
+        else:
+            cmd = ["CMD", "/c", "SET", "fruit"]
+        with subprocess.Popen(cmd, close_fds=CLOSE_FDS,
                               stdout=subprocess.PIPE,
                               env=newenv) as p:
             stdout, _ = p.communicate()
@@ -856,9 +881,10 @@ class ProcessTestCase(BaseTestCase):
         cmd = [sys.executable, '-c',
                                'import sys,os;'
                                'sys.stdout.write("fruit="+os.getenv("fruit"))']
-        if sys.platform == "win32":
+        if mswindows and not WIN9X:
             cmd = ["CMD", "/c", "SET", "fruit"]
-        with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=newenv) as p:
+        with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              env=newenv, close_fds=CLOSE_FDS) as p:
             stdout, stderr = p.communicate()
             if p.returncode and support.verbose:
                 print("STDOUT:", stdout.decode("ascii", "replace"))
@@ -2122,14 +2148,15 @@ class RunFuncTestCase(BaseTestCase):
                         f"{stacks}```")
 
     def test_encoding_warning(self):
-        code = textwrap.dedent("""\
-            from subprocess import *
-            run("echo hello", shell=True, text=True)
-            check_output("echo hello", shell=True, text=True)
+        code = textwrap.dedent(f"""\
+            import sys; from subprocess import run, check_output
+            run([sys.executable, "-c", "pass"], text=True)
+            check_output([sys.executable, "-c", "pass"], text=True,
+                         close_fds={CLOSE_FDS!r})
             """)
         env = support.make_clean_env()
         cp = subprocess.run([sys.executable, "-Xwarn_default_encoding", "-c", code],
-                            capture_output=True, env=env)
+                            capture_output=True, env=env, close_fds=CLOSE_FDS)
         lines = cp.stderr.splitlines()
         self.assertEqual(len(lines), 2, lines)
         self.assertStartsWith(lines[0], b"<string>:2: EncodingWarning: ")
@@ -4060,7 +4087,74 @@ class Win32ProcessTestCase(BaseTestCase):
                               close_fds=True)
         self.assertEqual(rc, 47)
 
+    def test_close_fds_redirected_standard_streams(self):
+        import _winapi
+
+        reader, writer = _winapi.CreatePipe(None, 0)
+        self.addCleanup(_winapi.CloseHandle, reader)
+        self.addCleanup(_winapi.CloseHandle, writer)
+        process = _winapi.GetCurrentProcess()
+        inheritable = _winapi.DuplicateHandle(
+            process, writer, process, 0, True, _winapi.DUPLICATE_SAME_ACCESS)
+        self.addCleanup(_winapi.CloseHandle, inheritable)
+        code = """if 1:
+            import _winapi
+            import sys
+            try:
+                _winapi.WriteFile(int(sys.argv[1]), b'extra')
+            except OSError:
+                pass
+            sys.stdout.buffer.write(sys.stdin.buffer.read())
+            sys.stderr.buffer.write(b'stderr')
+            """
+        args = [sys.executable, "-c", code, str(inheritable)]
+        options = dict(input=b'stdin', capture_output=True, check=True,
+                       timeout=support.SHORT_TIMEOUT)
+        result = subprocess.run(args, close_fds=False, **options)
+        self.assertEqual((result.stdout, result.stderr), (b'stdin', b'stderr'))
+        self.assertEqual(_winapi.PeekNamedPipe(reader)[0], 5)
+        self.assertEqual(_winapi.ReadFile(reader, 5), (b'extra', 0))
+
+        winver = sys.getwindowsversion()
+        legacy_nt = winver.platform == 2 and winver.major < 6
+        result = subprocess.run(args, **options)
+        self.assertEqual((result.stdout, result.stderr), (b'stdin', b'stderr'))
+        if legacy_nt:
+            self.assertEqual(_winapi.PeekNamedPipe(reader)[0], 5)
+            self.assertEqual(_winapi.ReadFile(reader, 5), (b'extra', 0))
+            with self.assertRaises(NotImplementedError):
+                subprocess.run(args, close_fds=True, **options)
+
+            # Leaving the standard streams alone keeps general inheritance off.
+            code = """if 1:
+                import _winapi, sys
+                try:
+                    _winapi.WriteFile(int(sys.argv[1]), b'extra')
+                except OSError:
+                    sys.exit(0)
+                sys.exit(1)
+                """
+            result = subprocess.run([sys.executable, '-c', code, str(inheritable)],
+                                    timeout=support.SHORT_TIMEOUT)
+            self.assertEqual(result.returncode, 0)
+        self.assertEqual(_winapi.PeekNamedPipe(reader)[0], 0)
+
     def test_close_fds_with_stdio(self):
+        if sys.getwindowsversion().major < 6:
+            import _winapi
+            event = _winapi.CreateEventW(0, True, False, None)
+            self.addCleanup(_winapi.CloseHandle, event)
+            process = _winapi.GetCurrentProcess()
+            handle = _winapi.DuplicateHandle(
+                process, event, process, 0, True, _winapi.DUPLICATE_SAME_ACCESS)
+            self.addCleanup(_winapi.CloseHandle, handle)
+            startupinfo = subprocess.STARTUPINFO(
+                lpAttributeList={'handle_list': [handle]})
+            with self.assertRaises(NotImplementedError):
+                subprocess.run(ZERO_RETURN_CMD, startupinfo=startupinfo,
+                               capture_output=True)
+            return
+
         import msvcrt
 
         fds = os.pipe()
@@ -4124,6 +4218,19 @@ class Win32ProcessTestCase(BaseTestCase):
         rc = subprocess.call(ZERO_RETURN_CMD,
                              startupinfo=startupinfo)
         self.assertEqual(rc, 0)
+
+    @unittest.skipUnless(WIN9X, 'requires Windows 9x')
+    def test_dos_shell_redirects_with_close_fds(self):
+        for command, shell in (
+            ('echo cpython', True),
+            ([os.environ['COMSPEC'], '/c', 'echo', 'cpython'], False),
+        ):
+            with self.subTest(shell=shell):
+                result = subprocess.run(command, shell=shell, input=b'',
+                                        capture_output=True, check=True,
+                                        timeout=support.SHORT_TIMEOUT)
+                self.assertEqual(result.stdout.strip(), b'cpython')
+                self.assertEqual(result.stderr, b'')
 
     def test_shell_sequence(self):
         # Run command through the shell (sequence)
@@ -4273,8 +4380,9 @@ class MiscTests(unittest.TestCase):
                 # We patch out _wait() as no signal was involved so the
                 # child process isn't actually going to exit rapidly.
                 mock__wait.side_effect = KeyboardInterrupt
-                with mock.patch.object(subprocess, "Popen",
-                                       self.RecordingPopen):
+                # Leave child termination to the real cleanup below.
+                with (mock.patch.object(subprocess, "Popen", self.RecordingPopen),
+                      mock.patch.object(self.RecordingPopen, "kill")):
                     with self.assertRaises(KeyboardInterrupt):
                         popener([sys.executable, "-c",
                                  "import time\ntime.sleep(9)\nimport sys\n"
@@ -4328,7 +4436,12 @@ class MiscTests(unittest.TestCase):
             # with the encoding used by getstatusoutput().
             status, output = subprocess.getstatusoutput(
                 ("type " if mswindows else "cat ") + name, errors="replace")
-            self.assertNotEqual(status, 0)
+            if WIN9X:
+                # COMMAND.COM's TYPE prints a diagnostic but exits with zero.
+                self.assertEqual(status, 0)
+                self.assertTrue(output)
+            else:
+                self.assertNotEqual(status, 0)
         finally:
             if dir is not None:
                 os.rmdir(dir)

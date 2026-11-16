@@ -7,7 +7,7 @@ from test.support import requires
 from test.test_tkinter.support import setUpModule  # noqa: F401
 from test.test_tkinter.support import (requires_tk, tk_version,
                                   get_tk_patchlevel, widget_eq,
-                                  wait_until_mapped,
+                                  simulate_mouse_click, wait_until_mapped,
                                   AbstractDefaultRootTest)
 
 from test.test_tkinter.widget_tests import (
@@ -1251,6 +1251,27 @@ class CanvasTest(AbstractWidgetTest, unittest.TestCase):
         self.assertEqual(str(c.itemcget(i, 'font')), 'TkFixedFont')
         self.assertRaises(TclError, c.create_text, 10, 20, angle='spam')
 
+    def test_create_text_angle_geometry(self):
+        canvas = self.create()
+        x, y = 80, 125
+        item = canvas.create_text(x, y, text='abcdefghij', anchor='nw',
+                                  font='TkFixedFont')
+        left, top, right, bottom = canvas.bbox(item)
+        width, height = right - left, bottom - top
+        index = canvas.index(item, f'@{x + width//2},{y + height//2}')
+
+        canvas.itemconfigure(item, angle=90)
+        left, top, right, bottom = canvas.bbox(item)
+        self.assertAlmostEqual(right - left, height, delta=4)
+        self.assertAlmostEqual(bottom - top, width, delta=4)
+        px, py = x + height//2, y - width//2
+        self.assertEqual(canvas.index(item, f'@{px},{py}'), index)
+        self.assertIn(item, canvas.find_overlapping(px-1, py-1, px+1, py+1))
+        self.assertNotIn(item, canvas.find_overlapping(x+width//2, y+2,
+                                                      x+width//2+2, y+8))
+        ps = canvas.postscript(x=0, y=0, width=300, height=300)
+        self.assertRegex(ps, r'(?m)^90(?:\.0)? 80(?:\.0)? ')
+
     def test_create_window(self):
         c = self.create()
         button = tkinter.Button(c, text='ok')
@@ -1698,7 +1719,7 @@ class CanvasTest(AbstractWidgetTest, unittest.TestCase):
         c.wait_visibility()
         c.focus_force()
         c.update()
-        c.event_generate('<Button-1>', x=50, y=50)
+        simulate_mouse_click(c, 50, 50)
         c.update()
         self.assertEqual(events, ['a', 'b'])
 
@@ -1707,6 +1728,7 @@ class CanvasTest(AbstractWidgetTest, unittest.TestCase):
         events.clear()
         c.tag_bind('spam', '<Button-3>', test1)
         c.event_generate('<Button-3>', x=50, y=50)
+        c.event_generate('<ButtonRelease-3>', x=50, y=50)
         c.update()
         self.assertEqual(events, ['a'])
 
@@ -1724,7 +1746,7 @@ class CanvasTest(AbstractWidgetTest, unittest.TestCase):
         c.wait_visibility()
         c.focus_force()
         c.update()
-        c.event_generate('<Button-1>', x=50, y=50)
+        simulate_mouse_click(c, 50, 50)
         c.update()
         self.assertEqual(events, ['a', 'b'])
 
@@ -1736,7 +1758,7 @@ class CanvasTest(AbstractWidgetTest, unittest.TestCase):
         self.assertCommandNotExist(c, funcid)
         self.assertCommandExist(c, funcid2)
         events.clear()
-        c.event_generate('<Button-1>', x=50, y=50)
+        simulate_mouse_click(c, 50, 50)
         c.update()
         self.assertEqual(events, ['b'])
 
@@ -1745,7 +1767,7 @@ class CanvasTest(AbstractWidgetTest, unittest.TestCase):
         self.assertEqual(c.tag_bind(item, '<Button-1>'), '')
         self.assertEqual(c.tag_bind(item), ())
         events.clear()
-        c.event_generate('<Button-1>', x=50, y=50)
+        simulate_mouse_click(c, 50, 50)
         c.update()
         self.assertEqual(events, [])
 

@@ -16,6 +16,7 @@ SIZEOF_INT = sysconfig.get_config_var('SIZEOF_INT') or 4
 C_INT_MAX = (1 << 8 * SIZEOF_INT - 1) - 1
 TIME_MAXYEAR = C_INT_MAX + 1900
 TIME_MINYEAR = -C_INT_MAX - 1 + 1900
+WIN9X = sys.platform == 'win32' and sys.getwindowsversion().platform == 1
 
 
 class TimeTestCase(unittest.TestCase):
@@ -35,6 +36,11 @@ class TimeTestCase(unittest.TestCase):
         self.assertFalse(info.monotonic)
         self.assertTrue(info.adjustable)
 
+    def assert_cpu_clock_unavailable(self, clock, *args):
+        with self.assertRaises(OSError) as error:
+            clock(*args)
+        self.assertEqual(error.exception.winerror, 120)
+
     def test_time_ns_type(self):
         def check_ns(sec, ns):
             self.assertIsInstance(ns, int)
@@ -49,12 +55,12 @@ class TimeTestCase(unittest.TestCase):
                  time.monotonic_ns())
         check_ns(time.perf_counter(),
                  time.perf_counter_ns())
-        check_ns(time.process_time(),
-                 time.process_time_ns())
-
-        if hasattr(time, 'thread_time'):
-            check_ns(time.thread_time(),
-                     time.thread_time_ns())
+        if not WIN9X:
+            check_ns(time.process_time(),
+                     time.process_time_ns())
+            if hasattr(time, 'thread_time'):
+                check_ns(time.thread_time(),
+                         time.thread_time_ns())
 
         if hasattr(time, 'clock_gettime'):
             check_ns(time.clock_gettime(time.CLOCK_REALTIME),
@@ -631,6 +637,10 @@ class TimeTestCase(unittest.TestCase):
         support.is_emscripten, "process_time present but doesn't exclude sleep"
     )
     def test_process_time(self):
+        if WIN9X:
+            self.assert_cpu_clock_unavailable(time.process_time)
+            self.assert_cpu_clock_unavailable(time.process_time_ns)
+            return
         # process_time() should not include time spend during a sleep
         start = time.process_time()
         time.sleep(0.100)
@@ -650,6 +660,11 @@ class TimeTestCase(unittest.TestCase):
                           % (sys.platform,))
             else:
                 self.skipTest("need time.thread_time")
+
+        if WIN9X:
+            self.assert_cpu_clock_unavailable(time.thread_time)
+            self.assert_cpu_clock_unavailable(time.thread_time_ns)
+            return
 
         # thread_time() should not include time spend during a sleep
         start = time.thread_time()
@@ -710,6 +725,9 @@ class TimeTestCase(unittest.TestCase):
 
         for name in clocks:
             with self.subTest(name=name):
+                if WIN9X and name in ('process_time', 'thread_time'):
+                    self.assert_cpu_clock_unavailable(time.get_clock_info, name)
+                    continue
                 info = time.get_clock_info(name)
 
                 self.assertIsInstance(info.implementation, str)

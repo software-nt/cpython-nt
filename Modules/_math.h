@@ -23,3 +23,10 @@ _Py_log1p(double x)
 }
 
 #define m_log1p _Py_log1p
+
+#ifdef _Py_LEGACY_WINDOWS
+extern double _Py_LegacyTan(double);
+#  define m_tan _Py_LegacyTan
+#else
+#  define m_tan tan
+#endif

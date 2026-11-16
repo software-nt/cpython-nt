@@ -26,6 +26,14 @@ class complex "PyComplexObject *" "&PyComplex_Type"
 
 /* elementary operations on complex numbers */
 
+#ifdef _Py_LEGACY_WINDOWS
+// Store products and ratios as doubles so x87 register precision does not
+// hide double overflow or underflow from the complex arithmetic algorithms.
+#  define COMPLEX_INTERMEDIATE volatile double
+#else
+#  define COMPLEX_INTERMEDIATE double
+#endif
+
 Py_complex
 _Py_c_sum(Py_complex a, Py_complex b)
 {
@@ -88,7 +96,7 @@ Py_complex
 _Py_c_prod(Py_complex z, Py_complex w)
 {
     double a = z.real, b = z.imag, c = w.real, d = w.imag;
-    double ac = a*c, bd = b*d, ad = a*d, bc = b*c;
+    COMPLEX_INTERMEDIATE ac = a*c, bd = b*d, ad = a*d, bc = b*c;
     Py_complex r = {ac - bd, ad + bc};
 
     /* Recover infinities that computed as nan+nanj.  See e.g. the C11,
@@ -200,7 +208,7 @@ _Py_c_quot(Py_complex a, Py_complex b)
             r.real = r.imag = 0.0;
         }
         else {
-            const double ratio = b.imag / b.real;
+            const COMPLEX_INTERMEDIATE ratio = b.imag / b.real;
             const double denom = b.real + b.imag * ratio;
             r.real = (a.real + a.imag * ratio) / denom;
             r.imag = (a.imag - a.real * ratio) / denom;
@@ -208,7 +216,7 @@ _Py_c_quot(Py_complex a, Py_complex b)
     }
     else if (abs_bimag >= abs_breal) {
         /* divide tops and bottom by b.imag */
-        const double ratio = b.real / b.imag;
+        const COMPLEX_INTERMEDIATE ratio = b.real / b.imag;
         const double denom = b.real * ratio + b.imag;
         assert(b.imag != 0.0);
         r.real = (a.real * ratio + a.imag) / denom;
@@ -266,14 +274,14 @@ _Py_rc_quot(double a, Py_complex b)
             r.real = r.imag = 0.0;
         }
         else {
-            const double ratio = b.imag / b.real;
+            const COMPLEX_INTERMEDIATE ratio = b.imag / b.real;
             const double denom = b.real + b.imag * ratio;
             r.real = a / denom;
             r.imag = (-a * ratio) / denom;
         }
     }
     else if (abs_bimag >= abs_breal) {
-        const double ratio = b.real / b.imag;
+        const COMPLEX_INTERMEDIATE ratio = b.real / b.imag;
         const double denom = b.real * ratio + b.imag;
         assert(b.imag != 0.0);
         r.real = (a * ratio) / denom;

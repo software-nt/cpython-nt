@@ -1581,6 +1581,12 @@ legacy_load_library(const wchar_t *name, DWORD flags)
     flags &= ~search_flags;
     if ((name[0] && name[1] == L':' && (name[2] == L'\\' || name[2] == L'/')) ||
         (name[0] == L'\\' && name[1] == L'\\')) {
+        if (search == LOAD_LIBRARY_SEARCH_SYSTEM32) {
+            // The legacy loader cannot limit dependencies of this path
+            // to the system directory.
+            SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
+            return NULL;
+        }
         // The old loader can find sibling DLLs of an absolute path.
         if (search & LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR) {
             flags |= LOAD_WITH_ALTERED_SEARCH_PATH;

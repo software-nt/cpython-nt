@@ -6,6 +6,7 @@ import calendar
 import sys
 import re
 from test import support
+from test.support.script_helper import assert_python_ok
 import time
 import unittest
 
@@ -210,6 +211,24 @@ class Y1900Tests(unittest.TestCase):
     def test_y_after_1900(self):
         self.assertEqual(
             time.strftime("%y", (2013, 1, 1, 0, 0, 0, 0, 0, 0)), "13")
+
+
+@unittest.skipUnless(sys.platform == 'win32', 'requires Windows CRT timezone syntax')
+class WindowsZoneTests(unittest.TestCase):
+    def test_numeric_offset(self):
+        code = """
+import time
+for isdst in (0, 1, -1):
+    t = (2026, 1, 1, 0, 0, 0, 0, 1, isdst)
+    print(time.strftime('%z|%#z|%%z', t))
+"""
+        result = assert_python_ok('-c', code, TZ='XST-5:30XDT')
+        self.assertEqual(result.out.splitlines(), [
+            b'+0530|+0530|%z',
+            b'+0630|+0630|%z',
+            b'+0630|+0630|%z',
+        ])
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -1246,32 +1246,37 @@ winreg_ExpandEnvironmentStrings_impl(PyObject *module, const wchar_t *string)
 /*[clinic end generated code: output=53f120bbe788fa6f input=b2a9714d2b751aa6]*/
 {
     wchar_t *retValue = NULL;
-    DWORD retValueSize;
-    DWORD rc;
-    PyObject *o;
+    DWORD retValueSize = 0;
 
     if (PySys_Audit("winreg.ExpandEnvironmentStrings", "u",
                     string) < 0) {
         return NULL;
     }
 
-    retValueSize = ExpandEnvironmentStringsW(string, retValue, 0);
-    if (retValueSize == 0) {
-        return PyErr_SetFromWindowsErrWithFunction(retValueSize,
-                                        "ExpandEnvironmentStrings");
+    for (;;) {
+        DWORD size = ExpandEnvironmentStringsW(string, retValue, retValueSize);
+        if (size == 0) {
+            DWORD error = GetLastError();
+            PyMem_Free(retValue);
+            return PyErr_SetFromWindowsErrWithFunction(error,
+                                                       "ExpandEnvironmentStrings");
+        }
+        if (size <= retValueSize) {
+            break;
+        }
+        if (size > PY_SSIZE_T_MAX / sizeof(*retValue)) {
+            PyMem_Free(retValue);
+            return PyErr_NoMemory();
+        }
+        wchar_t *larger = PyMem_Realloc(retValue, size * sizeof(*retValue));
+        if (larger == NULL) {
+            PyMem_Free(retValue);
+            return PyErr_NoMemory();
+        }
+        retValue = larger;
+        retValueSize = size;
     }
-    retValue = PyMem_New(wchar_t, retValueSize);
-    if (retValue == NULL) {
-        return PyErr_NoMemory();
-    }
-
-    rc = ExpandEnvironmentStringsW(string, retValue, retValueSize);
-    if (rc == 0) {
-        PyMem_Free(retValue);
-        return PyErr_SetFromWindowsErrWithFunction(retValueSize,
-                                        "ExpandEnvironmentStrings");
-    }
-    o = PyUnicode_FromWideChar(retValue, -1);
+    PyObject *o = PyUnicode_FromWideChar(retValue, -1);
     PyMem_Free(retValue);
     return o;
 }

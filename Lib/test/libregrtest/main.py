@@ -10,6 +10,7 @@ from _colorize import get_colors  # type: ignore[import-not-found]
 from typing import NoReturn
 
 from test.support import os_helper, MS_WINDOWS, flush_std_streams
+from test.support.script_helper import CLOSE_FDS
 
 from .cmdline import _parse_args, Namespace
 from .findtests import findtests, split_test_packages, list_cases, collect_cases
@@ -471,7 +472,7 @@ class Regrtest:
     def _run_tests_mp(self, runtests: RunTests, num_workers: int) -> None:
         from .run_workers import RunWorkers
         RunWorkers(num_workers, runtests, self.logger, self.results,
-                   self.reporter).run()
+                   self.reporter, tmp_dir=self.tmp_dir).run()
 
     def finalize_tests(self, coverage: trace.CoverageResults | None) -> None:
         if self.next_single_filename:
@@ -632,10 +633,6 @@ class Regrtest:
             # to create or change the CWD, the original CWD will be used.
             # The original CWD is available from os_helper.SAVEDCWD.
             with os_helper.temp_cwd(work_dir, quiet=True):
-                # When using multiprocessing, worker processes will use
-                # work_dir as their parent temporary directory. So when the
-                # main process exit, it removes also subdirectories of worker
-                # processes.
                 return self._run_tests(selected, tests)
 
     def _add_cross_compile_opts(self, regrtest_opts):
@@ -734,7 +731,9 @@ class Regrtest:
                 # On error, it raises an OSError.
             else:
                 import subprocess
-                with subprocess.Popen(cmd, env=environ) as proc:
+                # Old NT requires handle inheritance to keep redirected stdio.
+                with subprocess.Popen(cmd, env=environ,
+                                      close_fds=CLOSE_FDS) as proc:
                     try:
                         proc.wait()
                     except KeyboardInterrupt:

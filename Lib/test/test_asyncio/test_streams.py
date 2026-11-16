@@ -1349,8 +1349,8 @@ class StreamTests(test_utils.TestCase):
         messages = []
         self.loop.set_exception_handler(lambda loop, ctx: messages.append(ctx))
 
-        async def client(addr):
-            rd, wr = await asyncio.open_connection(*addr)
+        async def client(address):
+            rd, wr = await asyncio.open_connection(*address)
             wr.write(b'test msg')
             await wr.drain()
             wr.close()
@@ -1387,8 +1387,8 @@ class StreamTests(test_utils.TestCase):
         messages = []
         self.loop.set_exception_handler(lambda loop, ctx: messages.append(ctx))
 
-        async def client(addr):
-            rd, wr = await asyncio.open_connection(*addr)
+        async def client(address):
+            rd, wr = await asyncio.open_connection(*address)
             async with asyncio.timeout(60):
                 data = await rd.read()
             self.assertEqual(data, b'')  # the server closed the connection

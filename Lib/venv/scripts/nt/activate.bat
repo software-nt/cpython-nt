@@ -6,7 +6,7 @@
     @"%SystemRoot%\System32\chcp.com" 65001 > nul
 )
 
-@set "VIRTUAL_ENV=__VENV_DIR__"
+__VENV_SET_ENV__
 
 @if not defined PROMPT @set PROMPT=$P$G
 

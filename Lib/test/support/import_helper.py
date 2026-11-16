@@ -46,14 +46,17 @@ def forget(modname):
     unload(modname)
     for dirname in sys.path:
         source = os.path.join(dirname, modname + '.py')
-        # It doesn't matter if they exist or not, unlink all possible
-        # combinations of PEP 3147/488 and legacy pyc files.
-        unlink(source + 'c')
+        paths = [source + 'c']
         for opt in ('', 1, 2):
             try:
-                unlink(importlib.util.cache_from_source(source, optimization=opt))
+                paths.append(importlib.util.cache_from_source(source, optimization=opt))
             except NotImplementedError:
                 pass
+        # Win9x can fail a deletion on read-only media before checking
+        # whether the file exists.
+        for path in paths:
+            if os.path.lexists(path):
+                unlink(path)
 
 
 def make_legacy_pyc(source, allow_compile=False):

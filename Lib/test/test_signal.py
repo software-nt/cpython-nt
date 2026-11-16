@@ -262,7 +262,7 @@ class WakeupFDTests(unittest.TestCase):
         self.addCleanup(os.close, r2)
         self.addCleanup(os.close, w2)
 
-        if hasattr(os, 'set_blocking'):
+        if hasattr(os, 'set_blocking') and not os_helper.is_win9x:
             os.set_blocking(w1, False)
             os.set_blocking(w2, False)
 

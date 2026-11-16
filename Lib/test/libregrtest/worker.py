@@ -5,6 +5,7 @@ from _colorize import can_colorize  # type: ignore[import-not-found]
 from typing import Any, NoReturn
 
 from test.support import os_helper, Py_DEBUG
+from test.support.script_helper import CLOSE_FDS
 
 from .setup import setup_process, setup_test_dir
 from .runtests import WorkerRunTests, JsonFile, JsonFileType
@@ -26,6 +27,8 @@ def create_worker_process(runtests: WorkerRunTests, output_fd: int,
 
     cmd = runtests.create_python_cmd()
     cmd.extend(['-m', 'test.libregrtest.worker', worker_json])
+    if tmp_dir is not None:
+        cmd.append(tmp_dir)
 
     env = dict(os.environ)
     if tmp_dir is not None:
@@ -54,7 +57,7 @@ def create_worker_process(runtests: WorkerRunTests, output_fd: int,
         # bpo-45410: Write stderr into stdout to keep messages order
         stderr=output_fd,
         text=True,
-        close_fds=True,
+        close_fds=CLOSE_FDS,
         cwd=work_dir,
     )
 
@@ -126,14 +129,12 @@ def worker_process(worker_json: StrJSON) -> NoReturn:
 
 
 def main() -> NoReturn:
-    if len(sys.argv) != 2:
-        print("usage: python -m test.libregrtest.worker JSON")
+    if len(sys.argv) not in (2, 3):
+        print("usage: python -m test.libregrtest.worker JSON [TEMPDIR]")
         sys.exit(1)
     worker_json = sys.argv[1]
 
-    tmp_dir = get_temp_dir()
-    # get_temp_dir() can be different in the worker and the parent process.
-    # For example, if --tempdir option is used.
+    tmp_dir = get_temp_dir(sys.argv[2] if len(sys.argv) == 3 else None)
     os.makedirs(tmp_dir, exist_ok=True)
     work_dir = get_work_dir(tmp_dir, worker=True)
 

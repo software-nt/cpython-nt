@@ -643,6 +643,7 @@ else:
         # 3: ERROR_DIRECTORY_NOT_FOUND
         # 5: ERROR_ACCESS_DENIED
         # 21: ERROR_NOT_READY (implies drive with no media)
+        # 31: ERROR_GEN_FAILURE (also returned for empty drives on Windows 9x)
         # 32: ERROR_SHARING_VIOLATION (probably an NTFS paging file)
         # 50: ERROR_NOT_SUPPORTED
         # 53: ERROR_BAD_NETPATH
@@ -654,7 +655,7 @@ else:
         # 1005: ERROR_UNRECOGNIZED_VOLUME
         # 1920: ERROR_CANT_ACCESS_FILE
         # 1921: ERROR_CANT_RESOLVE_FILENAME (implies unfollowable symlink)
-        allowed_winerror = 1, 2, 3, 5, 21, 32, 50, 53, 65, 67, 87, 123, 161, 1005, 1920, 1921
+        allowed_winerror = 1, 2, 3, 5, 21, 31, 32, 50, 53, 65, 67, 87, 123, 161, 1005, 1920, 1921
 
         # Non-strict algorithm is to find as much of the target directory
         # as we can and join the rest.  join() is not used, because the tail

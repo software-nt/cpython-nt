@@ -37,30 +37,26 @@ def coding_checker(self, coder):
         self.assertEqual(coder(input), (expect, len(input)))
     return check
 
-# On small versions of Windows like Windows IoT or Windows Nano Server,
-# not all codepages are present
+# An independent probe for code page availability and native mappings.
+def decode_native_code_page(cp, data):
+    from ctypes import WinDLL, WinError, c_int, create_unicode_buffer, get_last_error
+    from ctypes.wintypes import DWORD, LPCSTR, LPWSTR, UINT
+
+    convert = WinDLL("kernel32", use_last_error=True).MultiByteToWideChar
+    convert.argtypes = (UINT, DWORD, LPCSTR, c_int, LPWSTR, c_int)
+    convert.restype = c_int
+    output = create_unicode_buffer(len(data))
+    size = convert(cp, 0, data, len(data), output, len(output))
+    if size:
+        return output[:size]
+    error = get_last_error()
+    if error == 87:  # ERROR_INVALID_PARAMETER for an unavailable code page
+        return None
+    raise WinError(error)
+
+
 def is_code_page_present(cp):
-    from ctypes import POINTER, WINFUNCTYPE, WinDLL
-    from ctypes.util import struct
-    from ctypes.wintypes import BOOL, BYTE, WCHAR, UINT, DWORD
-
-    MAX_LEADBYTES = 12  # 5 ranges, 2 bytes ea., 0 term.
-    MAX_DEFAULTCHAR = 2 # single or double byte
-    MAX_PATH = 260
-
-    @struct
-    class CPINFOEXW:
-        MaxCharSize: UINT
-        DefaultChar: BYTE * MAX_DEFAULTCHAR
-        LeadByte: BYTE * MAX_LEADBYTES
-        UnicodeDefaultChar: WCHAR
-        CodePage: UINT
-        CodePageName: WCHAR * MAX_PATH
-
-    prototype = WINFUNCTYPE(BOOL, UINT, DWORD, POINTER(CPINFOEXW))
-    GetCPInfoEx = prototype(("GetCPInfoExW", WinDLL("kernel32")))
-    info = CPINFOEXW()
-    return GetCPInfoEx(cp, 0, info)
+    return decode_native_code_page(cp, b'a') is not None
 
 class Queue(object):
     """
@@ -3466,6 +3462,10 @@ class ExceptionNotesTest(unittest.TestCase):
 class CodePageTest(unittest.TestCase):
     CP_UTF8 = 65001
 
+    def require_code_page(self, cp):
+        if not is_code_page_present(cp):
+            self.skipTest(f'Windows code page {cp} is unavailable')
+
     def test_invalid_code_page(self):
         self.assertRaises(ValueError, codecs.code_page_encode, -1, 'a')
         self.assertRaises(ValueError, codecs.code_page_decode, -1, b'a')
@@ -3473,12 +3473,11 @@ class CodePageTest(unittest.TestCase):
         self.assertRaises(OSError, codecs.code_page_decode, 123, b'a')
 
     def test_code_page_name(self):
+        self.require_code_page(932)
         self.assertRaisesRegex(UnicodeEncodeError, 'cp932',
             codecs.code_page_encode, 932, '\xff')
         self.assertRaisesRegex(UnicodeDecodeError, 'cp932',
             codecs.code_page_decode, 932, b'\x81\x00', 'strict', True)
-        self.assertRaisesRegex(UnicodeDecodeError, 'cp65001',
-            codecs.code_page_decode, self.CP_UTF8, b'\xff', 'strict', True)
 
     def check_decode(self, cp, tests):
         for raw, errors, expected, *rest in tests:
@@ -3539,6 +3538,7 @@ class CodePageTest(unittest.TestCase):
                     text.encode, f'cp{cp}', errors)
 
     def test_cp932(self):
+        self.require_code_page(932)
         self.check_encode(932, (
             ('abc', 'strict', b'abc'),
             ('\uff44\u9a3e', 'strict', b'\x82\x84\xe9\x80'),
@@ -3575,7 +3575,7 @@ class CodePageTest(unittest.TestCase):
     def test_cp1252(self):
         self.check_encode(1252, (
             ('abc', 'strict', b'abc'),
-            ('\xe9\u20ac', 'strict',  b'\xe9\x80'),
+            ('\xe9', 'strict', b'\xe9'),
             ('\xff', 'strict', b'\xff'),
             # test error handlers
             ('\u0141', 'strict', None),
@@ -3586,11 +3586,25 @@ class CodePageTest(unittest.TestCase):
         ))
         self.check_decode(1252, (
             (b'abc', 'strict', 'abc'),
-            (b'\xe9\x80', 'strict', '\xe9\u20ac'),
+            (b'\xe9', 'strict', '\xe9'),
             (b'\xff', 'strict', '\xff'),
         ))
 
+    def test_cp1252_euro(self):
+        cp = 1252
+        if (sys.getwindowsversion().platform == 1 and
+                decode_native_code_page(cp, b'\x80') == '\x80'):
+            # Windows 9x installations with the original CP1252 table.
+            self.assertRaises(UnicodeEncodeError,
+                              codecs.code_page_encode, cp, '\u20ac')
+            self.check_decode(cp, ((b'\x80', 'strict', '\x80', '\u20ac'),))
+            self.assertEqual('\u20ac'.encode('cp1252'), b'\x80')
+        else:
+            self.check_encode(cp, (('\u20ac', 'strict', b'\x80'),))
+            self.check_decode(cp, ((b'\x80', 'strict', '\u20ac'),))
+
     def test_cp708(self):
+        self.require_code_page(708)
         self.check_encode(708, (
             ('abc2%', 'strict', b'abc2%'),
             ('\u060c\u0621\u064a', 'strict',  b'\xac\xc1\xea'),
@@ -3620,6 +3634,7 @@ class CodePageTest(unittest.TestCase):
         ))
 
     def test_cp20106(self):
+        self.require_code_page(20106)
         self.check_encode(20106, (
             ('abc', 'strict', b'abc'),
             ('\xa7\xc4\xdf', 'strict',  b'@[~'),
@@ -3645,6 +3660,7 @@ class CodePageTest(unittest.TestCase):
 
     def test_cp_utf7(self):
         cp = 65000
+        self.require_code_page(cp)
         self.check_encode(cp, (
             ('abc', 'strict', b'abc'),
             ('\xe9\u20ac', 'strict',  b'+AOkgrA-'),
@@ -3652,6 +3668,12 @@ class CodePageTest(unittest.TestCase):
             ('\udc80', 'strict', b'+3IA-'),
             ('\ufffd', 'strict', b'+//0-'),
         ))
+        invalid_byte = '[\xff]'
+        if sys.getwindowsversion().major < 5:
+            # Some older NLS tables sign-extend a raw non-ASCII byte.
+            native = decode_native_code_page(cp, b'[\xff]')
+            if native == '[\uffff]':
+                invalid_byte = native
         self.check_decode(cp, (
             (b'abc', 'strict', 'abc'),
             (b'+AOkgrA-', 'strict', '\xe9\u20ac'),
@@ -3660,21 +3682,40 @@ class CodePageTest(unittest.TestCase):
             (b'+//0-', 'strict', '\ufffd'),
             # invalid bytes
             (b'[+/]', 'strict', '[]'),
-            (b'[\xff]', 'strict', '[\xff]'),
+            (b'[\xff]', 'strict', invalid_byte),
         ))
 
-    def test_multibyte_encoding(self):
-        self.check_decode(932, (
-            (b'\x84\xe9\x80', 'ignore', '\u9a3e'),
-            (b'\x84\xe9\x80', 'replace', '\ufffd\u9a3e'),
-        ))
-        self.check_decode(self.CP_UTF8, (
+    def test_cp_utf8(self):
+        cp = self.CP_UTF8
+        text = 'a\0\xe9\u20ac\U0010ffff'
+        raw = b'a\0\xc3\xa9\xe2\x82\xac\xf4\x8f\xbf\xbf'
+        self.assertEqual(codecs.code_page_encode(cp, text), (raw, len(text)))
+        self.assertEqual(codecs.code_page_decode(cp, raw), (text, len(raw)))
+        self.assertEqual(codecs.code_page_encode(cp, '\udbff\udfff'),
+                         (b'\xf4\x8f\xbf\xbf', 2))
+        self.assertEqual(codecs.code_page_decode(cp, raw[:-1], 'strict', False),
+                         (text[:-1], len(raw) - 4))
+        with self.assertRaisesRegex(UnicodeDecodeError, 'cp65001'):
+            codecs.code_page_decode(cp, b'\xed\xb2\x80', 'strict', True)
+        with self.assertRaisesRegex(UnicodeEncodeError, 'cp65001'):
+            codecs.code_page_encode(cp, '\udc80')
+        self.assertEqual(codecs.code_page_encode(cp, text + '\udc80',
+                                                 'surrogateescape'),
+                         (raw + b'\x80', len(text) + 1))
+        self.check_decode(cp, (
             (b'\xff\xf4\x8f\xbf\xbf', 'ignore', '\U0010ffff'),
             (b'\xff\xf4\x8f\xbf\xbf', 'replace', '\ufffd\U0010ffff'),
         ))
-        self.check_encode(self.CP_UTF8, (
+        self.check_encode(cp, (
             ('[\U0010ffff\uDC80]', 'ignore', b'[\xf4\x8f\xbf\xbf]'),
             ('[\U0010ffff\uDC80]', 'replace', b'[\xf4\x8f\xbf\xbf?]'),
+        ))
+
+    def test_multibyte_encoding(self):
+        self.require_code_page(932)
+        self.check_decode(932, (
+            (b'\x84\xe9\x80', 'ignore', '\u9a3e'),
+            (b'\x84\xe9\x80', 'replace', '\ufffd\u9a3e'),
         ))
 
     def test_code_page_decode_flags(self):
@@ -3693,10 +3734,14 @@ class CodePageTest(unittest.TestCase):
             else:
                 if support.verbose:
                     print(f"  skipping cp={cp}")
+
+    def test_symbol_code_page(self):
+        self.require_code_page(42)
         self.assertEqual(codecs.code_page_decode(42, b'abc'),
                          ('\uf061\uf062\uf063', 3))
 
     def test_incremental(self):
+        self.require_code_page(932)
         decoded = codecs.code_page_decode(932, b'\x82', 'strict', False)
         self.assertEqual(decoded, ('', 0))
 

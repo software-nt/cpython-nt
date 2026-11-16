@@ -1,3 +1,4 @@
+import errno
 import os
 import subprocess
 import sys
@@ -5,8 +6,9 @@ import unittest
 from textwrap import dedent
 
 from test import support
-from test.support import os_helper, requires_resource
+from test.support import import_helper, os_helper, requires_resource
 from test.support.os_helper import TESTFN, TESTFN_ASCII
+from test.support.script_helper import CLOSE_FDS
 
 if sys.platform != "win32":
     raise unittest.SkipTest("windows related tests")
@@ -56,6 +58,12 @@ class TestFileOperations(unittest.TestCase):
 
             msvcrt.get_osfhandle(f.fileno())
 
+    def test_get_osfhandle_closed_fd(self):
+        fd = os_helper.make_bad_fd()
+        with self.assertRaises(OSError) as cm:
+            msvcrt.get_osfhandle(fd)
+        self.assertEqual(cm.exception.errno, errno.EBADF)
+
 
 c = '\u5b57'  # unicode CJK char (meaning 'character') for 'wide-char' tests
 c_encoded = b'\x57\x5b' # utf-16-le (which windows internally used) encoded char for this CJK char
@@ -83,7 +91,8 @@ class TestConsoleIO(unittest.TestCase):
         cmd = [sys.executable, '-c', code]
         try:
             subprocess.run(cmd, check=True, capture_output=True,
-                           creationflags=subprocess.CREATE_NEW_CONSOLE)
+                           creationflags=subprocess.CREATE_NEW_CONSOLE,
+                           close_fds=CLOSE_FDS)
         except subprocess.CalledProcessError as exc:
             support.skip_on_low_desktop_heap_memory_subprocess(exc.returncode)
             raise
@@ -125,6 +134,16 @@ class TestConsoleIO(unittest.TestCase):
 
     @requires_console
     def test_putwch(self):
+        if sys.getwindowsversion().platform == 1:
+            ctypes = import_helper.import_module("ctypes")
+            code_page = ctypes.windll.kernel32.GetConsoleOutputCP()
+            msvcrt.putwch('c')
+            try:
+                c.encode(f'cp{code_page}')
+            except UnicodeEncodeError:
+                with self.assertRaises(OSError):
+                    msvcrt.putwch(c)
+                return
         msvcrt.putwch(c)
 
     def test_putch_without_console(self):
@@ -146,7 +165,7 @@ class TestConsoleIO(unittest.TestCase):
         # DETACHED_PROCESS: the child process is created without a console.
         proc = subprocess.run([sys.executable, '-c', code],
                               creationflags=subprocess.DETACHED_PROCESS,
-                              capture_output=True, text=True)
+                              capture_output=True, text=True, close_fds=CLOSE_FDS)
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
 

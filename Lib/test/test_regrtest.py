@@ -7,6 +7,7 @@ Note: test_regrtest cannot be run twice in parallel.
 import _colorize
 import contextlib
 import dataclasses
+import errno
 import glob
 import io
 import locale
@@ -29,7 +30,7 @@ from xml.etree import ElementTree
 
 from test.libregrtest.findtests import collect_cases
 from test.libregrtest.filter import set_match_tests
-from test.libregrtest.run_workers import MultiprocessIterator
+from test.libregrtest.run_workers import MultiprocessIterator, WorkerThread
 from test import support
 from test.support import import_helper
 from test.support import os_helper
@@ -998,6 +999,8 @@ class ProgramsTestCase(BaseTestCase):
         self.run_tests(args)
 
     def run_batch(self, *args):
+        if sys.getwindowsversion().major < 5:
+            self.skipTest("requires Windows 2000 or later cmd.exe extensions")
         proc = self.run_command(args,
                                 # gh-133711: cmd.exe uses the OEM code page
                                 # to display the non-ASCII current directory
@@ -2184,6 +2187,25 @@ class ArgsTestCase(BaseTestCase):
         for name in names:
             self.assertFalse(os.path.exists(name), name)
 
+    @unittest.skipIf(support.is_wasi, 'WASI does not pass a worker tempdir')
+    def test_worker_cwd_uses_tempdir(self):
+        code = textwrap.dedent(f"""
+            import os
+            import tempfile
+            import unittest
+
+            class WorkingDirectoryTests(unittest.TestCase):
+                def test_cwd(self):
+                    cwd = os.path.normcase(os.path.realpath(os.getcwd()))
+                    tmp = os.path.normcase(os.path.realpath(tempfile.gettempdir()))
+                    root = os.path.normcase(os.path.realpath({self.tmptestdir!r}))
+                    self.assertEqual(os.path.commonpath((tmp, root)), root)
+                    self.assertEqual(os.path.commonpath((cwd, tmp)), tmp)
+        """)
+        testname = self.create_test(code=code)
+        output = self.run_tests("-j1", "--tempdir", self.tmptestdir, testname)
+        self.check_executed_tests(output, [testname], parallel=True, stats=1)
+
     @unittest.skipIf(support.is_wasi,
                      'checking temp files is not implemented on WASI')
     def test_leak_tmp_file(self):
@@ -2211,6 +2233,23 @@ class ArgsTestCase(BaseTestCase):
             self.assertIn(f"Warning -- {testname} leaked temporary "
                           f"files (1): mytmpfile",
                           output)
+
+    @unittest.skipUnless(support.MS_WINDOWS, 'Windows sharing violation')
+    def test_worker_timeout_with_open_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            worker = unittest.mock.Mock()
+            worker._run_process.return_value = None
+            sharing_violation = PermissionError(
+                errno.EACCES, 'Sharing violation', directory, 32)
+            patch = unittest.mock.patch.object
+            stderr = io.StringIO()
+            with (patch(tempfile, 'mkdtemp', return_value=directory),
+                  patch(os_helper, 'rmtree', side_effect=sharing_violation),
+                  patch(support.print_warning, 'orig_stderr', stderr)):
+                status, files = WorkerThread.run_tmp_files(worker, None, 0)
+            self.assertIsNone(status)
+            self.assertEqual(files, [os.path.abspath(directory)])
+            self.assertIn('Cannot remove worker directory', stderr.getvalue())
 
     def test_worker_decode_error(self):
         # gh-109425: Use "backslashreplace" error handler to decode stdout.
@@ -2603,10 +2642,14 @@ class ArgsTestCase(BaseTestCase):
 
     def test_xml(self):
         code = textwrap.dedent(r"""
+            import time
             import unittest
 
             class VerboseTests(unittest.TestCase):
                 def test_failed(self):
+                    # Make the elapsed time visible even with a coarse clock.
+                    resolution = time.get_clock_info("perf_counter").resolution
+                    time.sleep(max(0.001, 2 * resolution))
                     print("abc \x1b def")
                     self.fail()
         """)

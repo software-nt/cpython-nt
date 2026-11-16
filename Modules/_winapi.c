@@ -654,7 +654,9 @@ _winapi_CreateJunction_impl(PyObject *module, LPCWSTR src_path,
     _Py_PREPARSE_DATA_BUFFER rdb = NULL;
 
     /* Junction point creation */
-    HANDLE junction = NULL;
+    HANDLE junction = INVALID_HANDLE_VALUE;
+    BOOL directory_created = FALSE;
+    BOOL junction_created = FALSE;
     DWORD ret = 0;
 
     if (src_path == NULL || dst_path == NULL)
@@ -666,6 +668,12 @@ _winapi_CreateJunction_impl(PyObject *module, LPCWSTR src_path,
     if (PySys_Audit("_winapi.CreateJunction", "uu", src_path, dst_path) < 0) {
         return NULL;
     }
+
+#ifdef _Py_LEGACY_WINDOWS
+    if (LOBYTE(LOWORD(GetVersion())) < 5) {
+        return PyErr_SetFromWindowsErr(ERROR_NOT_SUPPORTED);
+    }
+#endif
 
     /* Adjust privileges to allow rewriting directory entry as a
        junction point. */
@@ -721,8 +729,10 @@ _winapi_CreateJunction_impl(PyObject *module, LPCWSTR src_path,
         /* Two +1's for NUL terminators. */
         (prefix_len + print_len + 1 + print_len + 1) * sizeof(WCHAR);
     rdb = (_Py_PREPARSE_DATA_BUFFER)PyMem_RawCalloc(1, rdb_size);
-    if (rdb == NULL)
+    if (rdb == NULL) {
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
         goto cleanup;
+    }
 
     rdb->ReparseTag = IO_REPARSE_TAG_MOUNT_POINT;
     rdb->ReparseDataLength = rdb_size - _Py_REPARSE_DATA_BUFFER_HEADER_SIZE;
@@ -749,6 +759,7 @@ _winapi_CreateJunction_impl(PyObject *module, LPCWSTR src_path,
     /* Create a directory for the junction point. */
     if (!CreateDirectoryW(dst_path, NULL))
         goto cleanup;
+    directory_created = TRUE;
 
     junction = _Py_WinCreateFile(dst_path, GENERIC_READ | GENERIC_WRITE, 0, NULL,
         OPEN_EXISTING,
@@ -760,9 +771,10 @@ _winapi_CreateJunction_impl(PyObject *module, LPCWSTR src_path,
     if (!DeviceIoControl(junction, FSCTL_SET_REPARSE_POINT, rdb, rdb_size,
                          NULL, 0, &ret, NULL))
         goto cleanup;
+    junction_created = TRUE;
 
 cleanup:
-    ret = GetLastError();
+    ret = junction_created ? ERROR_SUCCESS : GetLastError();
 
     if (previousTpSize) {
         AdjustTokenPrivileges(token, FALSE, &previousTp.base, previousTpSize,
@@ -771,12 +783,15 @@ cleanup:
 
     if (token != NULL)
         CloseHandle(token);
-    if (junction != NULL)
+    if (junction != INVALID_HANDLE_VALUE)
         CloseHandle(junction);
+    if (directory_created && !junction_created)
+        RemoveDirectoryW(dst_path);
     PyMem_RawFree(rdb);
 
-    if (ret != 0)
-        return PyErr_SetFromWindowsErr(ret);
+    if (!junction_created) {
+        return PyErr_SetFromWindowsErr(ret ? ret : ERROR_GEN_FAILURE);
+    }
 
     Py_RETURN_NONE;
 }
@@ -842,12 +857,24 @@ _winapi_CreateNamedPipe_impl(PyObject *module, LPCWSTR name, DWORD open_mode,
     }
 
     Py_BEGIN_ALLOW_THREADS
-    handle = CreateNamedPipeW(name, open_mode, pipe_mode,
-                              max_instances, out_buffer_size,
-                              in_buffer_size, default_timeout,
-                              security_attributes);
+#ifdef _Py_LEGACY_WINDOWS
+    extern HANDLE legacy_create_named_pipe(LPCWSTR, DWORD, DWORD, DWORD, DWORD,
+                                           DWORD, DWORD, LPSECURITY_ATTRIBUTES);
+    handle = legacy_create_named_pipe(
+#else
+    handle = CreateNamedPipeW(
+#endif
+        name, open_mode, pipe_mode, max_instances, out_buffer_size,
+        in_buffer_size, default_timeout, security_attributes);
     Py_END_ALLOW_THREADS
 
+#ifdef _Py_LEGACY_WIN9X
+    /* The Windows 95 stub returns NULL for an unimplemented named pipe. */
+    if (handle == NULL) {
+        PyErr_SetFromWindowsErr(ERROR_CALL_NOT_IMPLEMENTED);
+        return INVALID_HANDLE_VALUE;
+    }
+#endif
     if (handle == INVALID_HANDLE_VALUE)
         PyErr_SetFromWindowsErr(0);
 
@@ -2586,13 +2613,14 @@ _winapi_BatchedWaitForMultipleObjects_impl(PyObject *module,
 
         for (i = 0; i < thread_count; ++i) {
             BatchedWaitData *data = thread_data[i];
+            DWORD thread_id;  // Windows 9x requires this output parameter.
             data->thread = CreateThread(
                 NULL,
                 1,  // smallest possible initial stack
                 _batched_WaitForMultipleObjects_thread,
                 (LPVOID)data,
                 CREATE_SUSPENDED,
-                NULL
+                &thread_id
             );
             if (!data->thread) {
                 err = GetLastError();

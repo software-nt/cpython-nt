@@ -630,8 +630,9 @@ pytime_from_double_cast(PyTime_t *tp, double value)
 
 
 static int
-pytime_pyfloat_to_denominator(PyObject *obj, time_t *sec, long *numerator,
-                              long idenominator, _PyTime_round_t round)
+pytime_pyfloat_to_denominator(PyObject *obj, int64_t *sec, long *numerator,
+                              long idenominator, bool use_time_t,
+                              _PyTime_round_t round)
 {
     double d = PyFloat_AsDouble(obj);
     if (d == -1 && PyErr_Occurred()) {
@@ -661,9 +662,19 @@ pytime_pyfloat_to_denominator(PyObject *obj, time_t *sec, long *numerator,
     }
     assert(0.0 <= floatpart && floatpart < denominator);
 
-    if (pytime_double_to_time_t(sec, intpart) < 0) {
-        // overflow
-        return -1;
+    if (use_time_t) {
+        time_t seconds;
+        if (pytime_double_to_time_t(&seconds, intpart) < 0) {
+            return -1;
+        }
+        *sec = seconds;
+    }
+    else {
+        PyTime_t seconds;
+        if (pytime_from_double_cast(&seconds, intpart) < 0) {
+            return -1;
+        }
+        *sec = seconds;
     }
 
     *numerator = (long)floatpart;
@@ -825,15 +836,21 @@ multiply_divide_and_round(long scale, PyObject *numerator, PyObject *denominator
 
 static int
 pytime_ratio_to_denominator(PyObject *numerator, PyObject *denominator,
-                            time_t *sec, long *subsec,
-                            long scale, _PyTime_round_t round)
+                            int64_t *sec, long *subsec,
+                            long scale, bool use_time_t, _PyTime_round_t round)
 {
     PyObject *divmod = checked_divmod(numerator, denominator);
     if (divmod == NULL) {
         return -1;
     }
-    *sec = _PyLong_AsTime_t(PyTuple_GET_ITEM(divmod, 0));
-    if (*sec == (time_t)-1 && PyErr_Occurred()) {
+    if (use_time_t) {
+        *sec = _PyLong_AsTime_t(PyTuple_GET_ITEM(divmod, 0));
+    }
+    else if (PyLong_AsInt64(PyTuple_GET_ITEM(divmod, 0), sec) < 0) {
+        Py_DECREF(divmod);
+        return -1;
+    }
+    if (*sec == -1 && PyErr_Occurred()) {
         Py_DECREF(divmod);
         return -1;
     }
@@ -855,18 +872,30 @@ pytime_ratio_to_denominator(PyObject *numerator, PyObject *denominator,
     if (*subsec == -1 && PyErr_Occurred()) {
         return -1;
     }
+    const int64_t min_sec = use_time_t ? PY_TIME_T_MIN : INT64_MIN;
+    const int64_t max_sec = use_time_t ? PY_TIME_T_MAX : INT64_MAX;
     if (*subsec < 0) {
         *subsec += scale;
-        if (*sec <= PY_TIME_T_MIN) {
-            pytime_time_t_overflow();
+        if (*sec <= min_sec) {
+            if (use_time_t) {
+                pytime_time_t_overflow();
+            }
+            else {
+                pytime_overflow();
+            }
             return -1;
         }
         *sec -= 1;
     }
     else if (*subsec >= scale) {
         *subsec -= scale;
-        if (*sec >= PY_TIME_T_MAX) {
-            pytime_time_t_overflow();
+        if (*sec >= max_sec) {
+            if (use_time_t) {
+                pytime_time_t_overflow();
+            }
+            else {
+                pytime_overflow();
+            }
             return -1;
         }
         *sec += 1;
@@ -876,22 +905,26 @@ pytime_ratio_to_denominator(PyObject *numerator, PyObject *denominator,
 
 
 static int
-pytime_object_to_denominator(PyObject *obj, time_t *sec, long *numerator,
-                             long denominator, _PyTime_round_t round)
+pytime_object_to_denominator(PyObject *obj, int64_t *sec, long *numerator,
+                             long denominator, bool use_time_t,
+                             _PyTime_round_t round)
 {
     assert(denominator >= 1);
 
     *numerator = 0;
     if (PyIndex_Check(obj)) {
+        if (!use_time_t) {
+            return PyLong_AsInt64(obj, sec);
+        }
         *sec = _PyLong_AsTime_t(obj);
-        if (*sec == (time_t)-1 && PyErr_Occurred()) {
+        if (*sec == -1 && PyErr_Occurred()) {
             return -1;
         }
         return 0;
     }
     else if (PyFloat_Check(obj)) {
         return pytime_pyfloat_to_denominator(obj, sec, numerator,
-                                             denominator, round);
+                                             denominator, use_time_t, round);
     }
     else {
         PyObject *ratio;
@@ -900,12 +933,12 @@ pytime_object_to_denominator(PyObject *obj, time_t *sec, long *numerator,
         }
         if (ratio == NULL) {
             return pytime_pyfloat_to_denominator(obj, sec, numerator,
-                                                 denominator, round);
+                                                 denominator, use_time_t, round);
         }
         int rc = pytime_ratio_to_denominator(PyTuple_GET_ITEM(ratio, 0),
                                              PyTuple_GET_ITEM(ratio, 1),
                                              sec, numerator,
-                                             denominator, round);
+                                             denominator, use_time_t, round);
         Py_DECREF(ratio);
         return rc;
     }
@@ -932,6 +965,20 @@ pytime_pyfloat_to_time_t(PyObject *obj, time_t *sec, _PyTime_round_t round)
     (void)modf(d, &intpart);
 
     return pytime_double_to_time_t(sec, intpart);
+}
+
+
+static int
+pytime_object_to_time_t_with_fraction(PyObject *obj, time_t *sec, long *fraction,
+                                      long denominator, _PyTime_round_t round)
+{
+    int64_t seconds;
+    if (pytime_object_to_denominator(obj, &seconds, fraction, denominator,
+                                     true, round) < 0) {
+        return -1;
+    }
+    *sec = (time_t)seconds;
+    return 0;
 }
 
 
@@ -977,15 +1024,24 @@ int
 _PyTime_ObjectToTimespec(PyObject *obj, time_t *sec, long *nsec,
                          _PyTime_round_t round)
 {
-    return pytime_object_to_denominator(obj, sec, nsec, SEC_TO_NS, round);
+    return pytime_object_to_time_t_with_fraction(obj, sec, nsec, SEC_TO_NS, round);
 }
+
+#ifdef MS_WINDOWS
+int
+_PyTime_ObjectToTimespec64(PyObject *obj, int64_t *sec, long *nsec,
+                          _PyTime_round_t round)
+{
+    return pytime_object_to_denominator(obj, sec, nsec, SEC_TO_NS, false, round);
+}
+#endif
 
 
 int
 _PyTime_ObjectToTimeval(PyObject *obj, time_t *sec, long *usec,
                         _PyTime_round_t round)
 {
-    return pytime_object_to_denominator(obj, sec, usec, SEC_TO_US, round);
+    return pytime_object_to_time_t_with_fraction(obj, sec, usec, SEC_TO_US, round);
 }
 
 
