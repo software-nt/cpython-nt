@@ -303,6 +303,9 @@ def _syscmd_ver(system='', release='', version='',
                                            text=True,
                                            encoding="locale",
                                            shell=True)
+        except NotImplementedError:
+            # Older Windows cannot restrict which handles the child inherits.
+            return system, release, version
         except (OSError, subprocess.CalledProcessError):
             continue
         else:
@@ -363,6 +366,7 @@ _WIN32_CLIENT_RELEASES = [
     ((5, 2, 0), "XPMedia"),
     ((5, 1, 0), "XP"),
     ((5, 0, 0), "2000"),
+    ((4, 0, 0), "NT"),
 ]
 
 _WIN32_SERVER_RELEASES = [
@@ -377,6 +381,7 @@ _WIN32_SERVER_RELEASES = [
     ((6, 0, 0), "2008Server"),
     ((5, 2, 0), "2003Server"),
     ((5, 0, 0), "2000Server"),
+    ((4, 0, 0), "NT"),
 ]
 
 def win32_is_iot():

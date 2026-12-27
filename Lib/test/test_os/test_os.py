@@ -1349,7 +1349,40 @@ class UtimeTests(unittest.TestCase):
         for large in times:
             with self.subTest(large=large):
                 os.utime(self.fname, (large, large))
-                self.assertEqual(os.stat(self.fname).st_mtime, large)
+                st = os.stat(self.fname)
+                self.assertEqual(st.st_mtime, large)
+                self.assertEqual(st[8], large)
+
+                mtime_ns = large * 10**9 + 123_400
+                os.utime(self.fname, ns=(mtime_ns, mtime_ns))
+                self.assertEqual(os.stat(self.fname).st_mtime_ns, mtime_ns)
+                with open(self.fname, 'rb') as stream:
+                    st = os.fstat(stream.fileno())
+                    self.assertEqual(st[8], large)
+                    self.assertEqual(st.st_mtime_ns, mtime_ns)
+
+        fractional = 5_000_000_000.25
+        os.utime(self.fname, (fractional, fractional))
+        self.assertEqual(os.stat(self.fname).st_mtime, fractional)
+
+        mtime_ns = 5_000_000_000_000_123_400
+        for convert in (self.ns_to_sec_decimal, self.ns_to_sec_fraction):
+            mtime = convert(mtime_ns)
+            with self.subTest(mtime=mtime):
+                os.utime(self.fname, (mtime, mtime))
+                self.assertEqual(os.stat(self.fname).st_mtime_ns, mtime_ns)
+
+    @unittest.skipUnless(sys.platform == 'win32', 'requires Windows FILETIME')
+    def test_filetime_overflow(self):
+        original = os.stat(self.fname).st_mtime_ns
+        for seconds in (-11_644_473_601, 10**12):
+            with self.subTest(seconds=seconds):
+                with self.assertRaises(OverflowError):
+                    os.utime(self.fname, (seconds, seconds))
+                ns = seconds * 10**9
+                with self.assertRaises(OverflowError):
+                    os.utime(self.fname, ns=(ns, ns))
+                self.assertEqual(os.stat(self.fname).st_mtime_ns, original)
 
     def test_utime_invalid_arguments(self):
         # seconds and nanoseconds parameters are mutually exclusive

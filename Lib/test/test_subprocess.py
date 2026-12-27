@@ -4122,6 +4122,59 @@ class Win32ProcessTestCase(BaseTestCase):
                               close_fds=True)
         self.assertEqual(rc, 47)
 
+
+    def test_close_fds_redirected_standard_streams(self):
+        import _winapi
+
+        reader, writer = _winapi.CreatePipe(None, 0)
+        self.addCleanup(_winapi.CloseHandle, reader)
+        self.addCleanup(_winapi.CloseHandle, writer)
+        process = _winapi.GetCurrentProcess()
+        inheritable = _winapi.DuplicateHandle(
+            process, writer, process, 0, True, _winapi.DUPLICATE_SAME_ACCESS)
+        self.addCleanup(_winapi.CloseHandle, inheritable)
+        code = """if 1:
+            import _winapi
+            import sys
+            try:
+                _winapi.WriteFile(int(sys.argv[1]), b'extra')
+            except OSError:
+                pass
+            sys.stdout.buffer.write(sys.stdin.buffer.read())
+            sys.stderr.buffer.write(b'stderr')
+            """
+        args = [sys.executable, "-c", code, str(inheritable)]
+        options = dict(input=b'stdin', capture_output=True, check=True,
+                       timeout=support.SHORT_TIMEOUT)
+        result = subprocess.run(args, close_fds=False, **options)
+        self.assertEqual((result.stdout, result.stderr), (b'stdin', b'stderr'))
+        self.assertEqual(_winapi.PeekNamedPipe(reader)[0], 5)
+        self.assertEqual(_winapi.ReadFile(reader, 5), (b'extra', 0))
+
+        winver = sys.getwindowsversion()
+        legacy_nt = winver.platform == 2 and winver.major < 6
+        result = subprocess.run(args, **options)
+        self.assertEqual((result.stdout, result.stderr), (b'stdin', b'stderr'))
+        if legacy_nt:
+            self.assertEqual(_winapi.PeekNamedPipe(reader)[0], 5)
+            self.assertEqual(_winapi.ReadFile(reader, 5), (b'extra', 0))
+            with self.assertRaises(NotImplementedError):
+                subprocess.run(args, close_fds=True, **options)
+
+            # Leaving the standard streams alone keeps general inheritance off.
+            code = """if 1:
+                import _winapi, sys
+                try:
+                    _winapi.WriteFile(int(sys.argv[1]), b'extra')
+                except OSError:
+                    sys.exit(0)
+                sys.exit(1)
+                """
+            result = subprocess.run([sys.executable, '-c', code, str(inheritable)],
+                                    timeout=support.SHORT_TIMEOUT)
+            self.assertEqual(result.returncode, 0)
+        self.assertEqual(_winapi.PeekNamedPipe(reader)[0], 0)
+
     def test_close_fds_with_stdio(self):
         import msvcrt
 

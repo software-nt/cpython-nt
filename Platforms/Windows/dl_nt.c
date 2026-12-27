@@ -13,6 +13,14 @@ forgotten) from the programmer.
 
 #ifdef Py_ENABLE_SHARED
 
+#ifdef _Py_LEGACY_WINDOWS
+extern void legacy_random_attach(void);
+extern void legacy_random_detach(void);
+extern void legacy_conio_attach(void);
+extern void legacy_conio_detach(void);
+#endif
+
+
 // Python Globals
 HMODULE PyWin_DLLhModule = NULL;
 const char *PyWin_DLLVersionString = MS_DLL_ID;
@@ -24,10 +32,18 @@ BOOL    WINAPI  DllMain (HANDLE hInst,
     switch (ul_reason_for_call)
     {
         case DLL_PROCESS_ATTACH:
+#ifdef _Py_LEGACY_WINDOWS
+            legacy_random_attach();
+            legacy_conio_attach();
+#endif
             PyWin_DLLhModule = hInst;
             break;
 
         case DLL_PROCESS_DETACH:
+#ifdef _Py_LEGACY_WINDOWS
+            legacy_conio_detach();
+            legacy_random_detach();
+#endif
             break;
     }
     return TRUE;

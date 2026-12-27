@@ -306,6 +306,7 @@ _PyTime_calc_yday(const SYSTEMTIME *st)
     return yday;
 }
 
+
 // Convert time_t to struct tm using Windows FILETIME API.
 // If is_local is true, convert to local time.
 // Fallback for negative timestamps that localtime_s/gmtime_s cannot handle.
@@ -333,6 +334,7 @@ _PyTime_windows_filetime(time_t timer, struct tm *tm, int is_local)
     }
 
     SYSTEMTIME st_result;
+    int is_dst = is_local ? -1 : 0;
     if (is_local) {
         /* Convert UTC SYSTEMTIME to local SYSTEMTIME.
          * We use SystemTimeToTzSpecificLocalTime instead of
@@ -360,8 +362,7 @@ _PyTime_windows_filetime(time_t timer, struct tm *tm, int is_local)
     // `time.gmtime` and `time.localtime` will return `struct_time` containing this
     tm->tm_yday = _PyTime_calc_yday(&st_result);
 
-    /* DST flag: -1 (unknown) for local time on historical dates, 0 for UTC */
-    tm->tm_isdst = is_local ? -1 : 0;
+    tm->tm_isdst = is_dst;
 
     return 0;
 }
@@ -461,8 +462,9 @@ pytime_from_double_cast(PyTime_t *tp, double value)
 
 
 static int
-pytime_pyfloat_to_denominator(PyObject *obj, time_t *sec, long *numerator,
-                              long idenominator, _PyTime_round_t round)
+pytime_pyfloat_to_denominator(PyObject *obj, int64_t *sec, long *numerator,
+                              long idenominator, bool use_time_t,
+                              _PyTime_round_t round)
 {
     double d = PyFloat_AsDouble(obj);
     if (d == -1 && PyErr_Occurred()) {
@@ -492,9 +494,19 @@ pytime_pyfloat_to_denominator(PyObject *obj, time_t *sec, long *numerator,
     }
     assert(0.0 <= floatpart && floatpart < denominator);
 
-    if (pytime_double_to_time_t(sec, intpart) < 0) {
-        // overflow
-        return -1;
+    if (use_time_t) {
+        time_t seconds;
+        if (pytime_double_to_time_t(&seconds, intpart) < 0) {
+            return -1;
+        }
+        *sec = seconds;
+    }
+    else {
+        PyTime_t seconds;
+        if (pytime_from_double_cast(&seconds, intpart) < 0) {
+            return -1;
+        }
+        *sec = seconds;
     }
 
     *numerator = (long)floatpart;
@@ -656,15 +668,21 @@ multiply_divide_and_round(long scale, PyObject *numerator, PyObject *denominator
 
 static int
 pytime_ratio_to_denominator(PyObject *numerator, PyObject *denominator,
-                            time_t *sec, long *subsec,
-                            long scale, _PyTime_round_t round)
+                            int64_t *sec, long *subsec,
+                            long scale, bool use_time_t, _PyTime_round_t round)
 {
     PyObject *divmod = checked_divmod(numerator, denominator);
     if (divmod == NULL) {
         return -1;
     }
-    *sec = _PyLong_AsTime_t(PyTuple_GET_ITEM(divmod, 0));
-    if (*sec == (time_t)-1 && PyErr_Occurred()) {
+    if (use_time_t) {
+        *sec = _PyLong_AsTime_t(PyTuple_GET_ITEM(divmod, 0));
+    }
+    else if (PyLong_AsInt64(PyTuple_GET_ITEM(divmod, 0), sec) < 0) {
+        Py_DECREF(divmod);
+        return -1;
+    }
+    if (*sec == -1 && PyErr_Occurred()) {
         Py_DECREF(divmod);
         return -1;
     }
@@ -686,18 +704,30 @@ pytime_ratio_to_denominator(PyObject *numerator, PyObject *denominator,
     if (*subsec == -1 && PyErr_Occurred()) {
         return -1;
     }
+    const int64_t min_sec = use_time_t ? PY_TIME_T_MIN : INT64_MIN;
+    const int64_t max_sec = use_time_t ? PY_TIME_T_MAX : INT64_MAX;
     if (*subsec < 0) {
         *subsec += scale;
-        if (*sec <= PY_TIME_T_MIN) {
-            pytime_time_t_overflow();
+        if (*sec <= min_sec) {
+            if (use_time_t) {
+                pytime_time_t_overflow();
+            }
+            else {
+                pytime_overflow();
+            }
             return -1;
         }
         *sec -= 1;
     }
     else if (*subsec >= scale) {
         *subsec -= scale;
-        if (*sec >= PY_TIME_T_MAX) {
-            pytime_time_t_overflow();
+        if (*sec >= max_sec) {
+            if (use_time_t) {
+                pytime_time_t_overflow();
+            }
+            else {
+                pytime_overflow();
+            }
             return -1;
         }
         *sec += 1;
@@ -707,22 +737,26 @@ pytime_ratio_to_denominator(PyObject *numerator, PyObject *denominator,
 
 
 static int
-pytime_object_to_denominator(PyObject *obj, time_t *sec, long *numerator,
-                             long denominator, _PyTime_round_t round)
+pytime_object_to_denominator(PyObject *obj, int64_t *sec, long *numerator,
+                             long denominator, bool use_time_t,
+                             _PyTime_round_t round)
 {
     assert(denominator >= 1);
 
     *numerator = 0;
     if (PyIndex_Check(obj)) {
+        if (!use_time_t) {
+            return PyLong_AsInt64(obj, sec);
+        }
         *sec = _PyLong_AsTime_t(obj);
-        if (*sec == (time_t)-1 && PyErr_Occurred()) {
+        if (*sec == -1 && PyErr_Occurred()) {
             return -1;
         }
         return 0;
     }
     else if (PyFloat_Check(obj)) {
         return pytime_pyfloat_to_denominator(obj, sec, numerator,
-                                             denominator, round);
+                                             denominator, use_time_t, round);
     }
     else {
         PyObject *ratio;
@@ -731,12 +765,12 @@ pytime_object_to_denominator(PyObject *obj, time_t *sec, long *numerator,
         }
         if (ratio == NULL) {
             return pytime_pyfloat_to_denominator(obj, sec, numerator,
-                                                 denominator, round);
+                                                 denominator, use_time_t, round);
         }
         int rc = pytime_ratio_to_denominator(PyTuple_GET_ITEM(ratio, 0),
                                              PyTuple_GET_ITEM(ratio, 1),
                                              sec, numerator,
-                                             denominator, round);
+                                             denominator, use_time_t, round);
         Py_DECREF(ratio);
         return rc;
     }
@@ -763,6 +797,20 @@ pytime_pyfloat_to_time_t(PyObject *obj, time_t *sec, _PyTime_round_t round)
     (void)modf(d, &intpart);
 
     return pytime_double_to_time_t(sec, intpart);
+}
+
+
+static int
+pytime_object_to_time_t_with_fraction(PyObject *obj, time_t *sec, long *fraction,
+                                      long denominator, _PyTime_round_t round)
+{
+    int64_t seconds;
+    if (pytime_object_to_denominator(obj, &seconds, fraction, denominator,
+                                     true, round) < 0) {
+        return -1;
+    }
+    *sec = (time_t)seconds;
+    return 0;
 }
 
 
@@ -808,15 +856,24 @@ int
 _PyTime_ObjectToTimespec(PyObject *obj, time_t *sec, long *nsec,
                          _PyTime_round_t round)
 {
-    return pytime_object_to_denominator(obj, sec, nsec, SEC_TO_NS, round);
+    return pytime_object_to_time_t_with_fraction(obj, sec, nsec, SEC_TO_NS, round);
 }
+
+#ifdef MS_WINDOWS
+int
+_PyTime_ObjectToTimespec64(PyObject *obj, int64_t *sec, long *nsec,
+                          _PyTime_round_t round)
+{
+    return pytime_object_to_denominator(obj, sec, nsec, SEC_TO_NS, false, round);
+}
+#endif
 
 
 int
 _PyTime_ObjectToTimeval(PyObject *obj, time_t *sec, long *usec,
                         _PyTime_round_t round)
 {
-    return pytime_object_to_denominator(obj, sec, usec, SEC_TO_US, round);
+    return pytime_object_to_time_t_with_fraction(obj, sec, usec, SEC_TO_US, round);
 }
 
 
@@ -1440,12 +1497,44 @@ _PyTime_TimeWithInfo(PyTime_t *t, _Py_clock_info_t *info)
 
 
 #ifdef MS_WINDOWS
+#ifdef _Py_LEGACY_WINDOWS
+static double
+legacy_tick_clock_resolution(DWORD version)
+{
+    typedef BOOL (WINAPI *GetTimeAdjustment)(PDWORD, PDWORD, PBOOL);
+    GetTimeAdjustment get_adjustment = (GetTimeAdjustment)GetProcAddress(
+        GetModuleHandleA("kernel32.dll"), "GetSystemTimeAdjustment");
+    DWORD adjustment, increment;
+    BOOL disabled;
+    if (get_adjustment != NULL &&
+        get_adjustment(&adjustment, &increment, &disabled) && increment != 0)
+    {
+        return increment * 1e-7;
+    }
+    return (version & 0x80000000UL) ? 0.055 : 0.016;
+}
+#endif
+
 static PyStatus
-py_win_perf_counter_frequency(_PyTimeFraction *base)
+py_win_perf_counter_frequency(struct _Py_time_runtime_state *state)
 {
     LARGE_INTEGER freq;
+#ifdef _Py_LEGACY_WINDOWS
+    DWORD version = GetVersion();
+    BOOL nt4 = !(version & 0x80000000UL) && LOBYTE(LOWORD(version)) == 4;
+    state->tick_clock_resolution = 0;
+    // NT 4's counter can run at a different rate than its reported frequency.
+    if (nt4 || !QueryPerformanceFrequency(&freq) || freq.QuadPart <= 0) {
+        state->tick_clock_resolution = legacy_tick_clock_resolution(version);
+        if (_PyTimeFraction_Set(&state->base, SEC_TO_NS, 1000) < 0) {
+            return _PyStatus_ERR("invalid tick clock conversion factor");
+        }
+        return PyStatus_Ok();
+    }
+#else
     // Since Windows XP, the function cannot fail.
     (void)QueryPerformanceFrequency(&freq);
+#endif
     LONGLONG frequency = freq.QuadPart;
 
     // Since Windows XP, frequency cannot be zero.
@@ -1458,7 +1547,7 @@ py_win_perf_counter_frequency(_PyTimeFraction *base)
     //
     // * 10,000,000 (10 MHz): 100 ns resolution
     // * 3,579,545 Hz (3.6 MHz): 279 ns resolution
-    if (_PyTimeFraction_Set(base, SEC_TO_NS, denom) < 0) {
+    if (_PyTimeFraction_Set(&state->base, SEC_TO_NS, denom) < 0) {
         return _PyStatus_ERR("invalid QueryPerformanceFrequency");
     }
     return PyStatus_Ok();
@@ -1470,6 +1559,19 @@ static int
 py_get_win_perf_counter(PyTime_t *tp, _Py_clock_info_t *info, int raise_exc)
 {
     assert(info == NULL || raise_exc);
+
+#ifdef _Py_LEGACY_WINDOWS
+    if (_PyRuntime.time.tick_clock_resolution != 0) {
+        *tp = _PyTimeFraction_Mul((PyTime_t)GetTickCount64(), &_PyRuntime.time.base);
+        if (info) {
+            info->implementation = "GetTickCount() with wrap tracking";
+            info->resolution = _PyRuntime.time.tick_clock_resolution;
+            info->monotonic = 1;
+            info->adjustable = 0;
+        }
+        return 0;
+    }
+#endif
 
     if (info) {
         info->implementation = "QueryPerformanceCounter()";
@@ -1529,7 +1631,7 @@ PyStatus
 _PyTime_Init(struct _Py_time_runtime_state *state)
 {
 #ifdef MS_WINDOWS
-    return py_win_perf_counter_frequency(&state->base);
+    return py_win_perf_counter_frequency(state);
 #elif defined(__APPLE__)
     return py_mach_timebase_info(&state->base);
 #else

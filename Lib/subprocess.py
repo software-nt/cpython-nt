@@ -77,8 +77,14 @@ else:
 # some platforms do not support subprocesses
 _can_fork_exec = sys.platform not in {"emscripten", "wasi", "ios", "tvos", "visionos", "watchos"}
 
+_LEGACY_CLOSE_FDS = object()
+_DEFAULT_CLOSE_FDS = True
+
 if _mswindows:
     import _winapi
+    _winver = sys.getwindowsversion()
+    if _winver.platform == 2 and _winver.major < 6:
+        _DEFAULT_CLOSE_FDS = _LEGACY_CLOSE_FDS
     from _winapi import (CREATE_NEW_CONSOLE, CREATE_NEW_PROCESS_GROUP,  # noqa: F401
                          STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
                          STD_ERROR_HANDLE, SW_HIDE,
@@ -1022,7 +1028,7 @@ class Popen:
 
     def __init__(self, args, bufsize=-1, executable=None,
                  stdin=None, stdout=None, stderr=None,
-                 preexec_fn=None, close_fds=True,
+                 preexec_fn=None, close_fds=_DEFAULT_CLOSE_FDS,
                  shell=False, cwd=None, env=None, universal_newlines=None,
                  startupinfo=None, creationflags=0,
                  restore_signals=True, start_new_session=False,
@@ -1709,6 +1715,10 @@ class Popen:
                 startupinfo = startupinfo.copy()
 
             use_std_handles = -1 not in (p2cread, c2pwrite, errwrite)
+            if close_fds is _LEGACY_CLOSE_FDS:
+                # NT before Vista needs general inheritance to redirect
+                # standard streams. Keep an explicit close_fds request.
+                close_fds = not use_std_handles
             if use_std_handles:
                 startupinfo.dwFlags |= _winapi.STARTF_USESTDHANDLES
                 startupinfo.hStdInput = p2cread

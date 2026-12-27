@@ -442,6 +442,10 @@ signal_raise_signal_impl(PyObject *module, int signalnum)
     Py_END_ALLOW_THREADS
 
     if (err) {
+#ifdef _Py_LEGACY_WINDOWS
+        /* Legacy MSVCRT can reject a signal number without setting errno. */
+        errno = EINVAL;
+#endif
         return PyErr_SetFromErrno(PyExc_OSError);
     }
 

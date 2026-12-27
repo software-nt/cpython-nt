@@ -551,7 +551,9 @@ Py_NO_ENABLE_SHARED to find out.  Also support MS_NO_COREDLL for b/w compat */
 #define WITH_PYMALLOC 1
 
 /* Define if you want to compile in mimalloc memory allocator. */
+#ifndef _Py_LEGACY_WINDOWS
 #define WITH_MIMALLOC 1
+#endif
 
 /* Define if you have clock.  */
 /* #define HAVE_CLOCK */

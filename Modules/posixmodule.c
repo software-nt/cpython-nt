@@ -292,8 +292,8 @@
 #  define HAVE_OPENDIR    1
 #  define HAVE_SYSTEM     1
 #  include <process.h>
-#elif defined( _MSC_VER)
-  /* Microsoft compiler */
+#elif defined(_MSC_VER) || defined(_Py_LEGACY_WINDOWS)
+  /* Microsoft CRT */
 #  if defined(MS_WINDOWS_DESKTOP) || defined(MS_WINDOWS_APP) || defined(MS_WINDOWS_SYSTEM)
 #    define HAVE_GETPPID    1
 #  endif /* MS_WINDOWS_DESKTOP | MS_WINDOWS_APP | MS_WINDOWS_SYSTEM */
@@ -409,11 +409,13 @@
 #  define LSTAT win32_lstat
 #  define FSTAT _Py_fstat_noraise
 #  define STRUCT_STAT struct _Py_stat_struct
+typedef int64_t file_time_t;
 #else
 #  define STAT stat
 #  define LSTAT lstat
 #  define FSTAT fstat
 #  define STRUCT_STAT struct stat
+typedef time_t file_time_t;
 #endif
 
 #if defined(__linux__) && defined(__NR_statx) && \
@@ -882,7 +884,7 @@ PyOS_AfterFork(void)
 
 #ifdef MS_WINDOWS
 /* defined in fileutils.c */
-void _Py_time_t_to_FILE_TIME(time_t, int, FILETIME *);
+int _Py_file_time_to_FILE_TIME(int64_t, long, FILETIME *);
 void _Py_attribute_data_to_stat(FILE_STANDARD_INFO*, ULONG,
                                 FILE_BASIC_INFO*, FILE_ID_INFO*,
                                 struct _Py_stat_struct*);
@@ -1823,9 +1825,52 @@ error:
 extern char **environ;
 #endif /* !_MSC_VER */
 
+#ifdef _Py_LEGACY_WINDOWS
+/* The old CRT can decode the ANSI environment using the OEM code page. */
+static PyObject *
+legacy_convertenviron(void)
+{
+    LPWCH wide;
+    {
+        wide = GetEnvironmentStringsW();
+        if (wide == NULL) {
+            return PyErr_SetFromWindowsErr(0);
+        }
+    }
+
+    PyObject *dict = PyDict_New();
+    for (const wchar_t *entry = wide;
+         dict != NULL && *entry != L'\0';
+         entry += wcslen(entry) + 1)
+    {
+        /* Preserve the leading '=' in hidden drive environment variables. */
+        const wchar_t *separator = wcschr(entry + (*entry == L'='), L'=');
+        if (separator == NULL) {
+            continue;
+        }
+        PyObject *key = PyUnicode_FromWideChar(entry, separator - entry);
+        PyObject *value = PyUnicode_FromWideChar(separator + 1, -1);
+        if (key == NULL || value == NULL ||
+            PyDict_SetDefaultRef(dict, key, value, NULL) < 0)
+        {
+            Py_CLEAR(dict);
+        }
+        Py_XDECREF(key);
+        Py_XDECREF(value);
+    }
+    {
+        FreeEnvironmentStringsW(wide);
+    }
+    return dict;
+}
+#endif
+
 static PyObject *
 convertenviron(void)
 {
+#ifdef _Py_LEGACY_WINDOWS
+    return legacy_convertenviron();
+#else
     PyObject *d;
 #ifdef MS_WINDOWS
     wchar_t **e;
@@ -1890,6 +1935,7 @@ convertenviron(void)
         Py_DECREF(v);
     }
     return d;
+#endif
 }
 
 /* Set a POSIX-specific error from errno, and return NULL */
@@ -2204,6 +2250,7 @@ win32_xstat_slow_impl(const wchar_t *path, struct _Py_stat_struct *result,
     BOOL isUnhandledTag = FALSE;
     int retval = 0;
 
+
     DWORD access = FILE_READ_ATTRIBUTES;
     DWORD flags = FILE_FLAG_BACKUP_SEMANTICS; /* Allow opening directories. */
     if (!traverse) {
@@ -2216,9 +2263,11 @@ win32_xstat_slow_impl(const wchar_t *path, struct _Py_stat_struct *result,
         error = GetLastError();
         switch (error) {
         case ERROR_ACCESS_DENIED:     /* Cannot sync or read attributes. */
-        case ERROR_SHARING_VIOLATION: /* It's a paging file. */
+        case ERROR_SHARING_VIOLATION: { /* It's a paging file. */
             /* Try reading the parent directory. */
-            if (!attributes_from_dir(path, &basicInfo, &standardInfo, &tagInfo.ReparseTag)) {
+            BOOL found = attributes_from_dir(path, &basicInfo, &standardInfo,
+                                             &tagInfo.ReparseTag);
+            if (!found) {
                 /* Cannot read the parent directory. */
                 switch (GetLastError()) {
                 case ERROR_FILE_NOT_FOUND: /* File cannot be found */
@@ -2242,6 +2291,7 @@ win32_xstat_slow_impl(const wchar_t *path, struct _Py_stat_struct *result,
                 }
             }
             break;
+        }
 
         case ERROR_INVALID_PARAMETER:
             /* \\.\con requires read or write access. */
@@ -2727,9 +2777,9 @@ _posix_free(void *module)
 
 #define SEC_TO_NS (1000000000LL)
 static PyObject *
-stat_nanosecond_timestamp(_posixstate *state, time_t sec, unsigned long nsec)
+stat_nanosecond_timestamp(_posixstate *state, file_time_t sec, unsigned long nsec)
 {
-#if SIZEOF_TIME_T == 4
+#if SIZEOF_TIME_T == 4 && !defined(MS_WINDOWS)
     return PyLong_FromLongLong(sec * SEC_TO_NS + nsec);
 #else
     /* 1677-09-21 00:12:44 to 2262-04-11 23:47:15 UTC inclusive */
@@ -2740,7 +2790,7 @@ stat_nanosecond_timestamp(_posixstate *state, time_t sec, unsigned long nsec)
     {
         PyObject *ns_total = NULL;
         PyObject *s_in_ns = NULL;
-        PyObject *s = _PyLong_FromTime_t(sec);
+        PyObject *s = PyLong_FromInt64(sec);
         PyObject *ns_fractional = PyLong_FromUnsignedLong(nsec);
         if (s == NULL || ns_fractional == NULL) {
             goto exit;
@@ -2764,13 +2814,13 @@ stat_nanosecond_timestamp(_posixstate *state, time_t sec, unsigned long nsec)
 
 static int
 fill_time(_posixstate *state, PyObject *v, int s_index, int f_index,
-          int ns_index, time_t sec, unsigned long nsec)
+          int ns_index, file_time_t sec, unsigned long nsec)
 {
     assert(!PyErr_Occurred());
     assert(nsec < SEC_TO_NS);
 
     if (s_index >= 0) {
-        PyObject *s = _PyLong_FromTime_t(sec);
+        PyObject *s = PyLong_FromInt64(sec);
         if (s == NULL) {
             return -1;
         }
@@ -3293,6 +3343,10 @@ class id_t_converter(CConverter):
             }}}}
             """, argname=argname)
 
+class kill_pid_t_converter(CConverter):
+    type = 'kill_pid_t'
+    converter = 'kill_pid_converter'
+
 class intptr_t_converter(CConverter):
     type = 'intptr_t'
     format_unit = '" _Py_PARSE_INTPTR "'
@@ -3324,7 +3378,7 @@ class confname_converter(CConverter):
         """, argname=argname, converter=self.converter, table=self.table)
 
 [python start generated code]*/
-/*[python end generated code: output=da39a3ee5e6b4b0d input=7ceccf55bb600f61]*/
+/*[python end generated code: output=da39a3ee5e6b4b0d input=d26e2f27eb6f5541]*/
 
 /*[clinic input]
 
@@ -4966,10 +5020,19 @@ os_link_impl(PyObject *module, path_t *src, path_t *dst, int src_dir_fd,
 #endif
 
 
+#ifdef MS_WINDOWS
+static HANDLE
+find_first_directory_entry(const wchar_t *search, const wchar_t *directory,
+                           WIN32_FIND_DATAW *entry)
+{
+    HANDLE handle = FindFirstFileW(search, entry);
+    return handle;
+}
+#endif
+
 #if defined(MS_WINDOWS) && !defined(HAVE_OPENDIR)
 static wchar_t *
-join_path_filenameW(const wchar_t *path_wide, const wchar_t *filename,
-                    int normalize);
+join_path_filenameW(const path_t *path, const wchar_t *filename, int normalize);
 
 static PyObject *
 _listdir_windows_no_opendir(path_t *path, PyObject *list)
@@ -4980,17 +5043,8 @@ _listdir_windows_no_opendir(path_t *path, PyObject *list)
     wchar_t *wnamebuf = NULL;
 
     WIN32_FIND_DATAW wFileData;
-    const wchar_t *po_wchars;
-
-    if (!path->wide) { /* Default arg: "." */
-        po_wchars = L".";
-        return_bytes = 0;
-    } else {
-        po_wchars = path->wide;
-        return_bytes = PyBytes_Check(path->object);
-    }
-
-    wnamebuf = join_path_filenameW(po_wchars, L"*.*", 1);
+    return_bytes = path->wide && PyBytes_Check(path->object);
+    wnamebuf = join_path_filenameW(path, L"*.*", 1);
     if (wnamebuf == NULL) {
         goto exit;
     }
@@ -4999,7 +5053,7 @@ _listdir_windows_no_opendir(path_t *path, PyObject *list)
         goto exit;
     }
     Py_BEGIN_ALLOW_THREADS
-    hFindFile = FindFirstFileW(wnamebuf, &wFileData);
+    hFindFile = find_first_directory_entry(wnamebuf, path->wide, &wFileData);
     Py_END_ALLOW_THREADS
     if (hFindFile == INVALID_HANDLE_VALUE) {
         int error = GetLastError();
@@ -5433,6 +5487,8 @@ os__path_isdevdrive_impl(PyObject *module, path_t *path)
     int err = 0;
     PyObject *r = NULL;
     wchar_t volume[MAX_PATH];
+    UINT drive_type;
+    const BOOL skip_volume_query = FALSE;
 
     Py_BEGIN_ALLOW_THREADS
     if (!GetVolumePathNameW(path->wide, volume, MAX_PATH)) {
@@ -5442,7 +5498,9 @@ os__path_isdevdrive_impl(PyObject *module, path_t *path)
            and problematic for other reasons, so a (soft) failure in this
            check seems okay. */
         err = GetLastError();
-    } else if (GetDriveTypeW(volume) != DRIVE_FIXED) {
+    } else if ((drive_type = GetDriveTypeW(volume)) == DRIVE_NO_ROOT_DIR) {
+        err = ERROR_PATH_NOT_FOUND;
+    } else if (drive_type != DRIVE_FIXED || skip_volume_query) {
         /* only care about local dev drives */
         r = Py_False;
     } else {
@@ -5474,8 +5532,11 @@ os__path_isdevdrive_impl(PyObject *module, path_t *path)
                 err = GetLastError();
             }
             CloseHandle(hVolume);
-            if (err == ERROR_INVALID_PARAMETER) {
+            if (err == ERROR_INVALID_PARAMETER || err == ERROR_INVALID_FUNCTION ||
+                err == ERROR_NOT_SUPPORTED || err == ERROR_CALL_NOT_IMPLEMENTED)
+            {
                 /* not supported on this platform */
+                err = 0;
                 r = Py_False;
             } else if (!err) {
                 r = (volumeState.VolumeFlags & PERSISTENT_VOLUME_STATE_DEV_VOLUME)
@@ -5592,6 +5653,7 @@ os__getfinalpathname_impl(PyObject *module, path_t *path)
     int buf_size = Py_ARRAY_LENGTH(buf);
     int result_length;
     PyObject *result;
+
 
     Py_BEGIN_ALLOW_THREADS
     hFile = _Py_WinCreateFile(
@@ -5748,7 +5810,11 @@ os__path_splitroot_impl(PyObject *module, path_t *path)
 /*[clinic end generated code: output=ab7f1a88b654581c input=d356de1edb6050a2]*/
 {
     wchar_t *buffer;
+#ifdef _Py_LEGACY_WINDOWS
+    const wchar_t *end;
+#else
     wchar_t *end;
+#endif
     PyObject *result = NULL;
     HRESULT ret;
 
@@ -5844,6 +5910,7 @@ _testFileTypeByName(LPCWSTR path, int testedType)
     assert(testedType == PY_IFREG || testedType == PY_IFDIR ||
            testedType == PY_IFLNK || testedType == PY_IFMNT ||
            testedType == PY_IFLRP || testedType == PY_IFRRP);
+
 
     FILE_STAT_BASIC_INFORMATION info;
     if (_Py_GetFileInformationByName(path, FileStatBasicByNameInfo, &info,
@@ -5947,7 +6014,27 @@ _testFileExistsByName(LPCWSTR path, BOOL followLinks)
         }
     }
 
-    switch (GetLastError()) {
+    DWORD error = GetLastError();
+#ifdef _Py_LEGACY_WINDOWS
+    /* Old console drivers require data access even to open a console
+       handle for an existence check. */
+    if (_wcsicmp(path, L"\\\\.\\CON") == 0 || _wcsicmp(path, L"CON") == 0 ||
+        _wcsicmp(path, L"CONIN$") == 0 || _wcsicmp(path, L"CONOUT$") == 0)
+    {
+        HANDLE console = CreateFileW(path, GENERIC_READ,
+                                     FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                     NULL, OPEN_EXISTING, 0, NULL);
+        if (console != INVALID_HANDLE_VALUE) {
+            DWORD mode;
+            BOOL result = GetConsoleMode(console, &mode);
+            CloseHandle(console);
+            if (result) {
+                return TRUE;
+            }
+        }
+    }
+#endif
+    switch (error) {
     case ERROR_ACCESS_DENIED:
     case ERROR_SHARING_VIOLATION:
     case ERROR_CANT_ACCESS_FILE:
@@ -6256,7 +6343,8 @@ os_mkdir_impl(PyObject *module, path_t *path, int mode, int dir_fd)
     // For API sets that don't support these APIs, we have no choice
     // but to silently create a directory with default ACL.
 #if defined(MS_WINDOWS_APP) || defined(MS_WINDOWS_SYSTEM)
-    if (mode == 0700 /* 0o700 */) {
+    const BOOL has_acl = TRUE;
+    if (mode == 0700 /* 0o700 */ && has_acl) {
         ULONG sdSize;
         pSecAttr = &secAttr;
         // Set a discretionary ACL (D) that is protected (P) and includes
@@ -6883,11 +6971,17 @@ os_uname_impl(PyObject *module)
 
 typedef struct {
     int    now;
-    time_t atime_s;
+    file_time_t atime_s;
     long   atime_ns;
-    time_t mtime_s;
+    file_time_t mtime_s;
     long   mtime_ns;
 } utime_t;
+
+#ifdef MS_WINDOWS
+#  define utime_object_to_timespec _PyTime_ObjectToTimespec64
+#else
+#  define utime_object_to_timespec _PyTime_ObjectToTimespec
+#endif
 
 /*
  * these macros assume that "ut" is a pointer to a utime_t
@@ -7082,7 +7176,7 @@ utime_default(utime_t *ut, const char *path)
 #endif
 
 static int
-split_py_long_to_s_and_ns(PyObject *module, PyObject *py_long, time_t *s, long *ns)
+split_py_long_to_s_and_ns(PyObject *module, PyObject *py_long, file_time_t *s, long *ns)
 {
     int result = 0;
     PyObject *divmod;
@@ -7095,9 +7189,14 @@ split_py_long_to_s_and_ns(PyObject *module, PyObject *py_long, time_t *s, long *
                      _PyType_Name(Py_TYPE(py_long)), _PyType_Name(Py_TYPE(divmod)));
         goto exit;
     }
+#ifdef MS_WINDOWS
+    if (PyLong_AsInt64(PyTuple_GET_ITEM(divmod, 0), s) < 0)
+        goto exit;
+#else
     *s = _PyLong_AsTime_t(PyTuple_GET_ITEM(divmod, 0));
     if ((*s == -1) && PyErr_Occurred())
         goto exit;
+#endif
     *ns = PyLong_AsLong(PyTuple_GET_ITEM(divmod, 1));
     if ((*ns == -1) && PyErr_Occurred())
         goto exit;
@@ -7170,8 +7269,6 @@ os_utime_impl(PyObject *module, path_t *path, PyObject *times, PyObject *ns,
     }
 
     if (times != Py_None) {
-        time_t a_sec, m_sec;
-        long a_nsec, m_nsec;
         if (!PyTuple_CheckExact(times) || (PyTuple_Size(times) != 2)) {
             PyErr_SetString(PyExc_TypeError,
                          "utime: 'times' must be either"
@@ -7179,16 +7276,12 @@ os_utime_impl(PyObject *module, path_t *path, PyObject *times, PyObject *ns,
             return NULL;
         }
         utime.now = 0;
-        if (_PyTime_ObjectToTimespec(PyTuple_GET_ITEM(times, 0),
-                                     &a_sec, &a_nsec, _PyTime_ROUND_FLOOR) == -1 ||
-            _PyTime_ObjectToTimespec(PyTuple_GET_ITEM(times, 1),
-                                     &m_sec, &m_nsec, _PyTime_ROUND_FLOOR) == -1) {
+        if (utime_object_to_timespec(PyTuple_GET_ITEM(times, 0),
+                                     &utime.atime_s, &utime.atime_ns, _PyTime_ROUND_FLOOR) < 0 ||
+            utime_object_to_timespec(PyTuple_GET_ITEM(times, 1),
+                                     &utime.mtime_s, &utime.mtime_ns, _PyTime_ROUND_FLOOR) < 0) {
             return NULL;
         }
-        utime.atime_s = a_sec;
-        utime.atime_ns = a_nsec;
-        utime.mtime_s = m_sec;
-        utime.mtime_ns = m_nsec;
     }
     else if (ns) {
         if (!PyTuple_CheckExact(ns) || (PyTuple_Size(ns) != 2)) {
@@ -7234,24 +7327,25 @@ os_utime_impl(PyObject *module, path_t *path, PyObject *times, PyObject *ns,
     }
 
 #ifdef MS_WINDOWS
+    if (utime.now) {
+        GetSystemTimeAsFileTime(&mtime);
+        atime = mtime;
+    }
+    else if (_Py_file_time_to_FILE_TIME(utime.atime_s, utime.atime_ns, &atime) < 0 ||
+             _Py_file_time_to_FILE_TIME(utime.mtime_s, utime.mtime_ns, &mtime) < 0) {
+        return NULL;
+    }
+
+
     Py_BEGIN_ALLOW_THREADS
     hFile = _Py_WinCreateFile(path->wide, FILE_WRITE_ATTRIBUTES, 0,
                         NULL, OPEN_EXISTING,
                         FILE_FLAG_BACKUP_SEMANTICS, NULL);
     Py_END_ALLOW_THREADS
     if (hFile == INVALID_HANDLE_VALUE) {
-        path_error(path);
-        return NULL;
+        return path_error(path);
     }
 
-    if (utime.now) {
-        GetSystemTimeAsFileTime(&mtime);
-        atime = mtime;
-    }
-    else {
-        _Py_time_t_to_FILE_TIME(utime.atime_s, utime.atime_ns, &atime);
-        _Py_time_t_to_FILE_TIME(utime.mtime_s, utime.mtime_ns, &mtime);
-    }
     if (!SetFileTime(hFile, NULL, &atime, &mtime)) {
         path_error(path);
         CloseHandle(hFile);
@@ -7301,6 +7395,8 @@ os_utime_impl(PyObject *module, path_t *path, PyObject *times, PyObject *ns,
 
     Py_RETURN_NONE;
 }
+
+#undef utime_object_to_timespec
 
 /* Process operations */
 
@@ -10023,7 +10119,9 @@ os_setpgrp_impl(PyObject *module)
 
 #ifdef MS_WINDOWS
 #include <winternl.h>
+#ifndef _Py_LEGACY_WINDOWS
 #include <ProcessSnapshot.h>
+#endif
 
 #ifdef MS_WINDOWS_DESKTOP
 // The structure definition in winternl.h may be incomplete.
@@ -10103,11 +10201,6 @@ win32_getppid_fast(void)
 static PyObject*
 win32_getppid(void)
 {
-    DWORD error;
-    PyObject* result = NULL;
-    HANDLE process = GetCurrentProcess();
-    HPSS snapshot = NULL;
-
 #ifdef MS_WINDOWS_DESKTOP
     ULONG pid = win32_getppid_fast();
     if (pid != 0) {
@@ -10115,9 +10208,14 @@ win32_getppid(void)
     }
 #endif
 
+#if defined(_Py_LEGACY_WINDOWS)
+    return PyErr_SetFromWindowsErr(ERROR_CALL_NOT_IMPLEMENTED);
+#else
     // If failure occurs in win32_getppid_fast(), fall back to using the PSS API.
-
-    error = PssCaptureSnapshot(process, PSS_CAPTURE_NONE, 0, &snapshot);
+    PyObject* result = NULL;
+    HANDLE process = GetCurrentProcess();
+    HPSS snapshot = NULL;
+    DWORD error = PssCaptureSnapshot(process, PSS_CAPTURE_NONE, 0, &snapshot);
     if (error != ERROR_SUCCESS) {
         return PyErr_SetFromWindowsErr(error);
     }
@@ -10134,6 +10232,7 @@ win32_getppid(void)
 
     PssFreeSnapshot(process, snapshot);
     return result;
+#endif
 }
 #endif /*MS_WINDOWS*/
 
@@ -10244,10 +10343,20 @@ os_getuid_impl(PyObject *module)
 #endif /* MS_WINDOWS */
 
 #ifdef HAVE_KILL
+typedef pid_t kill_pid_t;
+
+static int
+kill_pid_converter(PyObject *obj, void *ptr)
+{
+    kill_pid_t *pid = ptr;
+    *pid = PyLong_AsPid(obj);
+    return *pid != (pid_t)-1 || !PyErr_Occurred();
+}
+
 /*[clinic input]
 os.kill
 
-    pid: pid_t
+    pid: kill_pid_t
     signal: Py_ssize_t
     /
 
@@ -10255,10 +10364,10 @@ Kill a process with a signal.
 [clinic start generated code]*/
 
 static PyObject *
-os_kill_impl(PyObject *module, pid_t pid, Py_ssize_t signal)
-/*[clinic end generated code: output=8e346a6701c88568 input=61a36b86ca275ab9]*/
+os_kill_impl(PyObject *module, kill_pid_t pid, Py_ssize_t signal)
+/*[clinic end generated code: output=beac32bc6a292309 input=602c0d9329011851]*/
 {
-    if (PySys_Audit("os.kill", "in", pid, signal) < 0) {
+    if (PySys_Audit("os.kill", "Ln", (long long)pid, signal) < 0) {
         return NULL;
     }
 #ifndef MS_WINDOWS
@@ -10290,15 +10399,16 @@ os_kill_impl(PyObject *module, pid_t pid, Py_ssize_t signal)
 
     /* If the signal is outside of what GenerateConsoleCtrlEvent can use,
        attempt to open and terminate the process. */
-    HANDLE handle = OpenProcess(PROCESS_ALL_ACCESS, FALSE, (DWORD)pid);
+    HANDLE handle = OpenProcess(PROCESS_TERMINATE, FALSE, (DWORD)pid);
     if (handle == NULL) {
         return PyErr_SetFromWindowsErr(0);
     }
 
     BOOL res = TerminateProcess(handle, sig);
+    DWORD error = res ? ERROR_SUCCESS : GetLastError();
     CloseHandle(handle);
     if (res == 0) {
-        return PyErr_SetFromWindowsErr(0);
+        return PyErr_SetFromWindowsErr(error);
     }
 
     Py_RETURN_NONE;
@@ -11260,15 +11370,18 @@ _joinW(WCHAR *dest_path, const WCHAR *root, const WCHAR *rest)
         return wcscpy_s(dest_path, MAX_PATH, rest);
     }
 
-    if (wcscpy_s(dest_path, MAX_PATH, root)) {
-        return -1;
+    size_t root_length = wcslen(root);
+    size_t prefix_length = root_length + (root_length != 0);
+    size_t rest_length = wcslen(rest);
+    if (prefix_length >= MAX_PATH || rest_length >= MAX_PATH - prefix_length) {
+        return ERANGE;
     }
-
-    if (dest_path[0] && wcscat_s(dest_path, MAX_PATH, L"\\")) {
-        return -1;
+    wmemcpy(dest_path, root, root_length);
+    if (root_length != 0) {
+        dest_path[root_length] = L'\\';
     }
-
-    return wcscat_s(dest_path, MAX_PATH, rest);
+    wmemcpy(dest_path + prefix_length, rest, rest_length + 1);
+    return 0;
 }
 
 /* Return True if the path at src relative to dest is a directory */
@@ -12064,6 +12177,7 @@ os_dup2_impl(PyObject *module, int fd, int fd2, int inheritable)
      * upon close(), and therefore below.
      */
 #ifdef MS_WINDOWS
+
     Py_BEGIN_ALLOW_THREADS
     _Py_BEGIN_SUPPRESS_IPH
     res = dup2(fd, fd2);
@@ -12998,7 +13112,12 @@ os_pipe_impl(PyObject *module)
     attr.bInheritHandle = FALSE;
 
     Py_BEGIN_ALLOW_THREADS
+#ifdef _Py_LEGACY_WINDOWS
+    extern BOOL legacy_os_pipe(PHANDLE, PHANDLE, LPSECURITY_ATTRIBUTES);
+    ok = legacy_os_pipe(&read, &write, &attr);
+#else
     ok = CreatePipe(&read, &write, &attr, 0);
+#endif
     if (ok) {
         fds[0] = _Py_open_osfhandle_noraise(read, _O_RDONLY | _O_NOINHERIT);
         fds[1] = _Py_open_osfhandle_noraise(write, _O_WRONLY | _O_NOINHERIT);
@@ -13854,6 +13973,22 @@ os_posix_fadvise_impl(PyObject *module, int fd, Py_off_t offset,
 
 
 #ifdef MS_WINDOWS
+#ifdef _Py_LEGACY_WINDOWS
+static PyObject *
+legacy_set_environment(wchar_t *name, wchar_t *separator)
+{
+    *separator = L'\0';
+    const wchar_t *value = separator[1] ? separator + 1 : NULL;
+    if (!SetEnvironmentVariableW(name, value)) {
+        DWORD error = GetLastError();
+        if (value != NULL || error != ERROR_ENVVAR_NOT_FOUND) {
+            return PyErr_SetFromWindowsErr(error);
+        }
+    }
+    Py_RETURN_NONE;
+}
+#endif
+
 static PyObject*
 win32_putenv(PyObject *name, PyObject *value)
 {
@@ -13897,6 +14032,24 @@ win32_putenv(PyObject *name, PyObject *value)
         return NULL;
     }
 
+#ifdef _Py_LEGACY_WINDOWS
+    wchar_t *separator = wcschr(env + 1, L'=');
+    if (env[0] == L'=') {
+        // The CRT rejects hidden drive variables from the Win32 environment.
+        wchar_t drive = env[1];
+        if (separator != env + 3 || env[2] != L':' ||
+            !((L'A' <= drive && drive <= L'Z') || (L'a' <= drive && drive <= L'z')))
+        {
+            PyErr_SetString(PyExc_ValueError, "illegal environment variable name");
+            PyMem_Free(env);
+            return NULL;
+        }
+        PyObject *result = legacy_set_environment(env, separator);
+        PyMem_Free(env);
+        return result;
+    }
+#endif
+
     /* _wputenv() and SetEnvironmentVariableW() update the environment in the
        Process Environment Block (PEB). _wputenv() also updates CRT 'environ'
        and '_wenviron' variables, whereas SetEnvironmentVariableW() does not.
@@ -13910,6 +14063,15 @@ win32_putenv(PyObject *name, PyObject *value)
         PyMem_Free(env);
         return NULL;
     }
+#ifdef _Py_LEGACY_WINDOWS
+    if (!separator[1]) {
+        // Removing a variable absent from the CRT can leave its Win32 entry
+        // intact, including entries that os.reload_environ() just discovered.
+        PyObject *result = legacy_set_environment(env, separator);
+        PyMem_Free(env);
+        return result;
+    }
+#endif
     PyMem_Free(env);
 
     Py_RETURN_NONE;
@@ -16947,12 +17109,12 @@ static PyType_Spec DirEntryType_spec = {
 #ifdef MS_WINDOWS
 
 static wchar_t *
-join_path_filenameW(const wchar_t *path_wide, const wchar_t *filename,
-                    int normalize)
+join_path_filenameW(const path_t *path, const wchar_t *filename, int normalize)
 {
     Py_ssize_t path_len;
     wchar_t *result;
     wchar_t *path_allocated = NULL;
+    const wchar_t *path_wide = path->wide;
 
     if (!path_wide) { /* Default arg: "." */
         path_wide = L".";
@@ -16975,7 +17137,7 @@ join_path_filenameW(const wchar_t *path_wide, const wchar_t *filename,
     if (normalize && !is_extended_path(path_wide)) {
         int err = _PyOS_getfullpathname(path_wide, &path_allocated);
         if (err < 0) {
-            PyErr_SetFromWindowsErr(0);
+            path_object_error(path->object);
             return NULL;
         }
         if (path_allocated == NULL) {
@@ -17032,7 +17194,7 @@ DirEntry_from_find_data(PyObject *module, path_t *path, WIN32_FIND_DATAW *dataW)
             goto error;
     }
 
-    joined_path = join_path_filenameW(path->wide, dataW->cFileName, 0);
+    joined_path = join_path_filenameW(path, dataW->cFileName, 0);
     if (!joined_path)
         goto error;
 
@@ -17556,12 +17718,13 @@ os_scandir_impl(PyObject *module, path_t *path)
 #ifdef MS_WINDOWS
     iterator->first_time = 1;
 
-    path_strW = join_path_filenameW(iterator->path.wide, L"*.*", 1);
+    path_strW = join_path_filenameW(&iterator->path, L"*.*", 1);
     if (!path_strW)
         goto error;
 
     Py_BEGIN_ALLOW_THREADS
-    iterator->handle = FindFirstFileW(path_strW, &iterator->file_data);
+    iterator->handle = find_first_directory_entry(path_strW, iterator->path.wide,
+                                                 &iterator->file_data);
     Py_END_ALLOW_THREADS
 
     if (iterator->handle == INVALID_HANDLE_VALUE) {

@@ -1740,6 +1740,25 @@ config_get_env_dup(PyConfig *config,
     }
 
 #ifdef MS_WINDOWS
+#ifdef _Py_LEGACY_WINDOWS
+    // The legacy CRT can lose characters when it widens its environment.
+    DWORD size = GetEnvironmentVariableW(wname, NULL, 0);
+    if (!size) {
+        return _PyStatus_OK();
+    }
+    wchar_t *value = PyMem_RawMalloc((size_t)size * sizeof(*value));
+    if (!value) {
+        return _PyStatus_NO_MEMORY();
+    }
+    DWORD length = GetEnvironmentVariableW(wname, value, size);
+    if (length && length < size) {
+        *dest = value;
+    }
+    else {
+        PyMem_RawFree(value);
+    }
+    return _PyStatus_OK();
+#else
     const wchar_t *var = _wgetenv(wname);
     if (!var || var[0] == '\0') {
         *dest = NULL;
@@ -1747,6 +1766,7 @@ config_get_env_dup(PyConfig *config,
     }
 
     return PyConfig_SetString(config, dest, var);
+#endif
 #else
     const char *var = getenv(name);
     if (!var || var[0] == '\0') {

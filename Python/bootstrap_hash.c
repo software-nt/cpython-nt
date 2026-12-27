@@ -592,7 +592,10 @@ _Py_HashRandomization_Init(const PyConfig *config)
 void
 _Py_HashRandomization_Fini(void)
 {
-#ifndef MS_WINDOWS
+#ifdef _Py_LEGACY_WINDOWS
+    extern void legacy_random_release(void);
+    legacy_random_release();
+#elif !defined(MS_WINDOWS)
     dev_urandom_close();
 #endif
 }

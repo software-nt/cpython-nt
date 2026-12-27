@@ -5,7 +5,14 @@ import sys
 if sys.platform != 'win32':  # pragma: no cover
     raise ImportError('win32 only')
 
-import _overlapped
+# The proactor requires operating-system APIs absent before Vista.
+try:
+    import _overlapped
+except ImportError:
+    if sys.getwindowsversion()[:2] >= (6, 0):
+        raise
+    _overlapped = None
+
 import _winapi
 import errno
 import math
@@ -59,15 +66,16 @@ _AFD_GROUP_SIZE = 500
 # add_reader() and add_writer().  As with select(), errors and hangups wake
 # up both, so that the callback observes them from its next recv()/send().
 # These are the same sets as Trio's READABLE_FLAGS and WRITABLE_FLAGS.
-_AFD_POLL_READABLE = (_overlapped.AFD_POLL_RECEIVE |
-                      _overlapped.AFD_POLL_ACCEPT |
-                      _overlapped.AFD_POLL_DISCONNECT |
-                      _overlapped.AFD_POLL_ABORT |
-                      _overlapped.AFD_POLL_LOCAL_CLOSE)
-_AFD_POLL_WRITABLE = (_overlapped.AFD_POLL_SEND |
-                      _overlapped.AFD_POLL_CONNECT_FAIL |
-                      _overlapped.AFD_POLL_ABORT |
-                      _overlapped.AFD_POLL_LOCAL_CLOSE)
+if _overlapped is not None:
+    _AFD_POLL_READABLE = (_overlapped.AFD_POLL_RECEIVE |
+                          _overlapped.AFD_POLL_ACCEPT |
+                          _overlapped.AFD_POLL_DISCONNECT |
+                          _overlapped.AFD_POLL_ABORT |
+                          _overlapped.AFD_POLL_LOCAL_CLOSE)
+    _AFD_POLL_WRITABLE = (_overlapped.AFD_POLL_SEND |
+                          _overlapped.AFD_POLL_CONNECT_FAIL |
+                          _overlapped.AFD_POLL_ABORT |
+                          _overlapped.AFD_POLL_LOCAL_CLOSE)
 
 
 class _OverlappedFuture(futures.Future):
@@ -365,6 +373,9 @@ class ProactorEventLoop(proactor_events.BaseProactorEventLoop):
     """Windows version of proactor event loop using IOCP."""
 
     def __init__(self, proactor=None):
+        if _overlapped is None:
+            self._closed = True
+            raise NotImplementedError("the Windows proactor requires overlapped I/O support")
         if proactor is None:
             proactor = IocpProactor()
         super().__init__(proactor)
@@ -787,6 +798,9 @@ class IocpProactor:
     def __init__(self, concurrency=INFINITE):
         self._loop = None
         self._results = []
+        self._iocp = None
+        if _overlapped is None:
+            raise NotImplementedError("the Windows proactor requires overlapped I/O support")
         self._iocp = _overlapped.CreateIoCompletionPort(
             _overlapped.INVALID_HANDLE_VALUE, NULL, 0, concurrency)
         self._cache = {}
@@ -1338,4 +1352,8 @@ class _WindowsSubprocessTransport(base_subprocess.BaseSubprocessTransport):
 
 SelectorEventLoop = _WindowsSelectorEventLoop
 
-EventLoop = ProactorEventLoop
+if _overlapped is None:
+    __all__ = 'SelectorEventLoop', 'EventLoop'
+    EventLoop = SelectorEventLoop
+else:
+    EventLoop = ProactorEventLoop

@@ -11,8 +11,10 @@ import errno
 import functools
 import itertools
 import os
+import select
 import selectors
 import socket
+import sys
 import warnings
 import weakref
 try:
@@ -31,6 +33,8 @@ from . import trsock
 from .log import logger
 
 _HAS_SENDMSG = hasattr(socket.socket, 'sendmsg')
+_LEGACY_WINDOWS = (
+    sys.platform == 'win32' and sys.getwindowsversion()[:2] <= (5, 0))
 
 if _HAS_SENDMSG:
     try:
@@ -692,6 +696,13 @@ class BaseSelectorEventLoop(base_events.BaseEventLoop):
 
         try:
             err = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+            if not err and _LEGACY_WINDOWS:
+                # NT 4 can leave SO_ERROR at zero after a refused connection.
+                # A successful connect is writable, including when the peer
+                # also sent out-of-band data.
+                _, writable, exceptional = select.select([], [sock], [sock], 0)
+                if exceptional and not writable:
+                    err = errno.ECONNREFUSED
             if err != 0:
                 # Jump to any except clause below.
                 raise OSError(err, f'Connect call failed {address}')

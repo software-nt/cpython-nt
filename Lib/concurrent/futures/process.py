@@ -679,9 +679,9 @@ class _ExecutorManagerThread(threading.Thread):
 
         # If .join() is not called on the created processes then
         # some ctx.Queue methods may deadlock on Mac OS X.
+        # The broken-pool path already requested termination before
+        # closing the queue.
         for p in self.processes.values():
-            if broken:
-                p.terminate()
             p.join()
 
     def get_n_children_alive(self):

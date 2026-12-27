@@ -278,11 +278,21 @@ static const char *
 classify_address(uintptr_t addr, int jit_enabled, PyInterpreterState *interp)
 {
     HMODULE module = NULL;
-    if (GetModuleHandleExW(
+#ifdef _Py_LEGACY_WINDOWS
+    MEMORY_BASIC_INFORMATION info;
+    if (VirtualQuery((const void *)addr, &info, sizeof(info))) {
+        if (info.Type == MEM_IMAGE) {
+            module = info.AllocationBase;
+        }
+    }
+#else
+    GetModuleHandleExW(
             GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
             | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
             (LPCWSTR)addr,
-            &module)) {
+            &module);
+#endif
+    if (module) {
         wchar_t path[MAX_PATH];
         DWORD len = GetModuleFileNameW(module, path, Py_ARRAY_LENGTH(path));
         if (len > 0 && len < Py_ARRAY_LENGTH(path)) {
@@ -3314,10 +3324,10 @@ test_threadstate_set_stack_protection(PyObject *self, PyObject *Py_UNUSED(args))
     void *start = (void*)(_Py_get_machine_stack_pointer() - size);
     check_threadstate_set_stack_protection(tstate, start, size);
 
-    // Test a larger size
+    // Keep the base when testing a larger size. Subtracting that size from
+    // the stack pointer could wrap on targets with low stack addresses.
     size = 7654321;
     assert(size > _PyOS_MIN_STACK_SIZE);
-    start = (void*)(_Py_get_machine_stack_pointer() - size);
     check_threadstate_set_stack_protection(tstate, start, size);
 
     // Test invalid size (too small)

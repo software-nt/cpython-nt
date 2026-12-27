@@ -512,7 +512,12 @@ static Py_complex
 cmath_exp_impl(PyObject *module, Py_complex z)
 /*[clinic end generated code: output=edcec61fb9dfda6c input=8b9e6cf8a92174c3]*/
 {
+#ifdef _Py_LEGACY_WINDOWS
+    // Detect overflow after rounding the result to double precision.
+    volatile Py_complex r;
+#else
     Py_complex r;
+#endif
     double l;
 
     if (!_Py_c_isfinite(z)) {
@@ -927,7 +932,7 @@ cmath_tanh_impl(PyObject *module, Py_complex z)
         r.imag = 4.*sin(z.imag)*cos(z.imag)*exp(-2.*fabs(z.real));
     } else {
         tx = tanh(z.real);
-        ty = tan(z.imag);
+        ty = m_tan(z.imag);
         cx = 1./cosh(z.real);
         txty = tx*ty;
         denom = 1. + txty*txty;

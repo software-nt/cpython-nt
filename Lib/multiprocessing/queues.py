@@ -162,13 +162,20 @@ class Queue(object):
         # gh-94777: Prevent queue writing to a pipe which is no longer read.
         self._reader.close()
 
+        # The executor has requested termination of all other readers.
+        # Before Windows Vista, let their pipe handles close and unblock the feeder.
+        # Closing the writer from this thread cannot cancel its pending I/O.
+        windows = sys.platform == 'win32'
+        close_after_join = windows and sys.getwindowsversion().major < 6
         # gh-107219: Close the connection writer which can unblock
         # Queue._feed() if it was stuck in send_bytes().
-        if sys.platform == 'win32':
+        if windows and not close_after_join:
             self._writer.close()
 
         self.close()
         self.join_thread()
+        if close_after_join:
+            self._writer.close()
 
     def _start_thread(self):
         debug('Queue._start_thread()')

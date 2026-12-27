@@ -94,23 +94,26 @@ copy_grouping(const char* s)
 #define MAX_CP_LEN 15
 
 static int
-check_locale_name(const char *locale, const char *end)
+check_locale_name(const char *locale, const char *end, size_t max_cp_len)
 {
     size_t len = end ? (size_t)(end - locale) : strlen(locale);
     const char *dot = memchr(locale, '.', len);
-    if (dot && locale + len - dot - 1 > MAX_CP_LEN) {
+    if (dot && (size_t)(locale + len - dot - 1) > max_cp_len) {
         return -1;
     }
     return 0;
 }
 
 static int
-check_locale_name_all(const char *locale)
+check_locale(int category, const char *locale, size_t max_cp_len)
 {
+    if (category != LC_ALL) {
+        return check_locale_name(locale, NULL, max_cp_len);
+    }
     const char *start = locale;
     while (1) {
         const char *end = strchr(start, ';');
-        if (check_locale_name(start, end) < 0) {
+        if (check_locale_name(start, end, max_cp_len) < 0) {
             return -1;
         }
         if (end == NULL) {
@@ -120,6 +123,48 @@ check_locale_name_all(const char *locale)
     }
     return 0;
 }
+
+#ifdef _Py_LEGACY_WINDOWS
+/* Old MSVCRT needs the canonical decimal spelling of long, zero-padded
+   code pages. Handle each field of an LC_ALL string independently. */
+static char *
+unpad_code_pages(int category, const char *locale)
+{
+    char *result = PyMem_Malloc(strlen(locale) + 1);
+    if (result == NULL) {
+        return NULL;
+    }
+    char *out = result;
+    while (1) {
+        const char *separator = category == LC_ALL ? strchr(locale, ';') : NULL;
+        const char *end = separator ? separator : locale + strlen(locale);
+        const char *dot = memchr(locale, '.', end - locale);
+        if (dot != NULL) {
+            const char *digits = dot + 1;
+            const char *first = digits;
+            while (end - first > 1 && *first == '0') {
+                first++;
+            }
+            if (first != digits &&
+                strspn(first, "0123456789") == (size_t)(end - first))
+            {
+                memcpy(out, locale, digits - locale);
+                out += digits - locale;
+                locale = first;
+            }
+        }
+        size_t len = end - locale + (separator != NULL);
+        memcpy(out, locale, len);
+        out += len;
+        if (separator == NULL) {
+            break;
+        }
+        locale = separator + 1;
+    }
+    *out = '\0';
+    return result;
+}
+#endif
 #endif
 
 /*[clinic input]
@@ -143,18 +188,18 @@ _locale_setlocale_impl(PyObject *module, int category, const char *locale)
                         "invalid locale category");
         return NULL;
     }
+    if (locale && check_locale(category, locale, MAX_CP_LEN) < 0) {
+        /* Debug assertion failure on Windows.
+         * _Py_BEGIN_SUPPRESS_IPH/_Py_END_SUPPRESS_IPH do not help. */
+        PyErr_SetString(get_locale_state(module)->Error,
+                        "unsupported locale setting");
+        return NULL;
+    }
+#endif
+
+#if defined(MS_WINDOWS) && !defined(_Py_LEGACY_WINDOWS)
     wchar_t *wlocale = NULL;
     if (locale) {
-        if ((category == LC_ALL
-             ? check_locale_name_all(locale)
-             : check_locale_name(locale, NULL)) < 0)
-        {
-            /* Debug assertion failure on Windows.
-             * _Py_BEGIN_SUPPRESS_IPH/_Py_END_SUPPRESS_IPH do not help. */
-            PyErr_SetString(get_locale_state(module)->Error,
-                "unsupported locale setting");
-            return NULL;
-        }
         /* Use the wide character API.  The locale name is encoded in UTF-8,
            but the narrow setlocale() would decode it from the ANSI code page,
            so locale names with non-ASCII characters would be rejected. */
@@ -182,15 +227,60 @@ _locale_setlocale_impl(PyObject *module, int category, const char *locale)
     PyObject *result_object;
 
     if (locale) {
+#ifdef _Py_LEGACY_WINDOWS
+        /* The argument is UTF-8, but old MSVCRT expects ANSI locale names. */
+        PyObject *name = PyUnicode_FromString(locale);
+        if (name == NULL) {
+            return NULL;
+        }
+        PyObject *encoded = PyUnicode_EncodeCodePage(CP_ACP, name, NULL);
+        Py_DECREF(name);
+        if (encoded == NULL) {
+            if (PyErr_ExceptionMatches(PyExc_UnicodeEncodeError)) {
+                PyErr_SetString(get_locale_state(module)->Error,
+                                "unsupported locale setting");
+            }
+            return NULL;
+        }
+        locale = PyBytes_AS_STRING(encoded);
+        char *normalized = NULL;
+        if (strstr(locale, ".0") != NULL) {
+            normalized = unpad_code_pages(category, locale);
+            if (normalized == NULL) {
+                Py_DECREF(encoded);
+                return PyErr_NoMemory();
+            }
+            locale = normalized;
+        }
+        // Longer code page fields can crash MSVCRT on NT 4 and Win9x.
+        if (LOBYTE(LOWORD(GetVersion())) < 5 &&
+            check_locale(category, locale, 8) < 0)
+        {
+            Py_DECREF(encoded);
+            PyMem_Free(normalized);
+            PyErr_SetString(get_locale_state(module)->Error,
+                            "unsupported locale setting");
+            return NULL;
+        }
+#endif
         /* set locale */
         result = setlocale(category, locale);
+#ifdef _Py_LEGACY_WINDOWS
+        Py_DECREF(encoded);
+#endif
         if (!result) {
+#ifdef _Py_LEGACY_WINDOWS
+            PyMem_Free(normalized);
+#endif
             /* operation failed, no setting was changed */
             PyErr_SetString(get_locale_state(module)->Error,
                             "unsupported locale setting");
             return NULL;
         }
         result_object = PyUnicode_DecodeLocale(result, NULL);
+#ifdef _Py_LEGACY_WINDOWS
+        PyMem_Free(normalized);
+#endif
         if (!result_object)
             return NULL;
     } else {
@@ -227,12 +317,15 @@ is_all_ascii(const char *str)
 static int
 locale_decode_monetary(PyObject *dict, struct lconv *lc)
 {
-#ifndef MS_WINDOWS
+#if !defined(MS_WINDOWS) || defined(_Py_LEGACY_WINDOWS)
     int change_locale;
     change_locale = (!locale_is_ascii(lc->int_curr_symbol)
                      || !locale_is_ascii(lc->currency_symbol)
                      || !locale_is_ascii(lc->mon_decimal_point)
                      || !locale_is_ascii(lc->mon_thousands_sep));
+#ifdef _Py_LEGACY_WINDOWS
+    change_locale |= !is_all_ascii(lc->positive_sign) || !is_all_ascii(lc->negative_sign);
+#endif
 
     /* Keep a copy of the LC_CTYPE locale */
     char *oldloc = NULL, *loc = NULL;
@@ -289,13 +382,17 @@ locale_decode_monetary(PyObject *dict, struct lconv *lc)
     RESULT_STRING(currency_symbol);
     RESULT_STRING(mon_decimal_point);
     RESULT_STRING(mon_thousands_sep);
+#ifdef _Py_LEGACY_WINDOWS
+    RESULT_STRING(positive_sign);
+    RESULT_STRING(negative_sign);
+#endif
 #undef RESULT_STRING
 #undef GET_LOCALE_STRING
 
     res = 0;
 
 done:
-#ifndef MS_WINDOWS
+#if !defined(MS_WINDOWS) || defined(_Py_LEGACY_WINDOWS)
     if (loc != NULL) {
         setlocale(LC_CTYPE, oldloc);
     }
@@ -365,8 +462,10 @@ _locale_localeconv_impl(PyObject *module)
     x = copy_grouping(lc->mon_grouping);
     RESULT("mon_grouping", x);
 
+#ifndef _Py_LEGACY_WINDOWS
     RESULT_STRING(positive_sign);
     RESULT_STRING(negative_sign);
+#endif
     RESULT_INT(int_frac_digits);
     RESULT_INT(frac_digits);
     RESULT_INT(p_cs_precedes);
@@ -412,6 +511,7 @@ _locale_localeconv_impl(PyObject *module)
 #undef GET_LOCALE_STRING
 }
 
+
 #if defined(HAVE_WCSCOLL)
 
 /*[clinic input]
@@ -449,6 +549,7 @@ _locale_strcoll_impl(PyObject *module, PyObject *os1, PyObject *os2)
 #endif
 
 #ifdef HAVE_WCSXFRM
+
 
 /*[clinic input]
 _locale.strxfrm

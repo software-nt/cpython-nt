@@ -142,6 +142,9 @@ typedef struct {
     OVERLAPPED overlapped;
     /* For convenience, we store the file handle too */
     HANDLE handle;
+#ifdef _Py_LEGACY_WINDOWS
+    DWORD issuing_thread;
+#endif
     /* Whether there's I/O in flight */
     int pending;
     /* Whether I/O completed successfully */
@@ -153,6 +156,31 @@ typedef struct {
 } OverlappedObject;
 
 #define OverlappedObject_CAST(op)   ((OverlappedObject *)(op))
+
+static BOOL
+cancel_overlapped(OverlappedObject *self)
+{
+#ifdef _Py_LEGACY_WINDOWS
+    HMODULE kernel = GetModuleHandleA("kernel32.dll");
+    typedef BOOL (WINAPI *CancelEx)(HANDLE, LPOVERLAPPED);
+    CancelEx cancel_ex = (CancelEx)GetProcAddress(kernel, "CancelIoEx");
+    if (cancel_ex != NULL) {
+        return cancel_ex(self->handle, &self->overlapped);
+    }
+    /* CancelIo can cancel I/O issued by the calling thread only. */
+    if (GetCurrentThreadId() == self->issuing_thread) {
+        typedef BOOL (WINAPI *Cancel)(HANDLE);
+        Cancel cancel = (Cancel)GetProcAddress(kernel, "CancelIo");
+        if (cancel != NULL) {
+            return cancel(self->handle);
+        }
+    }
+    SetLastError(ERROR_NOT_SUPPORTED);
+    return FALSE;
+#else
+    return CancelIoEx(self->handle, &self->overlapped);
+#endif
+}
 
 /*
 Note: tp_clear (overlapped_clear) is not implemented because it
@@ -178,7 +206,7 @@ overlapped_dealloc(PyObject *op)
 
     PyObject_GC_UnTrack(self);
     if (self->pending) {
-        if (CancelIoEx(self->handle, &self->overlapped) &&
+        if (cancel_overlapped(self) &&
             GetOverlappedResult(self->handle, &self->overlapped, &bytes, TRUE))
         {
             /* The operation is no longer pending -- nothing to do. */
@@ -344,7 +372,7 @@ _winapi_Overlapped_cancel_impl(OverlappedObject *self)
 
     if (self->pending) {
         Py_BEGIN_ALLOW_THREADS
-        res = CancelIoEx(self->handle, &self->overlapped);
+        res = cancel_overlapped(self);
         Py_END_ALLOW_THREADS
     }
 
@@ -395,6 +423,9 @@ new_overlapped(PyObject *module, HANDLE handle)
         return NULL;
 
     self->handle = handle;
+#ifdef _Py_LEGACY_WINDOWS
+    self->issuing_thread = GetCurrentThreadId();
+#endif
     self->read_buffer = NULL;
     self->pending = 0;
     self->completed = 0;
@@ -623,7 +654,9 @@ _winapi_CreateJunction_impl(PyObject *module, LPCWSTR src_path,
     _Py_PREPARSE_DATA_BUFFER rdb = NULL;
 
     /* Junction point creation */
-    HANDLE junction = NULL;
+    HANDLE junction = INVALID_HANDLE_VALUE;
+    BOOL directory_created = FALSE;
+    BOOL junction_created = FALSE;
     DWORD ret = 0;
 
     if (src_path == NULL || dst_path == NULL)
@@ -635,6 +668,12 @@ _winapi_CreateJunction_impl(PyObject *module, LPCWSTR src_path,
     if (PySys_Audit("_winapi.CreateJunction", "uu", src_path, dst_path) < 0) {
         return NULL;
     }
+
+#ifdef _Py_LEGACY_WINDOWS
+    if (LOBYTE(LOWORD(GetVersion())) < 5) {
+        return PyErr_SetFromWindowsErr(ERROR_NOT_SUPPORTED);
+    }
+#endif
 
     /* Adjust privileges to allow rewriting directory entry as a
        junction point. */
@@ -690,8 +729,10 @@ _winapi_CreateJunction_impl(PyObject *module, LPCWSTR src_path,
         /* Two +1's for NUL terminators. */
         (prefix_len + print_len + 1 + print_len + 1) * sizeof(WCHAR);
     rdb = (_Py_PREPARSE_DATA_BUFFER)PyMem_RawCalloc(1, rdb_size);
-    if (rdb == NULL)
+    if (rdb == NULL) {
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
         goto cleanup;
+    }
 
     rdb->ReparseTag = IO_REPARSE_TAG_MOUNT_POINT;
     rdb->ReparseDataLength = rdb_size - _Py_REPARSE_DATA_BUFFER_HEADER_SIZE;
@@ -718,6 +759,7 @@ _winapi_CreateJunction_impl(PyObject *module, LPCWSTR src_path,
     /* Create a directory for the junction point. */
     if (!CreateDirectoryW(dst_path, NULL))
         goto cleanup;
+    directory_created = TRUE;
 
     junction = _Py_WinCreateFile(dst_path, GENERIC_READ | GENERIC_WRITE, 0, NULL,
         OPEN_EXISTING,
@@ -729,9 +771,10 @@ _winapi_CreateJunction_impl(PyObject *module, LPCWSTR src_path,
     if (!DeviceIoControl(junction, FSCTL_SET_REPARSE_POINT, rdb, rdb_size,
                          NULL, 0, &ret, NULL))
         goto cleanup;
+    junction_created = TRUE;
 
 cleanup:
-    ret = GetLastError();
+    ret = junction_created ? ERROR_SUCCESS : GetLastError();
 
     if (previousTpSize) {
         AdjustTokenPrivileges(token, FALSE, &previousTp.base, previousTpSize,
@@ -740,12 +783,15 @@ cleanup:
 
     if (token != NULL)
         CloseHandle(token);
-    if (junction != NULL)
+    if (junction != INVALID_HANDLE_VALUE)
         CloseHandle(junction);
+    if (directory_created && !junction_created)
+        RemoveDirectoryW(dst_path);
     PyMem_RawFree(rdb);
 
-    if (ret != 0)
-        return PyErr_SetFromWindowsErr(ret);
+    if (!junction_created) {
+        return PyErr_SetFromWindowsErr(ret ? ret : ERROR_GEN_FAILURE);
+    }
 
     Py_RETURN_NONE;
 }
@@ -811,10 +857,15 @@ _winapi_CreateNamedPipe_impl(PyObject *module, LPCWSTR name, DWORD open_mode,
     }
 
     Py_BEGIN_ALLOW_THREADS
-    handle = CreateNamedPipeW(name, open_mode, pipe_mode,
-                              max_instances, out_buffer_size,
-                              in_buffer_size, default_timeout,
-                              security_attributes);
+#ifdef _Py_LEGACY_WINDOWS
+    extern HANDLE legacy_create_named_pipe(LPCWSTR, DWORD, DWORD, DWORD, DWORD,
+                                           DWORD, DWORD, LPSECURITY_ATTRIBUTES);
+    handle = legacy_create_named_pipe(
+#else
+    handle = CreateNamedPipeW(
+#endif
+        name, open_mode, pipe_mode, max_instances, out_buffer_size,
+        in_buffer_size, default_timeout, security_attributes);
     Py_END_ALLOW_THREADS
 
     if (handle == INVALID_HANDLE_VALUE)
@@ -1213,6 +1264,7 @@ cleanup:
 }
 
 #ifdef MS_WINDOWS_DESKTOP
+
 typedef struct {
     LPPROC_THREAD_ATTRIBUTE_LIST attribute_list;
     LPHANDLE handle_list;
@@ -1232,7 +1284,8 @@ freeattributelist(AttributeList *attribute_list)
 }
 
 static int
-getattributelist(PyObject *obj, const char *name, AttributeList *attribute_list)
+getattributelist(PyObject *obj, const char *name, AttributeList *attribute_list,
+                 BOOL extended)
 {
     int ret = 0;
     DWORD err;
@@ -1262,6 +1315,15 @@ getattributelist(PyObject *obj, const char *name, AttributeList *attribute_list)
     attribute_list->handle_list = gethandlelist(value, "handle_list", &handle_list_size);
     if (attribute_list->handle_list == NULL && PyErr_Occurred()) {
         ret = -1;
+        goto cleanup;
+    }
+
+    if (!extended) {
+        if (attribute_list->handle_list != NULL) {
+            PyErr_SetString(PyExc_NotImplementedError,
+                            "selective handle inheritance is unavailable on this Windows version");
+            ret = -1;
+        }
         goto cleanup;
     }
 
@@ -1363,6 +1425,7 @@ _winapi_CreateProcess_impl(PyObject *module, const wchar_t *application_name,
 #else
     PyObject *ret = NULL;
     BOOL result;
+    BOOL extended = TRUE;
     PROCESS_INFORMATION pi;
     STARTUPINFOEXW si;
     wchar_t *wenvironment = NULL;
@@ -1375,7 +1438,16 @@ _winapi_CreateProcess_impl(PyObject *module, const wchar_t *application_name,
     }
 
     ZeroMemory(&si, sizeof(si));
-    si.StartupInfo.cb = sizeof(si);
+#ifdef _Py_LEGACY_WINDOWS
+    extended = GetProcAddress(GetModuleHandleA("kernel32.dll"),
+                             "InitializeProcThreadAttributeList") != NULL;
+    if (!extended && (creation_flags & EXTENDED_STARTUPINFO_PRESENT)) {
+        PyErr_SetString(PyExc_NotImplementedError,
+                        "extended startup info is unavailable on this Windows version");
+        goto cleanup;
+    }
+#endif
+    si.StartupInfo.cb = extended ? sizeof(si) : sizeof(si.StartupInfo);
 
     /* note: we only support a small subset of all SI attributes */
     si.StartupInfo.dwFlags = getulong(startup_info, "dwFlags");
@@ -1393,8 +1465,9 @@ _winapi_CreateProcess_impl(PyObject *module, const wchar_t *application_name,
         }
     }
 
-    if (getattributelist(startup_info, "lpAttributeList", &attribute_list) < 0)
+    if (getattributelist(startup_info, "lpAttributeList", &attribute_list, extended) < 0) {
         goto cleanup;
+    }
 
     si.lpAttributeList = attribute_list.attribute_list;
     if (PyUnicode_Check(command_line)) {
@@ -1411,18 +1484,22 @@ _winapi_CreateProcess_impl(PyObject *module, const wchar_t *application_name,
     }
 
 
+    if (extended) {
+        creation_flags |= EXTENDED_STARTUPINFO_PRESENT;
+    }
     Py_BEGIN_ALLOW_THREADS
-    result = CreateProcessW(application_name,
-                           command_line_copy,
-                           NULL,
-                           NULL,
-                           inherit_handles,
-                           creation_flags | EXTENDED_STARTUPINFO_PRESENT |
-                           CREATE_UNICODE_ENVIRONMENT,
-                           wenvironment,
-                           current_directory,
-                           (LPSTARTUPINFOW)&si,
-                           &pi);
+    {
+        result = CreateProcessW(application_name,
+                               command_line_copy,
+                               NULL,
+                               NULL,
+                               inherit_handles,
+                               creation_flags | CREATE_UNICODE_ENVIRONMENT,
+                               wenvironment,
+                               current_directory,
+                               &si.StartupInfo,
+                               &pi);
+    }
     Py_END_ALLOW_THREADS
 
     if (!result) {
@@ -2333,6 +2410,7 @@ _batched_WaitForMultipleObjects_thread(LPVOID param)
     return 0;
 }
 
+
 /*[clinic input]
 _winapi.BatchedWaitForMultipleObjects
 
@@ -2385,6 +2463,7 @@ _winapi_BatchedWaitForMultipleObjects_impl(PyObject *module,
     if (nhandles == 0) {
         return wait_all ? Py_NewRef(Py_None) : PyList_New(0);
     }
+
 
     /* If this is the main thread then make the wait interruptible
        by Ctrl-C. When waiting for *all* handles, it is only checked
@@ -2959,6 +3038,8 @@ _winapi_GetConsoleScreenBufferInfo_impl(PyObject *module, HANDLE handle)
                          info.dwMaximumWindowSize.X,
                          info.dwMaximumWindowSize.Y);
 }
+
+
 
 
 /*[clinic input]

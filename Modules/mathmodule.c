@@ -71,6 +71,11 @@ raised for division by zero and mod by zero.
 #include "_math.h"
 #include <stdbool.h>
 
+#ifdef _Py_LEGACY_WINDOWS
+extern double _Py_LegacyFma(double, double, double);
+#define fma _Py_LegacyFma
+#endif
+
 #include "clinic/mathmodule.c.h"
 
 /*[clinic input]
@@ -525,6 +530,57 @@ lanczos_sum(double x)
 }
 
 
+#ifdef _Py_LEGACY_WINDOWS
+/* The old CRT's exp and pow lose precision at the magnitudes used by
+   the Lanczos formula. Use MinGW's extended-precision implementations
+   for those two operations, then return to the caller's x87 mode. */
+static unsigned short
+gamma_extended_precision(void)
+{
+    unsigned short saved;
+    __asm__ __volatile__("fnstcw %0" : "=m"(saved));
+    unsigned short extended = saved | 0x0300;
+    __asm__ __volatile__("fldcw %0" : : "m"(extended) : "memory");
+    return saved;
+}
+
+static double
+gamma_exp(double x)
+{
+    unsigned short saved = gamma_extended_precision();
+    volatile double result = (double)expl(x);
+    __asm__ __volatile__("fldcw %0" : : "m"(saved) : "memory");
+    return result;
+}
+
+static double
+gamma_pow(double x, double y)
+{
+    unsigned short saved = gamma_extended_precision();
+    volatile double result = (double)powl(x, y);
+    __asm__ __volatile__("fldcw %0" : : "m"(saved) : "memory");
+    return result;
+}
+#else
+#  define gamma_exp exp
+#  define gamma_pow pow
+#endif
+
+static double
+gamma_result(double x)
+{
+#ifdef _Py_LEGACY_WINDOWS
+    /* x87 can hold a finite result outside the binary64 range in a
+       register. Round to binary64 before checking for overflow. */
+    volatile double rounded = x;
+    x = rounded;
+#endif
+    if (isinf(x)) {
+        errno = ERANGE;
+    }
+    return x;
+}
+
 static double
 m_tgamma(double x)
 {
@@ -558,10 +614,7 @@ m_tgamma(double x)
 
     /* tiny arguments:  tgamma(x) ~ 1/x for x near 0 */
     if (absx < 1e-20) {
-        r = 1.0/x;
-        if (isinf(r))
-            errno = ERANGE;
-        return r;
+        return gamma_result(1.0/x);
     }
 
     /* large arguments: assuming IEEE 754 doubles, tgamma(x) overflows for
@@ -593,32 +646,30 @@ m_tgamma(double x)
     }
     z = z * lanczos_g / y;
     if (x < 0.0) {
-        r = -pi / m_sinpi(absx) / absx * exp(y) / lanczos_sum(absx);
+        r = -pi / m_sinpi(absx) / absx * gamma_exp(y) / lanczos_sum(absx);
         r -= z * r;
         if (absx < 140.0) {
-            r /= pow(y, absx - 0.5);
+            r /= gamma_pow(y, absx - 0.5);
         }
         else {
-            sqrtpow = pow(y, absx / 2.0 - 0.25);
+            sqrtpow = gamma_pow(y, absx / 2.0 - 0.25);
             r /= sqrtpow;
             r /= sqrtpow;
         }
     }
     else {
-        r = lanczos_sum(absx) / exp(y);
+        r = lanczos_sum(absx) / gamma_exp(y);
         r += z * r;
         if (absx < 140.0) {
-            r *= pow(y, absx - 0.5);
+            r *= gamma_pow(y, absx - 0.5);
         }
         else {
-            sqrtpow = pow(y, absx / 2.0 - 0.25);
+            sqrtpow = gamma_pow(y, absx / 2.0 - 0.25);
             r *= sqrtpow;
             r *= sqrtpow;
         }
     }
-    if (isinf(r))
-        errno = ERANGE;
-    return r;
+    return gamma_result(r);
 }
 
 /*
@@ -665,9 +716,7 @@ m_lgamma(double x)
     if (x < 0.0)
         /* Use reflection formula to get value for negative x. */
         r = logpi - log(fabs(m_sinpi(absx))) - log(absx) - r;
-    if (isinf(r))
-        errno = ERANGE;
-    return r;
+    return gamma_result(r);
 }
 
 /* IEEE 754-style remainder operation: x - n*y where n*y is the nearest
@@ -1125,7 +1174,22 @@ FUNC1D(acos, acos, 0,
       "Return the arc cosine (measured in radians) of x.\n\n"
       "The result is between 0 and pi.",
       "expected a number in range from -1 up to 1, got %s")
-FUNC1D(acosh, acosh, 0,
+#ifdef _Py_LEGACY_WINDOWS
+static double
+m_acosh(double x)
+{
+    if (1.0 <= x && x <= 2.0) {
+        /* Keep the difference from 1 separate through the logarithm. */
+        double t = x - 1.0;
+        return m_log1p(t + sqrt(t * (x + 1.0)));
+    }
+    return acosh(x);
+}
+#else
+#  define m_acosh acosh
+#endif
+
+FUNC1D(acosh, m_acosh, 0,
       "acosh($module, x, /)\n--\n\n"
       "Return the inverse hyperbolic cosine of x.",
       "expected argument value not less than 1, got %s")
@@ -1232,7 +1296,22 @@ FUNC1D(cospi, m_cospi, 0,
 FUNC1A(erf, erf,
        "erf($module, x, /)\n--\n\n"
        "Error function at x.")
-FUNC1A(erfc, erfc,
+#ifdef _Py_LEGACY_WINDOWS
+static double
+m_erfc(double x)
+{
+    double r = erfc(x);
+    if (r == 2.0 && errno == ERANGE) {
+        /* The exponential in the tail underflows, leaving 2 as the result. */
+        errno = 0;
+    }
+    return r;
+}
+#else
+#  define m_erfc erfc
+#endif
+
+FUNC1A(erfc, m_erfc,
        "erfc($module, x, /)\n--\n\n"
        "Complementary error function at x.")
 FUNC1(exp, exp, 1,
@@ -1371,7 +1450,7 @@ FUNC1D(sqrt, sqrt, 0,
       "sqrt($module, x, /)\n--\n\n"
       "Return the square root of x.",
       "expected a nonnegative input, got %s")
-FUNC1D(tan, tan, 0,
+FUNC1D(tan, m_tan, 0,
       "tan($module, x, /)\n--\n\n"
       "Return the tangent of x (measured in radians).",
       "expected a finite input, got %s")
@@ -2712,7 +2791,13 @@ static PyObject *
 math_isnormal_impl(PyObject *module, double x)
 /*[clinic end generated code: output=c7b302b5b89c3541 input=fdaa00c58aa7bc17]*/
 {
+#ifdef _Py_LEGACY_WINDOWS
+    // An x87 extended value can classify as normal when its double is subnormal.
+    double magnitude = fabs(x);
+    return PyBool_FromLong(magnitude >= DBL_MIN && magnitude <= DBL_MAX);
+#else
     return PyBool_FromLong(isnormal(x));
+#endif
 }
 
 
@@ -2729,7 +2814,10 @@ static PyObject *
 math_issubnormal_impl(PyObject *module, double x)
 /*[clinic end generated code: output=4e76ac98ddcae761 input=9a20aba7107d0d95]*/
 {
-#if !defined(_MSC_VER) && defined(_Py_STDC_VERSION) && _Py_STDC_VERSION >= 202311L
+#if defined(_Py_LEGACY_WINDOWS)
+    double magnitude = fabs(x);
+    return PyBool_FromLong(magnitude > 0.0 && magnitude < DBL_MIN);
+#elif !defined(_MSC_VER) && defined(_Py_STDC_VERSION) && _Py_STDC_VERSION >= 202311L
     return PyBool_FromLong(issubnormal(x));
 #else
     return PyBool_FromLong(isfinite(x) && x && !isnormal(x));

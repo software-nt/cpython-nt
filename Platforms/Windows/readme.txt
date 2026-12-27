@@ -10,6 +10,9 @@ Quick Start Guide
 3.  (Optional, but recommended) Run the test suite with "rt.bat -q".
 
 
+For the opt-in Windows NT 4, NT 5, and NT 6 cross-build, see
+../../PCbuild/legacy-nt/README.md.
+
 Building Python using Microsoft Visual C++
 ------------------------------------------
 
