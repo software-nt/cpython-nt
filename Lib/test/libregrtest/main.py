@@ -464,7 +464,7 @@ class Regrtest:
     def _run_tests_mp(self, runtests: RunTests, num_workers: int) -> None:
         from .run_workers import RunWorkers
         RunWorkers(num_workers, runtests, self.logger, self.results,
-                   self.reporter).run()
+                   self.reporter, tmp_dir=self.tmp_dir).run()
 
     def finalize_tests(self, coverage: trace.CoverageResults | None) -> None:
         if self.next_single_filename:
@@ -626,10 +626,6 @@ class Regrtest:
             # to create or change the CWD, the original CWD will be used.
             # The original CWD is available from os_helper.SAVEDCWD.
             with os_helper.temp_cwd(work_dir, quiet=True):
-                # When using multiprocessing, worker processes will use
-                # work_dir as their parent temporary directory. So when the
-                # main process exit, it removes also subdirectories of worker
-                # processes.
                 return self._run_tests(selected, tests)
 
     def _add_cross_compile_opts(self, regrtest_opts):

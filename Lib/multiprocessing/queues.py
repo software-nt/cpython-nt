@@ -371,6 +371,9 @@ class SimpleQueue(object):
             self._wlock = None
         else:
             self._wlock = ctx.Lock()
+        # Named-pipe messages are atomic across processes, but threads
+        # sharing one PipeConnection cannot send concurrently.
+        self._sendlock = self._wlock or threading.Lock()
 
     def close(self):
         self._reader.close()
@@ -385,6 +388,7 @@ class SimpleQueue(object):
 
     def __setstate__(self, state):
         (self._reader, self._writer, self._rlock, self._wlock) = state
+        self._sendlock = self._wlock or threading.Lock()
         self._poll = self._reader.poll
 
     def get(self):
@@ -396,11 +400,7 @@ class SimpleQueue(object):
     def put(self, obj):
         # serialize the data before acquiring the lock
         obj = _ForkingPickler.dumps(obj)
-        if self._wlock is None:
-            # writes to a message oriented win32 pipe are atomic
+        with self._sendlock:
             self._writer.send_bytes(obj)
-        else:
-            with self._wlock:
-                self._writer.send_bytes(obj)
 
     __class_getitem__ = classmethod(types.GenericAlias)

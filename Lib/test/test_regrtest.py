@@ -7,6 +7,7 @@ Note: test_regrtest cannot be run twice in parallel.
 import _colorize
 import contextlib
 import dataclasses
+import errno
 import glob
 import io
 import locale
@@ -30,7 +31,7 @@ from xml.etree import ElementTree
 from test.libregrtest.findtests import collect_cases
 from test.libregrtest.filter import set_match_tests
 from test.libregrtest.parallel_case import ParallelTestCase
-from test.libregrtest.run_workers import MultiprocessIterator
+from test.libregrtest.run_workers import MultiprocessIterator, WorkerThread
 from test import support
 from test.support import import_helper
 from test.support import os_helper
@@ -2236,6 +2237,25 @@ class ArgsTestCase(BaseTestCase):
         for name in names:
             self.assertFalse(os.path.exists(name), name)
 
+    @unittest.skipIf(support.is_wasi, 'WASI does not pass a worker tempdir')
+    def test_worker_cwd_uses_tempdir(self):
+        code = textwrap.dedent(f"""
+            import os
+            import tempfile
+            import unittest
+
+            class WorkingDirectoryTests(unittest.TestCase):
+                def test_cwd(self):
+                    cwd = os.path.normcase(os.path.realpath(os.getcwd()))
+                    tmp = os.path.normcase(os.path.realpath(tempfile.gettempdir()))
+                    root = os.path.normcase(os.path.realpath({self.tmptestdir!r}))
+                    self.assertEqual(os.path.commonpath((tmp, root)), root)
+                    self.assertEqual(os.path.dirname(cwd), root)
+        """)
+        testname = self.create_test(code=code)
+        output = self.run_tests("-j1", "--tempdir", self.tmptestdir, testname)
+        self.check_executed_tests(output, [testname], parallel=True, stats=1)
+
     @unittest.skipIf(support.is_wasi,
                      'checking temp files is not implemented on WASI')
     def test_leak_tmp_file(self):
@@ -2263,6 +2283,23 @@ class ArgsTestCase(BaseTestCase):
             self.assertIn(f"Warning -- {testname} leaked temporary "
                           f"files (1): mytmpfile",
                           output)
+
+    @unittest.skipUnless(support.MS_WINDOWS, 'Windows sharing violation')
+    def test_worker_timeout_with_open_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            worker = unittest.mock.Mock()
+            worker._run_process.return_value = None
+            sharing_violation = PermissionError(
+                errno.EACCES, 'Sharing violation', directory, 32)
+            patch = unittest.mock.patch.object
+            stderr = io.StringIO()
+            with (patch(tempfile, 'mkdtemp', return_value=directory),
+                  patch(os_helper, 'rmtree', side_effect=sharing_violation),
+                  patch(support.print_warning, 'orig_stderr', stderr)):
+                status, files = WorkerThread.run_tmp_files(worker, None, 0, None)
+            self.assertIsNone(status)
+            self.assertEqual(files, [os.path.abspath(directory)])
+            self.assertIn('Cannot remove worker directory', stderr.getvalue())
 
     def test_worker_decode_error(self):
         # gh-109425: Use "backslashreplace" error handler to decode stdout.

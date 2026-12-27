@@ -13,8 +13,8 @@ extern "C" {
 
 
 /* A routine to check if a file descriptor can be select()-ed. */
-#ifdef _MSC_VER
-    /* On Windows, any socket fd can be select()-ed, no matter how high */
+#ifdef Py_SOCKET_FD_CAN_BE_GE_FD_SETSIZE
+    /* Winsock's FD_SETSIZE limits the number of sockets in a set. */
     #define _PyIsSelectable_fd(FD) (1)
 #else
     #define _PyIsSelectable_fd(FD) ((unsigned int)(FD) < (unsigned int)FD_SETSIZE)

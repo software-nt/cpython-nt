@@ -429,6 +429,10 @@ class EmbeddingTests(EmbeddingTestsMixin, unittest.TestCase):
         self.assertEqual(out, '')
         self.assertEqual(err, '')
 
+    @unittest.skipUnless(sys.maxsize == 2**31 - 1, "requires a 32-bit build")
+    def test_arena_alignment(self):
+        self.run_embedded_interpreter("test_arena_alignment")
+
     def test_initialize_pymain(self):
         """
         bpo-34008: Calling Py_Main() after Py_Initialize() must not fail.
@@ -821,7 +825,7 @@ class InitConfigTests(EmbeddingTestsMixin, unittest.TestCase):
         'write_bytecode': True,
         'verbose': 0,
         'quiet': False,
-        'remote_debug': True,
+        'remote_debug': GET_DEFAULT_CONFIG,
         'user_site_directory': True,
         'configure_c_stdio': False,
         'buffered_stdio': True,
@@ -1176,7 +1180,6 @@ class InitConfigTests(EmbeddingTestsMixin, unittest.TestCase):
             'write_bytecode': False,
             'verbose': 1,
             'quiet': True,
-            'remote_debug': True,
             'configure_c_stdio': True,
             'buffered_stdio': False,
             'user_site_directory': False,

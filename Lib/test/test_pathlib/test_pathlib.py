@@ -3468,6 +3468,10 @@ class PathTest(PurePathTest):
             # Relative path on current drive
             self.assertEqual(str(P(drive).absolute()), self.base)
             self.assertEqual(str(P(drive + 'foo').absolute()), os.path.join(self.base, 'foo'))
+            with mock.patch("os.path.abspath", return_value=self.base + '\\'):
+                self.assertEqual(str(P(drive).absolute()), self.base)
+                self.assertEqual(str(P(drive + 'foo').absolute()),
+                                 os.path.join(self.base, 'foo'))
 
         with os_helper.subst_drive(self.base) as other_drive:
             # Set the working directory on the substitute drive

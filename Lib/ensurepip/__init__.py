@@ -3,7 +3,7 @@ import subprocess
 import sys
 import sysconfig
 import tempfile
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from importlib import resources
 from pathlib import Path
 from shutil import copy2
@@ -39,16 +39,19 @@ def _find_wheel_pkg_dir_pip():
     return nullcontext(last_matching_dist_wheel)
 
 
+@contextmanager
 def _get_pip_whl_path_ctx():
     # Prefer pip from the wheel package directory, if present.
     if (alternative_pip_wheel_path := _find_wheel_pkg_dir_pip()) is not None:
-        return alternative_pip_wheel_path
+        with alternative_pip_wheel_path as wheel_path:
+            yield wheel_path
+        return
 
-    return resources.as_file(
-        resources.files('ensurepip')
-        / '_bundled'
-        / f'pip-{_PIP_VERSION}-py3-none-any.whl'
-    )
+    # Extracting a single resource can prepend a temporary prefix to its name.
+    # pip needs the original wheel filename to recognize the distribution.
+    bundled_wheels = resources.files('ensurepip') / '_bundled'
+    with resources.as_file(bundled_wheels) as directory:
+        yield directory / f'pip-{_PIP_VERSION}-py3-none-any.whl'
 
 
 def _get_pip_version():

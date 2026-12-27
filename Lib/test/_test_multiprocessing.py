@@ -7413,6 +7413,51 @@ class TestSimpleQueue(unittest.TestCase):
         # closing a queue twice should not fail
         queue.close()
 
+    @unittest.skipUnless(
+        sys.platform == 'win32',
+        'requires Windows named pipes',
+    )
+    def test_concurrent_put(self):
+        import _winapi
+
+        queue = multiprocessing.SimpleQueue()
+        self.addCleanup(queue.close)
+        payload = b'x' * (4 * multiprocessing.connection.BUFSIZE)
+        first_pending = threading.Event()
+        second_done = threading.Event()
+        wait = _winapi.WaitForMultipleObjects
+
+        def wait_for_write(*args):
+            first_pending.set()
+            return wait(*args)
+
+        def put_second():
+            try:
+                queue.put('second')
+            finally:
+                second_done.set()
+
+        first = threading.Thread(target=queue.put, args=(payload,), daemon=True)
+        second = threading.Thread(target=put_second, daemon=True)
+        with threading_helper.catch_threading_exception() as caught:
+            with unittest.mock.patch.object(
+                _winapi, 'WaitForMultipleObjects', wait_for_write
+            ):
+                first.start()
+                self.assertTrue(first_pending.wait(support.SHORT_TIMEOUT))
+                second.start()
+                try:
+                    # Keep the first write pending while the second put starts.
+                    second_done.wait(0.2)
+                    self.assertEqual(queue.get(), payload)
+                finally:
+                    threading_helper.join_thread(first)
+                    threading_helper.join_thread(second)
+            if caught.exc_value is not None:
+                raise caught.exc_value
+        self.assertTrue(queue._reader.poll(support.SHORT_TIMEOUT))
+        self.assertEqual(queue.get(), 'second')
+
     # Test specific to CPython since it tests private attributes
     @test.support.cpython_only
     def test_closed(self):

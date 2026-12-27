@@ -73,16 +73,18 @@ struct _arena {
 static block *
 block_new(size_t size)
 {
-    /* Allocate header and block as one unit.
-       ab_mem points just past header. */
-    block *b = (block *)PyMem_Malloc(sizeof(block) + size);
+    /* Reserve room to align the payload without reducing its capacity. */
+    const size_t overhead = sizeof(block) + ALIGNMENT - 1;
+    if (size > PY_SSIZE_T_MAX - overhead) {
+        return NULL;
+    }
+    block *b = (block *)PyMem_Malloc(overhead + size);
     if (!b)
         return NULL;
     b->ab_size = size;
-    b->ab_mem = (void *)(b + 1);
+    b->ab_mem = _Py_ALIGN_UP(b + 1, ALIGNMENT);
     b->ab_next = NULL;
-    b->ab_offset = (char *)_Py_ALIGN_UP(b->ab_mem, ALIGNMENT) -
-            (char *)(b->ab_mem);
+    b->ab_offset = 0;
     return b;
 }
 
