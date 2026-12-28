@@ -1033,14 +1033,15 @@ class PydocDocTest(unittest.TestCase):
 
     @requires_docstrings
     def test_synopsis_sourceless(self):
-        os = import_helper.import_fresh_module('os')
-        expected = os.__doc__.splitlines()[0]
-        filename = os.__spec__.cached
-        if not filename:
-            raise unittest.SkipTest('requires .pyc files')
-        synopsis = pydoc.synopsis(filename)
+        with os_helper.temp_dir() as test_dir:
+            src = os.path.join(test_dir, 'foomod42.py')
+            with open(src, 'w', encoding='utf-8') as f:
+                f.write('"""Synopsis of a sourceless module.\n\nMore text.\n"""\n')
+            filename = py_compile.compile(src, src + 'c', doraise=True, optimize=0)
+            os.unlink(src)
+            synopsis = pydoc.synopsis(filename)
 
-        self.assertEqual(synopsis, expected)
+        self.assertEqual(synopsis, 'Synopsis of a sourceless module.')
 
     def test_synopsis_sourceless_empty_doc(self):
         with os_helper.temp_cwd() as test_dir:

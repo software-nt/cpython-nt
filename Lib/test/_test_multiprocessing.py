@@ -6221,6 +6221,7 @@ class TestWait(unittest.TestCase):
         readers = []
         procs = []
         messages = []
+        exited = {}
 
         for i in range(4):
             r, w = multiprocessing.Pipe(duplex=False)
@@ -6231,9 +6232,28 @@ class TestWait(unittest.TestCase):
             readers.append(r)
             procs.append(p)
             self.addCleanup(p.join)
+            self.addCleanup(r.close)
+            if os_helper.is_win9x:
+                # PeekNamedPipe doesn't report EOF on an empty anonymous pipe.
+                # When the sole writer exits it is safe to read until EOF.
+                exited[p.sentinel] = r
 
         while readers:
-            for r in wait(readers):
+            ready = wait([*readers, *exited], support.LONG_TIMEOUT)
+            self.assertTrue(ready, 'timed out waiting for pipe data or EOF')
+            for r in ready:
+                if r in exited:
+                    r = exited.pop(r)
+                    if r not in readers:
+                        continue
+                    with r:
+                        while True:
+                            try:
+                                messages.append(r.recv())
+                            except EOFError:
+                                break
+                    readers.remove(r)
+                    continue
                 try:
                     msg = r.recv()
                 except EOFError:
@@ -6890,6 +6910,11 @@ class TestStartMethod(unittest.TestCase):
             # the user-defined TMPDIR is not acceptable) by hardcoding the
             # temporary directory for this specific test.
             tempfile.tempdir = os.environ["TMPDIR"]
+            # A long TMPDIR also makes multiprocessing probe the system-wide
+            # directories directly, bypassing tempfile.tempdir.
+            def no_system_tempdir(*args):
+                raise FileNotFoundError("no usable system-wide temporary directory")
+            tempfile._get_default_tempdir = no_system_tempdir
 
             # Imported after patching 'tempfile' so that the default start
             # method is deduced according to the permissions of TMPDIR.
@@ -7414,7 +7439,7 @@ class TestSimpleQueue(unittest.TestCase):
         queue.close()
 
     @unittest.skipUnless(
-        sys.platform == 'win32',
+        sys.platform == 'win32' and not multiprocessing.connection._win9x,
         'requires Windows named pipes',
     )
     def test_concurrent_put(self):
@@ -8207,6 +8232,9 @@ class MiscTestCase(unittest.TestCase):
         #
         # gh-89240: Check that large pools are always okay
         #
+        if WIN32 and sys.getwindowsversion()[:2] < (5, 1):
+            support.requires('cpu', 'starting 200 workers requires more system '
+                                    'resources than some legacy Windows hosts provide')
         testfn = os_helper.TESTFN
         self.addCleanup(os_helper.unlink, testfn)
         with open(testfn, 'w', encoding='utf-8') as f:

@@ -1,4 +1,5 @@
 import os
+import sys
 import time
 from typing import Callable
 
@@ -7,7 +8,8 @@ from .results import TestResults
 from .runtests import RunTests
 from .utils import print_warning
 
-if MS_WINDOWS:
+WINDOWS_LOAD_TRACKER = MS_WINDOWS and sys.getwindowsversion().major >= 6
+if WINDOWS_LOAD_TRACKER:
     from .win_utils import WindowsLoadTracker
 
 
@@ -85,7 +87,7 @@ class Logger:
             self.test_count_width = len(self.test_count_text) - 1
 
     def start_load_tracker(self) -> None:
-        if not MS_WINDOWS:
+        if not WINDOWS_LOAD_TRACKER:
             return
 
         try:

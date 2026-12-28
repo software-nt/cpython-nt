@@ -1419,6 +1419,7 @@ class TextIOWrapperTest:
         del MyTextIO
 
     @unittest.skipUnless(hasattr(os, "pipe"), "requires os.pipe()")
+    @unittest.skipIf(os_helper.is_win9x, "Win9x anonymous pipes are blocking")
     def test_read_non_blocking(self):
         import os
         r, w = os.pipe()

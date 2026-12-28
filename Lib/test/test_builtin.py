@@ -35,7 +35,7 @@ from test.support import cpython_only, swap_attr
 from test.support import async_yield, run_yielding_async_fn
 from test.support import warnings_helper
 from test.support.import_helper import import_module
-from test.support.os_helper import (EnvironmentVarGuard, TESTFN, unlink)
+from test.support.os_helper import (EnvironmentVarGuard, TESTFN, is_win9x, unlink)
 from test.support.script_helper import assert_python_ok
 from test.support.testcase import ComplexesAreIdenticalMixin
 from test.support.warnings_helper import check_warnings
@@ -1809,9 +1809,49 @@ class BuiltinTest(ComplexesAreIdenticalMixin, unittest.TestCase):
 
     @support.requires_subprocess()
     def test_open_non_inheritable(self):
-        fileobj = open(__file__, encoding="utf-8")
-        with fileobj:
-            self.assertFalse(os.get_inheritable(fileobj.fileno()))
+        if not is_win9x:
+            with open(__file__, encoding="utf-8") as fileobj:
+                self.assertFalse(os.get_inheritable(fileobj.fileno()))
+            return
+
+        # Win9x cannot query the flag. Check what a child actually inherits.
+        import _winapi
+        import msvcrt
+        import subprocess
+
+        self.addCleanup(unlink, TESTFN)
+        payload = b"file inheritance test"
+        with open(TESTFN, "wb") as fileobj:
+            fileobj.write(payload)
+
+        code = dedent(f"""\
+            import _winapi
+            import sys
+
+            def read_disk_handle(arg):
+                handle = int(arg)
+                try:
+                    if _winapi.GetFileType(handle) == _winapi.FILE_TYPE_DISK:
+                        return _winapi.ReadFile(handle, {len(payload)})[0]
+                except OSError as exc:
+                    if exc.winerror != 6:  # ERROR_INVALID_HANDLE
+                        raise
+
+            assert read_disk_handle(sys.argv[1]) != {payload!r}
+            assert read_disk_handle(sys.argv[2]) == {payload!r}
+            """)
+        with open(TESTFN, encoding="ascii") as fileobj:
+            handle = msvcrt.get_osfhandle(fileobj.fileno())
+            process = _winapi.GetCurrentProcess()
+            inherited = _winapi.DuplicateHandle(
+                process, handle, process, 0, True, _winapi.DUPLICATE_SAME_ACCESS)
+            try:
+                result = subprocess.run(
+                    [sys.executable, "-I", "-c", code, str(handle), str(inherited)],
+                    close_fds=False, capture_output=True, timeout=support.SHORT_TIMEOUT)
+                self.assertEqual(result.returncode, 0, result.stderr)
+            finally:
+                _winapi.CloseHandle(inherited)
 
     def test_ord(self):
         self.assertEqual(ord(' '), 32)

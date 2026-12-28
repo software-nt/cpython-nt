@@ -100,9 +100,13 @@ class WindowsConsoleIOTests(unittest.TestCase):
 
         # bpo-45354: Windows 11 changed MS-DOS device name handling
         if sys.getwindowsversion()[:3] < (10, 0, 22000):
-            f = open('C:/con', 'rb', buffering=0)
-            self.assertIsInstance(f, ConIO)
-            f.close()
+            with open('C:/con', 'rb', buffering=0) as f:
+                self.assertIsInstance(f, ConIO)
+
+        if os_helper.is_win9x:
+            for path, mode in (('C:/conin$', 'rb'), ('C:/conout$', 'wb')):
+                with self.subTest(path=path), open(path, mode, buffering=0) as f:
+                    self.assertIsInstance(f, ConIO)
 
     def test_subclass_repr(self):
         class TestSubclass(ConIO):
@@ -132,8 +136,10 @@ class WindowsConsoleIOTests(unittest.TestCase):
         conout_path = os.path.join(temp_path, 'CONOUT$')
 
         with open(conout_path, 'wb', buffering=0) as f:
-            # bpo-45354: Windows 11 changed MS-DOS device name handling
-            if (6, 1) < sys.getwindowsversion()[:3] < (10, 0, 22000):
+            # Win9x also resolves this path to the console device.
+            # bpo-45354: Windows 11 changed MS-DOS device name handling.
+            if (os_helper.is_win9x or
+                    (6, 1) < sys.getwindowsversion()[:3] < (10, 0, 22000)):
                 self.assertIsInstance(f, ConIO)
             else:
                 self.assertNotIsInstance(f, ConIO)

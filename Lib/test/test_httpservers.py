@@ -37,7 +37,7 @@ from test.support import (
     is_apple, import_helper, os_helper, threading_helper
 )
 from test.support.script_helper import kill_python, spawn_python
-from test.support.socket_helper import find_unused_port
+from test.support.socket_helper import IPV6_ENABLED, find_unused_port
 
 try:
     import ssl
@@ -106,14 +106,22 @@ class TestServerThread(threading.Thread):
         self.request_handler = request_handler
         # Create the server in the calling thread, so that a failure
         # is reported instead of hanging.
-        if tls:
-            certfile, keyfile, password = tls
-            self.server = create_https_server(
-                certfile, keyfile, password,
-                request_handler=request_handler,
-            )
-        else:
-            self.server = LocalHTTPServer(('localhost', 0), request_handler)
+        legacy_windows = (sys.platform == 'win32'
+                          and sys.getwindowsversion().major < 6)
+        address = ('127.0.0.1' if legacy_windows else 'localhost', 0)
+        # A reverse lookup during server_bind can block on DNS. The fixture
+        # already knows the name of its loopback server.
+        name_lookup = (mock.patch.object(socket, 'getfqdn', return_value='localhost')
+                       if legacy_windows else contextlib.nullcontext())
+        with name_lookup:
+            if tls:
+                certfile, keyfile, password = tls
+                self.server = create_https_server(
+                    certfile, keyfile, password, address=address,
+                    request_handler=request_handler,
+                )
+            else:
+                self.server = LocalHTTPServer(address, request_handler)
         test_object.HOST, test_object.PORT = self.server.socket.getsockname()[:2]
 
     def run(self):
@@ -1464,6 +1472,7 @@ class ScriptTestCase(unittest.TestCase):
         "127.0.0.1",
     )
 
+    @unittest.skipUnless(IPV6_ENABLED, 'IPv6 not available')
     @mock.patch('builtins.print')
     def test_server_test_ipv6(self, _):
         for bind in self.ipv6_addrs:

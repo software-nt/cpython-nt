@@ -1218,10 +1218,12 @@ class MiscIOTest:
                             pickle.dumps(f, protocol)
 
     @unittest.skipIf(support.is_emscripten, "Emscripten corrupts memory when writing to nonblocking fd")
+    @unittest.skipIf(os_helper.is_win9x, "Win9x anonymous pipes are blocking")
     def test_nonblock_pipe_write_bigbuf(self):
         self._test_nonblock_pipe_write(16*1024)
 
     @unittest.skipIf(support.is_emscripten, "Emscripten corrupts memory when writing to nonblocking fd")
+    @unittest.skipIf(os_helper.is_win9x, "Win9x anonymous pipes are blocking")
     def test_nonblock_pipe_write_smallbuf(self):
         self._test_nonblock_pipe_write(1024)
 

@@ -1001,6 +1001,8 @@ class ProgramsTestCase(BaseTestCase):
         self.run_tests(args)
 
     def run_batch(self, *args):
+        if sys.getwindowsversion().major < 5:
+            self.skipTest("requires Windows 2000 or later cmd.exe extensions")
         proc = self.run_command(args,
                                 # gh-133711: cmd.exe uses the OEM code page
                                 # to display the non-ASCII current directory
@@ -2712,10 +2714,14 @@ class ArgsTestCase(BaseTestCase):
 
     def test_xml(self):
         code = textwrap.dedent(r"""
+            import time
             import unittest
 
             class VerboseTests(unittest.TestCase):
                 def test_failed(self):
+                    # Make the elapsed time visible even with a coarse clock.
+                    resolution = time.get_clock_info("perf_counter").resolution
+                    time.sleep(max(0.001, 2 * resolution))
                     print("abc \x1b def")
                     self.fail()
         """)

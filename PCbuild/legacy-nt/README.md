@@ -202,7 +202,7 @@ The Tk check requires an interactive Windows desktop.
 NT/Win9x VFS selection and Zstandard worker capabilities. Build with
 `--test-modules` to include the native test extensions needed by these cases.
 Module-specific ctypes, SSL and Tcl/Tk regression tests accompany their
-implementations. Shared test-runner changes for older Windows are separate.
+implementations. Shared test-runner behavior on older Windows is described below.
 
 ## Venv and pip packaging
 
@@ -226,6 +226,41 @@ interpreters. The pip check creates a venv with pip, installs an offline
 test wheel, runs its console and GUI entry points, and uninstalls it.
 On the tested Windows 95 guest, bootstrap from an optical image stalled;
 the same package completed the check from the local disk.
+
+## Running the test suite
+
+Build with `--test-modules` to add the native C API, Argument Clinic,
+buffer, console, and extension-loading test modules and the
+`_testembed.exe` test executable. Universal builds also include `Lib/test`
+and keep test extensions beside the executable for embedding tests that
+override the DLL directory. The smoke test loads the `abi3` and
+`abi3t` sample extensions and exercises their C functions and types.
+Keep `pythonw.exe` beside `python.exe` in test installations. `test_venv`
+launches the windowed interpreter, and a missing `pythonw.exe` makes the
+venv redirector display a modal dialog.
+
+Run `python.exe -E -B -m unittest -v test.test_windows_universal` to check
+runtime API selection. It covers NT Unicode arguments and paths, modern
+long paths and networking, socket sharing, WMI, performance queries,
+SQLite VFS capabilities, and Zstandard workers. NT-only cases skip on
+Win9x, and newer API cases skip on old NT. Optional dependencies must be
+built to exercise their cases.
+
+From a writable local package, start with a sequential selection:
+
+```bat
+python.exe -E -B -m test --timeout=300 test_support test_script_helper test_windows_nt test_windows_universal
+```
+
+Run `python.exe -E -B -m test --timeout=300` for the full suite. Optional
+components and OS capabilities determine which tests can run. Keep the
+test selection, skip counts, OS version, architecture and dependency inputs
+with each result; selected checks do not qualify every intermediate Windows
+release. Resource-intensive checks remain opt-in through `-u`.
+
+Use a temporary test directory near the drive root when running
+`test_pathlib` on legacy Windows. Its deep directory fixtures can
+exceed `MAX_PATH` when the test runner starts under a long workspace path.
 
 ## Windows 9x limits
 
@@ -279,6 +314,9 @@ the same package completed the check from the local disk.
   anonymous pipe because `PeekNamedPipe` reports zero bytes in both states.
   On Windows 9x, `os.set_blocking()` cannot switch an anonymous pipe to
   nonblocking mode. Blocking reads still return EOF when all writers close.
+- The 200-worker multiprocessing stress test requires `-u cpu` on Windows 9x,
+  NT 4, and Windows 2000. Windows 2000 can reject new workers with a quota
+  error.
 - On old NT versions, pending overlapped I/O can be canceled only from the
   issuing thread. The legacy build uses `CancelIo` when `CancelIoEx` is absent.
 - Windows 9x process IDs can have the high bit set. `os.kill()` accepts
@@ -314,10 +352,15 @@ the same package completed the check from the local disk.
   expose handle inheritance queries or updates. `os.get_inheritable()` can
   raise Windows error 120 even for a non-inheritable file opened by `open()`.
   `os.dup2(..., inheritable=False)` raises the same error before replacing the
-  destination descriptor.
+  destination descriptor. The regression test helper counts CRT descriptors
+  directly on these systems.
 - On Windows 9x, `os.chmod()` can change the read-only attribute by path.
   Changes by file descriptor, including `os.fchmod()`, require handle-based
   attribute updates and raise Windows error 120 on these systems.
+- The OS tests inspect and change NTFS DACLs directly on NT 4 and Windows
+  2000, and use the native process handle count for the leak check.
+  Windows 9x skips these checks because it lacks persistent ACLs on its
+  local filesystems and does not expose a process handle count.
 - Legacy file copies use `CopyFileExW` on NT and `CopyFileA` on Win9x
   when `CopyFile2` is unavailable. Win9x paths must round-trip through the
   ANSI code page.
@@ -381,6 +424,10 @@ the same package completed the check from the local disk.
   inherit the console's own standard handles and use their separate code
   pages.
   The Win9x guests lack the `\\.\CON` alias and named pipe server support.
+- The compiler and AST recursion tests use 30,000 expression links on
+  Windows 95. The tested OSR2.1 guest stalls when compiling the standard
+  500,000-link input. At 30,000 links the tests can still check that Python
+  raises `RecursionError` on these expressions.
 - The fallback for `msvcrt` wide console I/O uses UTF-16 console records on
   NT and the active console code pages on Win9x. On Win9x, `putwch()`
   raises `OSError` for characters the output code page cannot represent.

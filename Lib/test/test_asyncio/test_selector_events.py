@@ -180,6 +180,22 @@ class BaseSelectorEventLoopTests(test_utils.TestCase):
                 self.loop.run_until_complete(con)
                 sock.connect.assert_called_with(('127.0.0.1', 0))
 
+    @mock.patch.object(selector_events, '_LEGACY_WINDOWS', True, create=True)
+    @mock.patch('select.select')
+    def test_sock_connect_legacy_winsock_error(self, select):
+        sock = test_utils.mock_nonblocking_socket(type=socket.SOCK_STREAM)
+        sock.getsockopt.return_value = 0
+        address = ('127.0.0.1', 8080)
+        for writable in (False, True):
+            with self.subTest(writable=writable):
+                select.return_value = ([], [sock] if writable else [], [sock])
+                fut = self.loop.create_future()
+                self.loop._sock_connect_cb(fut, sock, address)
+                if writable:
+                    self.assertIsNone(fut.result())
+                else:
+                    self.assertIsInstance(fut.exception(), ConnectionRefusedError)
+
     def test_add_reader(self):
         self.loop._selector.get_map.return_value = {}
         cb = lambda: True

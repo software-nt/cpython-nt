@@ -179,6 +179,21 @@ class WindowsExtensionSuffixTests:
 
 @unittest.skipUnless(sys.platform.startswith('win'), 'requires Windows')
 class WindowsBootstrapPathTests(unittest.TestCase):
+    def test_splitroot(self):
+        from nt import _path_splitroot
+
+        for root, tail in (
+            ("C:", "file"),
+            ("\\", "dir"),
+            (r"\\server\share", ""),
+            ("\\\\server\\share\\", "dir"),
+            ("\\\\?\\UNC\\server\\share\\", "dir"),
+            ("\\\\.\\pipe\\", "name"),
+        ):
+            path = root + tail
+            with self.subTest(path=path):
+                self.assertEqual(_path_splitroot(path), (root, tail))
+
     def check_join(self, expected, *inputs):
         from importlib._bootstrap_external import _path_join
         actual = _path_join(*inputs)

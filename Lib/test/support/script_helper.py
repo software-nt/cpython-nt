@@ -14,6 +14,15 @@ from test import support
 from test.support.import_helper import make_legacy_pyc
 
 
+# NT kernels before Vista require general handle inheritance for redirection.
+# Windows 9x can pass the standard streams with general inheritance disabled.
+if sys.platform == 'win32':
+    _winver = sys.getwindowsversion()
+    CLOSE_FDS = _winver.platform != 2 or _winver.major >= 6
+else:
+    CLOSE_FDS = True
+
+
 # Cached result of the expensive test performed in the function below.
 __cached_interp_requires_environment = None
 
@@ -129,9 +138,10 @@ def run_python_until_end(*args, **env_vars):
     if env_vars.pop('__cleanenv', None):
         env = {}
         if sys.platform == 'win32':
-            # Windows requires at least the SYSTEMROOT environment variable to
-            # start Python.
-            env['SYSTEMROOT'] = os.environ['SYSTEMROOT']
+            # Preserve the system directory used by the Windows runtime.
+            name = 'SYSTEMROOT' if 'SYSTEMROOT' in os.environ else 'WINDIR'
+            if name in os.environ:
+                env[name] = os.environ[name]
 
         # Other interesting environment variables, not copied currently:
         # COMSPEC, HOME, PATH, TEMP, TMPDIR, TMP.
@@ -149,7 +159,7 @@ def run_python_until_end(*args, **env_vars):
     cmd_line.extend(args)
     proc = subprocess.Popen(cmd_line, stdin=subprocess.PIPE,
                          stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                         env=env, cwd=cwd)
+                         env=env, cwd=cwd, close_fds=CLOSE_FDS)
     with proc:
         try:
             out, err = proc.communicate()
@@ -212,6 +222,7 @@ def spawn_python(*args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **kw):
     # - http://lists.gnu.org/archive/html/bug-readline/2007-08/msg00004.html
     env = kw.setdefault('env', dict(os.environ))
     env['TERM'] = 'vt100'
+    kw.setdefault('close_fds', CLOSE_FDS)
     return subprocess.Popen(cmd_line, stdin=subprocess.PIPE,
                             stdout=stdout, stderr=stderr,
                             **kw)

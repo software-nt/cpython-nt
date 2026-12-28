@@ -521,9 +521,10 @@ class TestRealLocales(unittest.TestCase):
 
     @unittest.skipUnless(os.name == 'nt', 'requires Windows')
     def test_setlocale_long_encoding(self):
+        # Use the default language so this tests only the code page field.
         with self.assertRaises(locale.Error):
-            locale.setlocale(locale.LC_CTYPE, 'English.%016d' % 1252)
-        locale.setlocale(locale.LC_CTYPE, 'English.%015d' % 1252)
+            locale.setlocale(locale.LC_CTYPE, '.%016d' % 1252)
+        locale.setlocale(locale.LC_CTYPE, '.%015d' % 1252)
         loc = locale.setlocale(locale.LC_ALL)
         self.assertIn('.1252', loc)
         loc2 = loc.replace('.1252', '.%016d' % 1252, 1)
@@ -531,11 +532,20 @@ class TestRealLocales(unittest.TestCase):
             locale.setlocale(locale.LC_ALL, loc2)
         loc2 = loc.replace('.1252', '.%015d' % 1252, 1)
         locale.setlocale(locale.LC_ALL, loc2)
+        self.assertEqual(locale.setlocale(locale.LC_ALL), loc)
 
         # gh-137273: Debug assertion failure on Windows for long encoding.
         with self.assertRaises(locale.Error):
             locale.setlocale(locale.LC_CTYPE, 'en_US.' + 'x'*16)
-        locale.setlocale(locale.LC_CTYPE, 'en_US.UTF-8')
+        with self.assertRaises(locale.Error):
+            locale.setlocale(locale.LC_ALL, loc.replace('.1252', '.' + 'x'*16, 1))
+
+    @unittest.skipUnless(os.name == 'nt', 'requires Windows')
+    def test_setlocale_long_utf8_encoding(self):
+        try:
+            locale.setlocale(locale.LC_CTYPE, 'en_US.UTF-8')
+        except locale.Error:
+            self.skipTest('requires a Windows CRT with UTF-8 locale support')
         loc = locale.setlocale(locale.LC_ALL)
         self.assertIn('.UTF-8', loc)
         loc2 = loc.replace('.UTF-8', '.' + 'x'*16, 1)
@@ -560,6 +570,21 @@ class TestRealLocales(unittest.TestCase):
         locale.setlocale(locale.LC_CTYPE, 'C')
         locale.setlocale(locale.LC_ALL, saved)
         self.assertEqual(locale.setlocale(locale.LC_CTYPE), loc)
+
+    @unittest.skipUnless(os.name == 'nt', 'requires Windows')
+    def test_ansi_collation_keys(self):
+        self.addCleanup(locale.setlocale, locale.LC_COLLATE,
+                        locale.setlocale(locale.LC_COLLATE))
+        try:
+            locale.setlocale(locale.LC_COLLATE, '.1252')
+        except locale.Error:
+            self.skipTest('requires a Windows locale with code page 1252')
+        for left, right in (('', 'a'), ('a', 'b'), ('a', 'A'), ('\xe9', 'z')):
+            with self.subTest(left=left, right=right):
+                key1, key2 = locale.strxfrm(left), locale.strxfrm(right)
+                order = locale.strcoll(left, right)
+                self.assertEqual((key1 > key2) - (key1 < key2),
+                                 (order > 0) - (order < 0))
 
     @support.subTests('localename,localetuple', [
         ('fr_FR.ISO8859-15@euro', ('fr_FR@euro', 'iso885915')),

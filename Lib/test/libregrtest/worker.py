@@ -5,6 +5,7 @@ from _colorize import can_colorize  # type: ignore[import-not-found]
 from typing import Any, NoReturn
 
 from test.support import os_helper, Py_DEBUG
+from test.support.script_helper import CLOSE_FDS
 
 from .setup import setup_process, setup_test_dir
 from .runtests import WorkerRunTests, JsonFile, JsonFileType
@@ -57,7 +58,7 @@ def create_worker_process(runtests: WorkerRunTests, output_fd: int,
         # bpo-45410: Write stderr into stdout to keep messages order
         stderr=output_fd,
         text=True,
-        close_fds=True,
+        close_fds=CLOSE_FDS,
         cwd=work_dir,
     )
 

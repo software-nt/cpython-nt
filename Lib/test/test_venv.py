@@ -26,6 +26,7 @@ from test.support import (captured_stdout, captured_stderr,
                           requires_resource, copy_python_src_ignore)
 from test.support.os_helper import (can_symlink, EnvironmentVarGuard, rmtree,
                                     TESTFN, FakePath)
+from test.support.script_helper import CLOSE_FDS
 import unittest
 import venv
 import zipfile
@@ -53,6 +54,7 @@ def check_output(cmd, encoding=None):
     p = subprocess.Popen(cmd,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
+        close_fds=CLOSE_FDS,
         env={**os.environ, "PYTHONHOME": ""})
     out, err = p.communicate()
     if p.returncode:
@@ -429,6 +431,7 @@ class BasicTest(BaseTest):
         proc = subprocess.run(
             [envpy, '-c', 'import sys; print("done")'],
             capture_output=True,
+            close_fds=CLOSE_FDS,
             text=True,
             env={**os.environ, "PYTHONHOME": ""}
         )
@@ -461,6 +464,7 @@ class BasicTest(BaseTest):
         proc = subprocess.run(
             [envpy, '-c', 'import sys; print("done")'],
             capture_output=True,
+            close_fds=CLOSE_FDS,
             text=True,
             env={**os.environ, "PYTHONHOME": ""}
         )
@@ -487,6 +491,7 @@ class BasicTest(BaseTest):
         proc = subprocess.run(
             [envpy, '-c', 'import sys; print("done")'],
             capture_output=True,
+            close_fds=CLOSE_FDS,
             text=True,
             env={**os.environ, "PYTHONHOME": ""}
         )
@@ -518,6 +523,7 @@ class BasicTest(BaseTest):
         proc = subprocess.run(
             [envpy, '-c', 'import sys; print("done")'],
             capture_output=True,
+            close_fds=CLOSE_FDS,
             text=True,
             env={**os.environ, "PYTHONHOME": ""}
         )
@@ -547,6 +553,7 @@ class BasicTest(BaseTest):
         proc = subprocess.run(
             [envpy, '-c', 'import sys; print("done")'],
             capture_output=True,
+            close_fds=CLOSE_FDS,
             text=True,
             env={**os.environ, "PYTHONHOME": ""}
         )
@@ -582,6 +589,7 @@ class BasicTest(BaseTest):
         proc = subprocess.run(
             [envpy, '-c', 'import sys; print("done")'],
             capture_output=True,
+            close_fds=CLOSE_FDS,
             text=True,
             env={**os.environ, "PYTHONHOME": ""}
         )
@@ -614,6 +622,7 @@ class BasicTest(BaseTest):
         proc = subprocess.run(
             [envpy, '-c', 'import sys; print("done")'],
             capture_output=True,
+            close_fds=CLOSE_FDS,
             text=True,
             env={**os.environ, "PYTHONHOME": ""}
         )
@@ -1071,7 +1080,7 @@ class BasicTest(BaseTest):
         """
         rmtree(self.env_dir)
         name = 'caf\xe9' if WIN9X else 'ϼўТλФЙ'
-        modern_batch = sys.getwindowsversion().major >= 6 and not WIN9X
+        modern_batch = CLOSE_FDS and not WIN9X
         if not modern_batch:
             # Give the legacy batch driver an ASCII 8.3 alias.
             name = f'long environment {name}'

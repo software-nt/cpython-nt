@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from asyncio import base_events
 from asyncio import constants
+from asyncio import proactor_events
 from unittest import mock
 from test import support
 from test.support import os_helper
@@ -102,6 +103,9 @@ class SendfileBase:
         # A smaller buffer makes every window update wait 100 ms for the
         # delayed ACK timer.
         BUF_SIZE = 32 * 1024  # 32 KiB
+    elif sys.platform == 'win32' and sys.getwindowsversion()[:2] <= (5, 0):
+        # Small TCP windows can make the transfer exceed the test timeout.
+        BUF_SIZE = 32 * 1024  # 32 KiB
     else:
         BUF_SIZE = 4 * 1024   # 4 KiB
 
@@ -177,8 +181,7 @@ class SockSendfileMixin(SendfileBase):
     def prepare_socksendfile(self):
         proto = MyProto(self.loop)
         srv_sock = self.make_socket(cleanup=False)
-        srv_sock.bind((socket_helper.HOST, 0))
-        port = srv_sock.getsockname()[1]
+        port = socket_helper.bind_port(srv_sock)
         server = self.run_loop(self.loop.create_server(
             lambda: proto, sock=srv_sock))
         self.reduce_receive_buffer_size(srv_sock)
@@ -319,8 +322,7 @@ class SendfileMixin(SendfileBase):
             srv_ctx = None
             cli_ctx = None
         srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv_sock.bind((socket_helper.HOST, 0))
-        port = srv_sock.getsockname()[1]
+        port = socket_helper.bind_port(srv_sock)
         server = self.run_loop(self.loop.create_server(
             lambda: srv_proto, sock=srv_sock, ssl=srv_ctx))
         self.reduce_receive_buffer_size(srv_sock)
@@ -437,9 +439,8 @@ class SendfileMixin(SendfileBase):
         self.assertEqual(self.file.tell(), len(self.DATA))
 
     def test_sendfile_force_unsupported_native(self):
-        if sys.platform == 'win32':
-            if isinstance(self.loop, asyncio.ProactorEventLoop):
-                self.skipTest("Fails on proactor event loop")
+        if isinstance(self.loop, proactor_events.BaseProactorEventLoop):
+            self.skipTest("Fails on proactor event loop")
         srv_proto, cli_proto = self.prepare_sendfile()
 
         def sendfile_native(transp, file, offset, count):
@@ -600,8 +601,7 @@ class SendfileMixin(SendfileBase):
 
         self.assertTrue(1024 <= srv_proto.nbytes < len(self.DATA),
                         srv_proto.nbytes)
-        if not (sys.platform == 'win32'
-                and isinstance(self.loop, asyncio.ProactorEventLoop)):
+        if not isinstance(self.loop, proactor_events.BaseProactorEventLoop):
             # On Windows, Proactor uses transmitFile, which does not update tell()
             self.assertTrue(1024 <= self.file.tell() < len(self.DATA),
                             self.file.tell())
@@ -676,6 +676,7 @@ if sys.platform == 'win32':
         def create_event_loop(self):
             return asyncio.SelectorEventLoop()
 
+    @unittest.skipUnless(hasattr(asyncio, 'ProactorEventLoop'), 'requires ProactorEventLoop')
     class ProactorEventLoopTests(SendfileTestsBase,
                                  test_utils.TestCase):
 

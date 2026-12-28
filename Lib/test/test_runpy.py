@@ -21,7 +21,7 @@ from test import support
 from test.support import os_helper
 from test.support.import_helper import forget, make_legacy_pyc, unload
 from test.support.os_helper import create_empty_file, temp_dir, FakePath
-from test.support.script_helper import make_script, make_zip_script
+from test.support.script_helper import CLOSE_FDS, make_script, make_zip_script
 from test.test_importlib.util import temporary_pycache_prefix
 
 
@@ -865,7 +865,8 @@ class TestExit(unittest.TestCase):
     def assertSigInt(self, cmd, *args, **kwargs):
         # Use -E to ignore PYTHONSAFEPATH
         cmd = [sys.executable, '-E', *cmd]
-        proc = subprocess.run(cmd, *args, **kwargs, text=True, stderr=subprocess.PIPE)
+        proc = subprocess.run(cmd, *args, **kwargs, text=True,
+                              stderr=subprocess.PIPE, close_fds=CLOSE_FDS)
         self.assertEndsWith(proc.stderr, "\nKeyboardInterrupt\n")
         self.assertEqual(proc.returncode, self.EXPECTED_CODE)
 
@@ -956,7 +957,8 @@ class MiscTests(unittest.TestCase):
         env = support.make_clean_env()
         if PYTHONPATH:
             env['PYTHONPATH'] = PYTHONPATH
-        proc = subprocess.run(cmd, text=True, stderr=subprocess.PIPE, env=env)
+        proc = subprocess.run(cmd, text=True, stderr=subprocess.PIPE, env=env,
+                              close_fds=CLOSE_FDS)
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
     @support.requires_subprocess()

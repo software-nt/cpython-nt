@@ -96,16 +96,11 @@ def _usage():
         return {'maxrss': maxrss if sys.platform == 'darwin' else maxrss * 1024,
                 'majflt': usage.ru_majflt}
     try:
-        import os
         import _winapi
-        handle = _winapi.OpenProcess(
-            _winapi.PROCESS_QUERY_LIMITED_INFORMATION, False, os.getpid())
+        info = _winapi.GetProcessMemoryInfo(_winapi.GetCurrentProcess())
     except (ImportError, OSError):
+        # Working-set statistics are unavailable on some Windows versions.
         return {'maxrss': None, 'majflt': None}
-    try:
-        info = _winapi.GetProcessMemoryInfo(handle)
-    finally:
-        _winapi.CloseHandle(handle)
     # PageFaultCount counts all faults, not only the ones served from disk.
     return {'maxrss': info['PeakWorkingSetSize'], 'majflt': None}
 

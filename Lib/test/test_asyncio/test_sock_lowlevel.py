@@ -314,9 +314,8 @@ class BaseSockTestsMixin:
                 self._basetest_sock_connect_racing(listener, sock), 10))
 
     def test_sock_accept_racing(self):
-        if sys.platform == 'win32':
-            if isinstance(self.loop, asyncio.ProactorEventLoop):
-                raise unittest.SkipTest('Not relevant to ProactorEventLoop')
+        if isinstance(self.loop, proactor_events.BaseProactorEventLoop):
+            raise unittest.SkipTest('Not relevant to ProactorEventLoop')
         listener = socket.socket()
         sock = socket.socket()
         with listener, sock:
@@ -513,9 +512,8 @@ class BaseSockTestsMixin:
             self.assertEqual(from_addr, server_address)
 
     def test_sendto_blocking(self):
-        if sys.platform == 'win32':
-            if isinstance(self.loop, asyncio.ProactorEventLoop):
-                raise unittest.SkipTest('Not relevant to ProactorEventLoop')
+        if isinstance(self.loop, proactor_events.BaseProactorEventLoop):
+            raise unittest.SkipTest('Not relevant to ProactorEventLoop')
 
         with test_utils.run_udp_echo_server() as server_address:
             self.loop.run_until_complete(
@@ -530,22 +528,19 @@ class BaseSockTestsMixin:
             self._basetest_sock_recv_into(httpd, sock)
 
     def test_sock_client_fail(self):
-        # Keep the port bound but not listening so that no other process
-        # can take it and connections to it are refused.
-        with socket.socket() as s:
-            s.bind(('127.0.0.1', 0))
-            address = s.getsockname()
+        with socket.socket() as bound, socket.socket() as client:
+            # Keep the destination port reserved without listening on it.
+            socket_helper.bind_port(bound)
+            address = bound.getsockname()
             if support.is_apple:
                 # Apple platforms drop connections to a bound but
                 # non-listening port, so connect() would only time out.
-                s.close()
-
-            sock = socket.socket()
-            sock.setblocking(False)
+                bound.close()
+            client.setblocking(False)
+            connect = self.loop.sock_connect(client, address)
             with self.assertRaises(ConnectionRefusedError):
                 self.loop.run_until_complete(
-                    self.loop.sock_connect(sock, address))
-            sock.close()
+                    asyncio.wait_for(connect, support.SHORT_TIMEOUT))
 
     def test_sock_accept(self):
         listener = socket.socket()
@@ -565,23 +560,23 @@ class BaseSockTestsMixin:
         listener.close()
 
     def test_cancel_sock_accept(self):
-        listener = socket.socket()
-        listener.setblocking(False)
-        listener.bind(('127.0.0.1', 0))
-        listener.listen(1)
-        sockaddr = listener.getsockname()
-        f = asyncio.wait_for(self.loop.sock_accept(listener), 0.1)
-        with self.assertRaises(asyncio.TimeoutError):
-            self.loop.run_until_complete(f)
+        async def test():
+            with socket.socket() as listener, socket.socket() as client:
+                listener.setblocking(False)
+                socket_helper.bind_port(listener)
+                listener.listen(1)
+                with self.assertRaises(TimeoutError):
+                    await asyncio.wait_for(self.loop.sock_accept(listener), 0.1)
 
-        listener.close()
-        client = socket.socket()
-        client.setblocking(False)
-        f = self.loop.sock_connect(client, sockaddr)
-        with self.assertRaises(ConnectionRefusedError):
-            self.loop.run_until_complete(f)
+                # A canceled accept must leave the listener usable.
+                client.setblocking(False)
+                await self.loop.sock_connect(client, listener.getsockname())
+                conn, addr = await self.loop.sock_accept(listener)
+                with conn:
+                    self.assertEqual(addr, client.getsockname())
 
-        client.close()
+        self.loop.run_until_complete(
+            asyncio.wait_for(test(), support.SHORT_TIMEOUT))
 
     def test_create_connection_sock(self):
         with test_utils.run_test_server() as httpd:
@@ -632,6 +627,7 @@ if sys.platform == 'win32':
 
             def create_socket():
                 sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                self.addCleanup(sock.close)
                 sock.setblocking(False)
                 sock.bind(('127.0.0.1', 0))
                 return sock
@@ -663,15 +659,25 @@ if sys.platform == 'win32':
 
             # this should send to an address that isn't listening
             await self.loop.sock_sendto(socket_1, b'c', addr_3)
-            with self.assertRaises(ConnectionResetError):
-                await socket_1_recv_task
-            socket_1_recv_task = self.loop.create_task(recvfrom(socket_1))
-            await asyncio.sleep(0)
+            timeout = support.SHORT_TIMEOUT
+            # Legacy Winsock does not reliably report the reset to this socket.
+            expect_reset = sys.getwindowsversion()[:2] >= (5, 1)
+            if expect_reset:
+                with self.assertRaises(ConnectionResetError):
+                    await asyncio.wait_for(socket_1_recv_task, timeout)
+                socket_1_recv_task = self.loop.create_task(recvfrom(socket_1))
+                await asyncio.sleep(0)
 
             # socket 1 should still be able to receive messages after sending
             # to an address that wasn't listening
             socket_2.sendto(b'd', addr_1)
-            self.assertEqual(await socket_1_recv_task, b'd')
+            try:
+                data = await asyncio.wait_for(socket_1_recv_task, timeout)
+            except ConnectionResetError:
+                if expect_reset:
+                    raise
+                data = await asyncio.wait_for(recvfrom(socket_1), timeout)
+            self.assertEqual(data, b'd')
 
             socket_1.shutdown(socket.SHUT_RDWR)
             socket_1.close()
@@ -709,6 +715,7 @@ if sys.platform == 'win32':
             return asyncio.SelectorEventLoop()
 
 
+    @unittest.skipUnless(hasattr(asyncio, 'ProactorEventLoop'), 'requires ProactorEventLoop')
     class ProactorEventLoopTests(_DatagramSendToNonListeningAddressMixin,
                                  BaseSockTestsMixin,
                                  test_utils.TestCase):

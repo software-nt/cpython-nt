@@ -181,6 +181,8 @@ def _start_test(module, qualname, options=(), env=None):
     import marshal
     import subprocess
     import tempfile
+    from test.support.script_helper import CLOSE_FDS
+
     fd, result_path = tempfile.mkstemp(suffix='.json')
     os.close(fd)
     try:
@@ -193,7 +195,8 @@ def _start_test(module, qualname, options=(), env=None):
                module, qualname, result_path,
                marshal.dumps(_child_config()).hex()]
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, env=_child_environ(env))
+                                stderr=subprocess.PIPE, env=_child_environ(env),
+                                close_fds=CLOSE_FDS)
     except BaseException:
         try:
             os.unlink(result_path)

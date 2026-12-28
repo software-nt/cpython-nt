@@ -966,6 +966,8 @@ class FaultHandlerTests(unittest.TestCase):
 
     @unittest.skipUnless(MS_WINDOWS, 'specific to Windows')
     def test_raise_exception(self):
+        if sys.getwindowsversion()[:2] < (5, 1):
+            self.skipTest('requires Windows vectored exception handling')
         for exc, name in (
             ('EXCEPTION_ACCESS_VIOLATION', 'access violation'),
             ('EXCEPTION_INT_DIVIDE_BY_ZERO', 'int divide by zero'),

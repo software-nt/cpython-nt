@@ -10,6 +10,7 @@ from _colorize import get_colors  # type: ignore[import-not-found]
 from typing import NoReturn
 
 from test.support import os_helper, MS_WINDOWS, flush_std_streams
+from test.support.script_helper import CLOSE_FDS
 
 from .cmdline import _parse_args, Namespace
 from .findtests import findtests, split_test_packages, list_cases, collect_cases
@@ -724,7 +725,9 @@ class Regrtest:
                 # On error, it raises an OSError.
             else:
                 import subprocess
-                with subprocess.Popen(cmd, env=environ) as proc:
+                # Old NT requires handle inheritance to keep redirected stdio.
+                with subprocess.Popen(cmd, env=environ,
+                                      close_fds=CLOSE_FDS) as proc:
                     try:
                         proc.wait()
                     except KeyboardInterrupt:

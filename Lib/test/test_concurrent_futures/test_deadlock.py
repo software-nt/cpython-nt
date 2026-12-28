@@ -1,4 +1,5 @@
 import contextlib
+import os
 import queue
 import signal
 import sys
@@ -10,7 +11,7 @@ from concurrent import futures
 from concurrent.futures.process import BrokenProcessPool, _ThreadWakeup
 
 from test import support
-from test.support import warnings_helper
+from test.support import os_helper, warnings_helper
 
 from .util import (
     create_executor_tests, setup_module,
@@ -18,9 +19,13 @@ from .util import (
 
 
 def _crash(delay=None):
-    """Induces a segfault."""
+    """Terminate the process abruptly."""
     if delay:
         time.sleep(delay)
+    if os_helper.is_win9x:
+        # A worker SIGSEGV can fault VWIN32. Exercise abrupt process death
+        # without running Python cleanup on these systems.
+        os._exit(1)
     import faulthandler
     faulthandler.disable()
     faulthandler._sigsegv()

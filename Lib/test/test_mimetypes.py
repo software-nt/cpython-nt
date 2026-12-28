@@ -227,9 +227,11 @@ class MimeTypesModuleTestCase(unittest.TestCase):
                     result, _ = mimetypes.guess_file_type(f"filename{ext}")
                     self.assertEqual(result, mime_type)
 
-        check_file_type()
-        mimetypes.init()
-        check_file_type()
+        # The installed associations may override the built-in defaults.
+        with unittest.mock.patch.object(mimetypes.MimeTypes, "read_windows_registry"):
+            check_file_type()
+            mimetypes.init()
+            check_file_type()
 
     def test_init_stability(self):
         mimetypes.init()

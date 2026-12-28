@@ -1116,6 +1116,16 @@ class PosixTester(unittest.TestCase):
     @os_helper.skip_unless_working_chmod
     def test_fchmod_file(self):
         with open(os_helper.TESTFN, 'wb+') as f:
+            if os_helper.is_win9x:
+                fd = f.fileno()
+                mode = os.fstat(fd).st_mode
+                for chmod in (posix.fchmod, posix.chmod):
+                    with self.assertRaises(OSError) as caught:
+                        chmod(fd, stat.S_IREAD)
+                    self.assertEqual(caught.exception.winerror, 120)
+                    self.assertEqual(os.fstat(fd).st_mode, mode)
+                return
+
             self.check_chmod(posix.fchmod, f.fileno())
             self.check_chmod(posix.chmod, f.fileno())
 

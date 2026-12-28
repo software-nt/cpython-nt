@@ -656,7 +656,18 @@ def test_winapi_createnamedpipe(pipe_name):
             print(event, args)
 
     sys.addaudithook(hook)
-    _winapi.CreateNamedPipe(pipe_name, _winapi.PIPE_ACCESS_DUPLEX, 8, 2, 0, 0, 0, 0)
+    version = sys.getwindowsversion()
+    # PIPE_REJECT_REMOTE_CLIENTS is unavailable before Vista.
+    pipe_mode = 8 if version.major >= 6 else 0
+    try:
+        pipe = _winapi.CreateNamedPipe(
+            pipe_name, _winapi.PIPE_ACCESS_DUPLEX, pipe_mode, 2, 0, 0, 0, 0)
+    except OSError as exc:
+        # The audit event still fires where named pipe servers are absent.
+        if version.platform != 1 or exc.winerror != 120:
+            raise
+    else:
+        _winapi.CloseHandle(pipe)
 
 
 def test_winapi_createprocess(command_line):

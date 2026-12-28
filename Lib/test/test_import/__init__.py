@@ -31,7 +31,9 @@ import _imp
 
 from test.support import os_helper
 from test.support import (
+    SHORT_TIMEOUT,
     STDLIB_DIR,
+    sleeping_retry,
     swap_attr,
     swap_item,
     cpython_only,
@@ -825,29 +827,46 @@ class ImportTests(unittest.TestCase):
 
             shutil.copy(pydname, tmp2)
 
-            env = None
             env = {k.upper(): os.environ[k] for k in os.environ}
             env["PYTHONPATH"] = tmp2 + ";" + STDLIB_DIR
 
-            # Test 1: import with added DLL directory
-            subprocess.check_call([
-                pyexe, "-Sc", ";".join([
-                    "import os",
-                    "p = os.add_dll_directory({!r})".format(
-                        os.path.dirname(depname)),
-                    "import _sqlite3",
-                    "p.close"
-                ])],
+            # Legacy Windows reports ERROR_CALL_NOT_IMPLEMENTED for
+            # AddDllDirectory. The adjacent dependency test still applies.
+            script = textwrap.dedent(f"""\
+                import os
+                try:
+                    directory = os.add_dll_directory({os.path.dirname(depname)!r})
+                except OSError as exc:
+                    if exc.winerror != 120:
+                        raise
+                else:
+                    with directory:
+                        import _sqlite3
+                """)
+            subprocess.check_call(
+                [pyexe, "-Sc", script],
                 stderr=subprocess.STDOUT,
+                close_fds=script_helper.CLOSE_FDS,
                 env=env,
                 cwd=os.path.dirname(pyexe))
 
             # Test 2: import with DLL adjacent to PYD
-            shutil.copy(depname, tmp2)
-            subprocess.check_call([pyexe, "-Sc", "import _sqlite3"],
-                                    stderr=subprocess.STDOUT,
-                                    env=env,
-                                    cwd=os.path.dirname(pyexe))
+            dependency = os.path.join(tmp2, os.path.basename(depname))
+            shutil.copyfile(depname, dependency)
+            try:
+                subprocess.check_call([pyexe, "-Sc", "import _sqlite3"],
+                                      stderr=subprocess.STDOUT,
+                                      close_fds=script_helper.CLOSE_FDS,
+                                      env=env,
+                                      cwd=os.path.dirname(pyexe))
+            finally:
+                # Older kernels can keep the DLL mapped briefly after exit.
+                for _ in sleeping_retry(SHORT_TIMEOUT, f"could not remove {dependency}"):
+                    try:
+                        os_helper.unlink(dependency)
+                    except PermissionError:
+                        continue
+                    break
 
     def test_issue105979(self):
         # this used to crash
@@ -1590,8 +1609,10 @@ class PathsTests(unittest.TestCase):
         try:
             os.listdir(unc)
         except OSError as e:
-            if e.errno in (errno.EPERM, errno.EACCES, errno.ENOENT):
-                # See issue #15338
+            # See issue #15338.
+            # Win9x can return NERR_RemoteOnly for a local UNC share.
+            if (e.errno in (errno.EPERM, errno.EACCES, errno.ENOENT)
+                or (os_helper.is_win9x and e.winerror == 2106)):
                 self.skipTest("cannot access administrative share %r" % (unc,))
             raise
         sys.path.insert(0, unc)
@@ -2252,9 +2273,6 @@ class SubinterpImportTests(unittest.TestCase):
     def pipe(self):
         r, w = os.pipe()
         self.addCleanup(os.close, r)
-        self.addCleanup(os.close, w)
-        if hasattr(os, 'set_blocking'):
-            os.set_blocking(r, False)
         return (r, w)
 
     def import_script(self, name, fd, filename=None, check_override=None):
@@ -2330,10 +2348,12 @@ class SubinterpImportTests(unittest.TestCase):
         )
 
         r, w = self.pipe()
-        script = self.import_script(name, w, filename,
-                                    check_singlephase_override)
-
-        ret = run_in_subinterp_with_config(script, **kwargs)
+        try:
+            script = self.import_script(name, w, filename,
+                                        check_singlephase_override)
+            ret = run_in_subinterp_with_config(script, **kwargs)
+        finally:
+            os.close(w)
         self.assertEqual(ret, 0)
         return os.read(r, 100)
 

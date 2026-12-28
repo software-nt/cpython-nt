@@ -9,6 +9,7 @@ import unittest
 from ctypes import CDLL, cdll, addressof, c_void_p, c_char_p
 from ctypes.util import find_library
 from test.support import import_helper, os_helper
+from test.support.script_helper import CLOSE_FDS
 _ctypes_test = import_helper.import_module("_ctypes_test")
 
 
@@ -176,7 +177,7 @@ class LoaderTest(unittest.TestCase):
                     subprocess.check_output(
                         [sys.executable, "-c",
                          "from ctypes import *; import nt, os;" + command],
-                        cwd=tmp,
+                        cwd=tmp, close_fds=CLOSE_FDS,
                     )
 
             def should_fail(command):
@@ -186,6 +187,7 @@ class LoaderTest(unittest.TestCase):
                             [sys.executable, "-c",
                              "from ctypes import *; import nt;" + command],
                             cwd=tmp, stderr=subprocess.STDOUT,
+                            close_fds=CLOSE_FDS,
                         )
 
             def should_reject_unsupported(command):

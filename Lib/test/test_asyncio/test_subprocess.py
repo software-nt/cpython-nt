@@ -1274,8 +1274,7 @@ if sys.platform != 'win32':
 
         pass
 
-else:
-    # Windows
+elif hasattr(asyncio, 'ProactorEventLoop'):
     class SubprocessProactorTests(SubprocessMixin, test_utils.TestCase):
 
         def setUp(self):

@@ -114,8 +114,12 @@ class ServerContextvarsTestCase:
 
             async with server:
                 addr = server.sockets[0].getsockname()
+                clients = 100
+                if sys.platform == 'win32' and sys.getwindowsversion()[:2] <= (5, 0):
+                    # Legacy Winsock can run out of buffers for pending connects.
+                    clients = 4
                 async with asyncio.TaskGroup() as tg:
-                    for _ in range(100):
+                    for _ in range(clients):
                         tg.create_task(client(addr))
 
             self.assertEqual(var.get(), "after_server")
@@ -289,12 +293,9 @@ class AsyncioEventLoopSSLTests(AsyncioEventLoopTests):
         self.server_ssl_context = test_utils.simple_server_sslcontext()
         self.client_ssl_context = test_utils.simple_client_sslcontext()
 
-if sys.platform == "win32":
+if hasattr(asyncio, "ProactorEventLoop"):
     class AsyncioProactorEventLoopTests(TestCase, ServerContextvarsTestCase):
         loop_factory = asyncio.ProactorEventLoop
-
-    class AsyncioSelectorEventLoopTests(TestCase, ServerContextvarsTestCase):
-        loop_factory = asyncio.SelectorEventLoop
 
     @unittest.skipUnless(ssl, "SSL not available")
     class AsyncioProactorEventLoopSSLTests(AsyncioProactorEventLoopTests):
@@ -302,6 +303,10 @@ if sys.platform == "win32":
             super().setUp()
             self.server_ssl_context = test_utils.simple_server_sslcontext()
             self.client_ssl_context = test_utils.simple_client_sslcontext()
+
+if sys.platform == "win32":
+    class AsyncioSelectorEventLoopTests(TestCase, ServerContextvarsTestCase):
+        loop_factory = asyncio.SelectorEventLoop
 
     @unittest.skipUnless(ssl, "SSL not available")
     class AsyncioSelectorEventLoopSSLTests(AsyncioSelectorEventLoopTests):

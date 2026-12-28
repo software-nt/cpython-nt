@@ -8,7 +8,7 @@ import unittest
 import unittest.mock
 import weakref
 from concurrent import futures
-from concurrent.futures.process import BrokenProcessPool
+from concurrent.futures.process import BrokenProcessPool, _ExecutorManagerThread
 
 from test import support
 from test.support import hashlib_helper, threading_helper, warnings_helper
@@ -48,6 +48,20 @@ def _report_wait_return(queue, event, value):
     queue.put(value)
     event.wait()
     return value
+
+
+class ExecutorManagerThreadTests(unittest.TestCase):
+    def test_terminate_broken_workers_once(self):
+        worker = unittest.mock.Mock(exitcode=None)
+        executor = unittest.mock.Mock(
+            _processes={1: worker}, _pending_work_items={},
+            _shutdown_lock=threading.Lock())
+        manager = _ExecutorManagerThread(executor)
+
+        manager.terminate_broken(cause=None)
+
+        worker.terminate.assert_called_once_with()
+        worker.join.assert_called_once_with()
 
 
 class ProcessPoolExecutorTest(ExecutorTest):

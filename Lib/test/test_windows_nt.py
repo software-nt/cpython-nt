@@ -1,6 +1,5 @@
 """Runtime API selection on Windows NT 4, NT 5, NT 6, and newer."""
 
-import importlib.util
 import json
 import os
 import socket
@@ -164,4 +163,3 @@ class WindowsNTRuntimeTests(unittest.TestCase):
         else:
             self.assertGreater(info["PageSize"], 0)
             self.assertGreater(info["PhysicalTotal"], 0)
-

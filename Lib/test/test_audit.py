@@ -315,7 +315,8 @@ class AuditTest(unittest.TestCase):
         if support.verbose:
             print(*events, sep='\n')
         actual = [(ev[0], ev[2]) for ev in events]
-        expected = [("_winapi.CreateNamedPipe", f"({pipe_name!r}, 3, 8)")]
+        pipe_mode = 8 if sys.getwindowsversion().major >= 6 else 0
+        expected = [("_winapi.CreateNamedPipe", f"({pipe_name!r}, 3, {pipe_mode})")]
 
         self.assertEqual(actual, expected)
 

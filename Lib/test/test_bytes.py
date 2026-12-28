@@ -1341,26 +1341,17 @@ class BytesTest(BaseBytesTest, unittest.TestCase):
         self.assertEqual(PyBytes_FromFormat(b'x=%x', c_int(0xabc)),
                          b'x=abc')
 
-        sizeof_ptr = ctypes.sizeof(c_char_p)
-
-        if os.name == 'nt':
-            # Windows (MSCRT)
-            ptr_format = '0x%0{}X'.format(2 * sizeof_ptr)
-            def ptr_formatter(ptr):
-                return (ptr_format % ptr)
-        else:
-            # UNIX (glibc)
-            def ptr_formatter(ptr):
-                return '%#x' % ptr
-
-        ptr = 0xabcdef
-        self.assertEqual(PyBytes_FromFormat(b'ptr=%p', c_char_p(ptr)),
-                         ('ptr=' + ptr_formatter(ptr)).encode('ascii'))
         self.assertEqual(PyBytes_FromFormat(b's=%s', c_char_p(b'cstr')),
                          b's=cstr')
 
         # test minimum and maximum integer values
         size_max = c_size_t(-1).value
+        for ptr in (0xabcdef, size_max):
+            with self.subTest(ptr=ptr):
+                actual = PyBytes_FromFormat(b'ptr=%p', c_char_p(ptr))
+                # The C runtime controls hex digit case and padding.
+                self.assertRegex(actual, rb'\Aptr=0x[0-9a-fA-F]+\Z')
+                self.assertEqual(int(actual[4:], 16), ptr)
         for formatstr, ctypes_type, value, py_formatter in (
             (b'%d', c_int, _testcapi.INT_MIN, str),
             (b'%d', c_int, _testcapi.INT_MAX, str),
@@ -1370,7 +1361,6 @@ class BytesTest(BaseBytesTest, unittest.TestCase):
             (b'%zd', c_ssize_t, _testcapi.PY_SSIZE_T_MIN, str),
             (b'%zd', c_ssize_t, _testcapi.PY_SSIZE_T_MAX, str),
             (b'%zu', c_size_t, size_max, str),
-            (b'%p', c_char_p, size_max, ptr_formatter),
         ):
             self.assertEqual(PyBytes_FromFormat(formatstr, ctypes_type(value)),
                              py_formatter(value).encode('ascii')),

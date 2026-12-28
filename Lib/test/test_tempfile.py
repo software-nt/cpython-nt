@@ -26,6 +26,7 @@ from test.support import warnings_helper
 
 has_textmode = (tempfile._text_openflags != tempfile._bin_openflags)
 has_spawnl = hasattr(os, 'spawnl')
+ICACLS = shutil.which('icacls.exe') if os.name == 'nt' else None
 
 # TEST_FILES may need to be tweaked for systems depending on the maximum
 # number of files that can be opened at one time (see ulimit -n)
@@ -331,12 +332,14 @@ def _mock_candidate_names(*names):
 
 class TestBadTempdir:
     def test_read_only_directory(self):
+        if os.name == 'nt' and ICACLS is None:
+            self.skipTest('requires icacls.exe to set directory permissions')
         with _inside_empty_temp_dir():
             probe = os.path.join(tempfile.tempdir, 'probe')
             if os.name == 'nt':
                 # Use security identifier *S-1-1-0 instead
                 # of localized "Everyone" to not depend on the locale.
-                cmd = ['icacls', tempfile.tempdir, '/deny', '*S-1-1-0:(W)']
+                cmd = [ICACLS, tempfile.tempdir, '/deny', '*S-1-1-0:(W)']
                 stdout = None if support.verbose > 1 else subprocess.DEVNULL
                 subprocess.run(cmd, check=True, stdout=stdout)
             else:
@@ -361,7 +364,7 @@ class TestBadTempdir:
                 if os.name == 'nt':
                     # Use security identifier *S-1-1-0 instead
                     # of localized "Everyone" to not depend on the locale.
-                    cmd = ['icacls', tempfile.tempdir, '/grant:r', '*S-1-1-0:(M)']
+                    cmd = [ICACLS, tempfile.tempdir, '/grant:r', '*S-1-1-0:(M)']
                     subprocess.run(cmd, check=True, stdout=stdout)
                 else:
                     os.chmod(tempfile.tempdir, oldmode)
@@ -823,13 +826,15 @@ class TestMkdtemp(TestBadTempdir, BaseTestCase):
 
     @unittest.skipUnless(os.name == "nt", "Only on Windows.")
     def test_mode_win32(self):
+        if ICACLS is None:
+            self.skipTest('requires icacls.exe to read directory permissions')
         # Use icacls.exe to extract the users with some level of access
         # Main thing we are testing is that the BUILTIN\Users group has
         # no access. The exact ACL is going to vary based on which user
         # is running the test.
         dir = self.do_create()
         try:
-            out = subprocess.check_output(["icacls.exe", dir], encoding="oem").casefold()
+            out = subprocess.check_output([ICACLS, dir], encoding="oem").casefold()
         finally:
             os.rmdir(dir)
 

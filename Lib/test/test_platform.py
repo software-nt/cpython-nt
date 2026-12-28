@@ -422,9 +422,15 @@ class PlatformTest(unittest.TestCase):
             self.assertIn('.', version)
             for v in version.split('.'):
                 int(v)  # should not fail
-        if csd:
+        winver = sys.getwindowsversion()
+        if winver.platform == 1:
+            self.assertEqual(csd, winver.service_pack.strip() or csd1)
+            self.assertEqual(ptype, ptype1)
+            return
+        # Version discovery may leave the caller's defaults in place.
+        if csd and csd != csd1:
             self.assertStartsWith(csd, 'SP')
-        if ptype:
+        if ptype and ptype != ptype1:
             if os.cpu_count() > 1:
                 self.assertIn('Multiprocessor', ptype)
             else:
@@ -456,7 +462,6 @@ class PlatformTest(unittest.TestCase):
                         platform.win32_ver(),
                         (release, f'4.{minor}.{build}', revision.strip(), ''),
                     )
-
 
     def test_mac_ver(self):
         res = platform.mac_ver()

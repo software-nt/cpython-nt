@@ -235,10 +235,16 @@ class GlobTests(unittest.TestCase):
         eq(glob.glob(b'*:'), [])
         eq(glob.glob('?:'), [])
         eq(glob.glob(b'?:'), [])
-        eq(glob.glob('\\\\?\\c:\\'), ['\\\\?\\c:\\'])
-        eq(glob.glob(b'\\\\?\\c:\\'), [b'\\\\?\\c:\\'])
         eq(glob.glob('\\\\*\\*\\'), [])
         eq(glob.glob(b'\\\\*\\*\\'), [])
+
+    @unittest.skipUnless(sys.platform == "win32", "Win32 specific test")
+    def test_glob_extended_drive(self):
+        root = '\\\\?\\c:\\'
+        for path in (root, os.fsencode(root)):
+            with self.subTest(path=path):
+                expected = [] if sys.getwindowsversion().platform == 1 else [path]
+                self.assertEqual(glob.glob(path), expected)
 
     def check_escape(self, arg, expected):
         self.assertEqual(glob.escape(arg), expected)

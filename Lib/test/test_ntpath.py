@@ -2,6 +2,7 @@ import errno
 import inspect
 import ntpath
 import os
+import shutil
 import string
 import subprocess
 import sys
@@ -39,6 +40,21 @@ else:
     HAVE_GETSHORTPATHNAME = True
     def _getshortpathname(path):
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+        if sys.getwindowsversion().platform == 1:
+            getshortpath = kernel32.GetShortPathNameA
+            getshortpath.argtypes = (ctypes.c_char_p, ctypes.c_char_p,
+                                     ctypes.wintypes.DWORD)
+            getshortpath.restype = ctypes.wintypes.DWORD
+            encoded = path.encode("mbcs")
+            length = getshortpath(encoded, None, 0)
+            if not length:
+                raise ctypes.WinError(ctypes.get_last_error())
+            buffer = ctypes.create_string_buffer(length)
+            length = getshortpath(encoded, buffer, length)
+            if not length:
+                raise ctypes.WinError(ctypes.get_last_error())
+            return buffer.raw[:length].decode("mbcs")
 
         @ctypes.util.wrap_dll_function(kernel32)
         def GetShortPathNameW(
@@ -410,6 +426,8 @@ class TestNtpath(NtpathTestCase):
         self.assertEqual(normcase('\xc4\u0141\u03a8'), '\xe4\u0142\u03c8')
         expected = '\u03c9\u2126' if sys.platform == 'win32' else '\u03c9\u03c9'
         self.assertEqual(normcase('\u03a9\u2126'), expected)
+        if sys.platform == 'win32':
+            self.assertEqual(normcase('K\u212a\u00c5\u212b'), 'k\u212a\u00e5\u212b')
         if sys.platform == 'win32' or sys.getfilesystemencoding() == 'utf-8':
             self.assertEqual(normcase('\xc4\u0141\u03a8'.encode()),
                              '\xe4\u0142\u03c8'.encode())
@@ -516,6 +534,25 @@ class TestNtpath(NtpathTestCase):
                expected)
         tester("ntpath.realpath('\\'.join(['.'] * 100), strict=ALLOW_MISSING)",
                expected)
+
+    @unittest.skipUnless(nt, "OS helpers require 'nt' module")
+    def test_realpath_existing_directory_and_file(self):
+        with os_helper.temp_dir() as scratch:
+            parent = ntpath.join(scratch, "MiXeD Long Directory")
+            os.mkdir(parent)
+            filename = ntpath.join(parent, "MiXeD File.txt")
+            open(filename, "wb").close()
+            with os_helper.change_cwd(scratch):
+                self.assertEqual(ntpath.basename(
+                    ntpath.realpath("mixed long directory", strict=True)),
+                    "MiXeD Long Directory")
+                resolved = ntpath.realpath(
+                    b"mixed long directory\\mixed file.txt", strict=True)
+                self.assertEqual(ntpath.basename(resolved), b"MiXeD File.txt")
+                self.assertEqual(ntpath.basename(ntpath.dirname(resolved)),
+                                 b"MiXeD Long Directory")
+                self.assertRaises(FileNotFoundError, ntpath.realpath,
+                                  "missing", strict=True)
 
     def test_realpath_pardir(self):
         expected = ntpath.normpath(os.getcwd())
@@ -999,6 +1036,9 @@ class TestNtpath(NtpathTestCase):
     def test_realpath_permission(self):
         # Test whether python can resolve the real filename of a
         # shortened file name even if it does not have permission to access it.
+        for tool in ('fsutil.exe', 'icacls.exe'):
+            if shutil.which(tool) is None:
+                self.skipTest(f'requires {tool}')
         ABSTFN = ntpath.realpath(os_helper.TESTFN)
 
         os_helper.unlink(ABSTFN)
@@ -1267,26 +1307,44 @@ class TestNtpath(NtpathTestCase):
 
     @unittest.skipUnless(nt, "abspath requires 'nt' module")
     def test_abspath(self):
+        win9x = sys.getwindowsversion().platform == 1
+
+        def check(expr, expected, win9x_expected):
+            # The ANSI normalizer uses different rules for device paths,
+            # UNC separators, and trailing periods and spaces.
+            tester(expr, win9x_expected if win9x else expected)
+
         tester('ntpath.abspath("C:\\")', "C:\\")
-        tester('ntpath.abspath("\\\\?\\C:////spam////eggs. . .")', "\\\\?\\C:\\spam\\eggs")
-        tester('ntpath.abspath("\\\\.\\C:////spam////eggs. . .")', "\\\\.\\C:\\spam\\eggs")
-        tester('ntpath.abspath("//spam//eggs. . .")',     "\\\\spam\\eggs")
-        tester('ntpath.abspath("\\\\spam\\\\eggs. . .")', "\\\\spam\\eggs")
-        tester('ntpath.abspath("C:/spam. . .")',  "C:\\spam")
-        tester('ntpath.abspath("C:\\spam. . .")', "C:\\spam")
-        tester('ntpath.abspath("C:/nul")',  "\\\\.\\nul")
-        tester('ntpath.abspath("C:\\nul")', "\\\\.\\nul")
+        check('ntpath.abspath("\\\\?\\C:////spam////eggs. . .")',
+              '\\\\?\\C:\\spam\\eggs', '\\\\?\\C:\\spam\\eggs. . ')
+        check('ntpath.abspath("\\\\.\\C:////spam////eggs. . .")',
+              '\\\\.\\C:\\spam\\eggs', '\\\\.\\C:\\spam\\eggs. . ')
+        check('ntpath.abspath("//spam//eggs. . .")',
+              '\\\\spam\\eggs', '\\\\spam\\\\eggs. . ')
+        check('ntpath.abspath("\\\\spam\\\\eggs. . .")',
+              '\\\\spam\\eggs', '\\\\spam\\\\eggs. . ')
+        check('ntpath.abspath("C:/spam. . .")',
+              'C:\\spam', 'C:\\spam. . ')
+        check('ntpath.abspath("C:\\spam. . .")',
+              'C:\\spam', 'C:\\spam. . ')
+        check('ntpath.abspath("C:/nul")',
+              '\\\\.\\nul', 'C:\\nul')
+        check('ntpath.abspath("C:\\nul")',
+              '\\\\.\\nul', 'C:\\nul')
         self.assertTrue(ntpath.isabs(ntpath.abspath("C:spam")))
-        tester('ntpath.abspath("//..")',           "\\\\")
+        check('ntpath.abspath("//..")',
+              '\\\\', '\\\\..')
         tester('ntpath.abspath("//../")',          "\\\\..\\")
-        tester('ntpath.abspath("//../..")',        "\\\\..\\")
+        check('ntpath.abspath("//../..")',
+              '\\\\..\\', '\\\\..\\..')
         tester('ntpath.abspath("//../../")',       "\\\\..\\..\\")
         tester('ntpath.abspath("//../../../")',    "\\\\..\\..\\")
         tester('ntpath.abspath("//../../../..")',  "\\\\..\\..\\")
         tester('ntpath.abspath("//../../../../")', "\\\\..\\..\\")
         tester('ntpath.abspath("//server")',           "\\\\server")
         tester('ntpath.abspath("//server/")',          "\\\\server\\")
-        tester('ntpath.abspath("//server/..")',        "\\\\server\\")
+        check('ntpath.abspath("//server/..")',
+              '\\\\server\\', '\\\\server\\..')
         tester('ntpath.abspath("//server/../")',       "\\\\server\\..\\")
         tester('ntpath.abspath("//server/../..")',     "\\\\server\\..\\")
         tester('ntpath.abspath("//server/../../")',    "\\\\server\\..\\")
@@ -1298,11 +1356,16 @@ class TestNtpath(NtpathTestCase):
         tester('ntpath.abspath("//server/share/../")',    "\\\\server\\share\\")
         tester('ntpath.abspath("//server/share/../..")',  "\\\\server\\share\\")
         tester('ntpath.abspath("//server/share/../../")', "\\\\server\\share\\")
-        tester('ntpath.abspath("C:\\nul. . .")', "\\\\.\\nul")
-        tester('ntpath.abspath("//... . .")',  "\\\\")
-        tester('ntpath.abspath("//.. . . .")', "\\\\")
-        tester('ntpath.abspath("//../... . .")',  "\\\\..\\")
-        tester('ntpath.abspath("//../.. . . .")', "\\\\..\\")
+        check('ntpath.abspath("C:\\nul. . .")',
+              '\\\\.\\nul', 'C:\\nul. . ')
+        check('ntpath.abspath("//... . .")',
+              '\\\\', '\\\\... . .')
+        check('ntpath.abspath("//.. . . .")',
+              '\\\\', '\\\\.. . . .')
+        check('ntpath.abspath("//../... . .")',
+              '\\\\..\\', '\\\\..\\... . .')
+        check('ntpath.abspath("//../.. . . .")',
+              '\\\\..\\', '\\\\..\\.. . . .')
         with os_helper.temp_cwd(os_helper.TESTFN) as cwd_dir: # bpo-31047
             tester('ntpath.abspath("")', cwd_dir)
             tester('ntpath.abspath(" ")', cwd_dir + "\\ ")
@@ -1460,11 +1523,11 @@ class TestNtpath(NtpathTestCase):
             # (or any other volume root). The drive-relative
             # locations below cannot then refer to mount points
             #
-            test_cwd = os.getenv("SystemRoot")
-            drive, path = ntpath.splitdrive(test_cwd)
-            with os_helper.change_cwd(test_cwd):
-                self.assertFalse(ntpath.ismount(drive.lower()))
-                self.assertFalse(ntpath.ismount(drive.upper()))
+            with os_helper.temp_dir() as test_cwd:
+                drive, _ = ntpath.splitdrive(test_cwd)
+                with os_helper.change_cwd(test_cwd):
+                    self.assertFalse(ntpath.ismount(drive.lower()))
+                    self.assertFalse(ntpath.ismount(drive.upper()))
 
             self.assertTrue(ntpath.ismount("\\\\localhost\\c$"))
             self.assertTrue(ntpath.ismount("\\\\localhost\\c$\\"))
@@ -1557,13 +1620,14 @@ class TestNtpath(NtpathTestCase):
             volume_path_drive = ntpath.splitdrive(volume_path)[0]
             self.assertEqualCI(path_drive, volume_path_drive)
 
-        cap, free = nt._getdiskusage(sys.exec_prefix)
-        self.assertGreater(cap, 0)
-        self.assertGreater(free, 0)
-        b_cap, b_free = nt._getdiskusage(sys.exec_prefix.encode())
-        # Free space may change, so only test the capacity is equal
-        self.assertEqual(b_cap, cap)
-        self.assertGreater(b_free, 0)
+        with os_helper.temp_dir() as scratch:
+            cap, free = nt._getdiskusage(scratch)
+            self.assertGreater(cap, 0)
+            self.assertGreater(free, 0)
+            b_cap, b_free = nt._getdiskusage(os.fsencode(scratch))
+            # Free space may change, so only the capacity is equal.
+            self.assertEqual(b_cap, cap)
+            self.assertGreater(b_free, 0)
 
         for path in [sys.prefix, sys.executable]:
             final_path = nt._getfinalpathname(path)
@@ -1623,11 +1687,16 @@ class TestNtpath(NtpathTestCase):
     def test_realpath_volume_guid_path(self):
         # gh-89760: the \\?\ prefix cannot be stripped from a volume GUID path.
         # Find a volume which is not mounted as a drive.
-        for volume in os.listvolumes():
-            if not os.listmounts(volume):
-                break
-        else:
-            raise unittest.SkipTest('no volume without a mount point')
+        try:
+            for volume in os.listvolumes():
+                if not os.listmounts(volume):
+                    break
+            else:
+                self.skipTest('no volume without a mount point')
+        except OSError as exc:
+            if exc.winerror != 120:
+                raise
+            self.skipTest('requires volume and mount point enumeration')
 
         with os_helper.temp_dir() as d:
             with os_helper.change_cwd(d):
@@ -1673,9 +1742,14 @@ class TestNtpath(NtpathTestCase):
     def test_isfile_named_pipe(self):
         import _winapi
         named_pipe = f'//./PIPE/python_isfile_test_{os.getpid()}'
-        h = _winapi.CreateNamedPipe(named_pipe,
-                                    _winapi.PIPE_ACCESS_INBOUND,
-                                    0, 1, 0, 0, 0, 0)
+        try:
+            h = _winapi.CreateNamedPipe(named_pipe,
+                                        _winapi.PIPE_ACCESS_INBOUND,
+                                        0, 1, 0, 0, 0, 0)
+        except OSError as exc:
+            if exc.winerror != 120:
+                raise
+            self.skipTest('requires a named pipe server API')
         try:
             self.assertFalse(ntpath.isfile(named_pipe))
         finally:
@@ -1683,10 +1757,24 @@ class TestNtpath(NtpathTestCase):
 
     @unittest.skipIf(sys.platform != 'win32', "windows only")
     def test_con_device(self):
-        self.assertFalse(os.path.isfile(r"\\.\CON"))
-        self.assertFalse(os.path.isdir(r"\\.\CON"))
-        self.assertFalse(os.path.islink(r"\\.\CON"))
-        self.assertTrue(os.path.exists(r"\\.\CON"))
+        path = r"\\.\CON"
+        self.assertFalse(os.path.isfile(path))
+        self.assertFalse(os.path.isdir(path))
+        self.assertFalse(os.path.islink(path))
+        exists = True
+        if sys.getwindowsversion().major < 6:
+            import _winapi
+            # On older systems this alias can depend on console attachment.
+            try:
+                handle = _winapi.CreateFile(path, _winapi.GENERIC_READ,
+                                             3, 0, _winapi.OPEN_EXISTING, 0, 0)
+            except OSError as exc:
+                if exc.winerror not in (2, 3, 5, 87):
+                    raise
+                exists = False
+            else:
+                _winapi.CloseHandle(handle)
+        self.assertIs(os.path.exists(path), exists)
 
     @unittest.skipIf(sys.platform != 'win32', "Fast paths are only for win32")
     @support.cpython_only
@@ -1715,11 +1803,19 @@ class TestNtpath(NtpathTestCase):
     def test_isdevdrive(self):
         # Result may be True or False, but shouldn't raise
         self.assertIn(ntpath.isdevdrive(os_helper.TESTFN), (True, False))
+        self.assertIsInstance(nt._path_isdevdrive(os.getcwd()), bool)
         # ntpath.isdevdrive can handle relative paths
         self.assertIn(ntpath.isdevdrive("."), (True, False))
         self.assertIn(ntpath.isdevdrive(b"."), (True, False))
         # Volume syntax is supported
-        self.assertIn(ntpath.isdevdrive(os.listvolumes()[0]), (True, False))
+        try:
+            volumes = os.listvolumes()
+        except OSError as exc:
+            if exc.winerror != 120:
+                raise
+            volumes = []
+        for volume in volumes[:1]:
+            self.assertIn(ntpath.isdevdrive(volume), (True, False))
         # Invalid volume returns False from os.path method
         self.assertFalse(ntpath.isdevdrive(r"\\?\Volume{00000000-0000-0000-0000-000000000000}\\"))
         # Invalid volume raises from underlying helper

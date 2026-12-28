@@ -8,11 +8,11 @@ import threading
 import unittest
 import warnings
 from unittest import mock
+from test.support import import_helper
 
 if sys.platform != 'win32':
     raise unittest.SkipTest('Windows only')
 
-import _overlapped
 import _winapi
 import msvcrt
 
@@ -23,6 +23,8 @@ from test import support
 from test.support import os_helper
 from test.support import socket_helper
 from test.test_asyncio import utils as test_utils
+
+_overlapped = import_helper.import_module('_overlapped')
 
 
 def tearDownModule():

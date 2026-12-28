@@ -1,4 +1,5 @@
 import base64
+import datetime
 import email.mime.text
 from email.message import EmailMessage
 from email.base64mime import body_encode as encode_base64
@@ -149,15 +150,19 @@ class GeneralTests:
         self.assertRegex(stderr.getvalue(), expected)
 
     def test_debuglevel_2(self):
-        mock_socket.reply_with(b"220 Hello world")
-        client = self.client()
-        client.set_debuglevel(2)
-        with support.captured_stderr() as stderr:
-            client.connect(HOST, self.port)
-        client.close()
-        expected = re.compile(r"^\d{2}:\d{2}:\d{2}\.\d{6} connect: ",
-                              re.MULTILINE)
-        self.assertRegex(stderr.getvalue(), expected)
+        cases = ((0, "04:05:06"), (123456, "04:05:06.123456"))
+        for microsecond, expected in cases:
+            with self.subTest(microsecond=microsecond):
+                mock_socket.reply_with(b"220 Hello world")
+                client = self.client()
+                client.set_debuglevel(2)
+                with mock.patch.object(smtplib, "datetime") as clock:
+                    clock.datetime.now.return_value = datetime.datetime(
+                        2026, 1, 2, 4, 5, 6, microsecond)
+                    with support.captured_stderr() as stderr:
+                        client.connect(HOST, self.port)
+                client.close()
+                self.assertStartsWith(stderr.getvalue(), f"{expected} connect: ")
 
 
 class SMTPGeneralTests(GeneralTests, unittest.TestCase):

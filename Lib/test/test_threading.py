@@ -1729,10 +1729,9 @@ class SubinterpThreadingTests(BaseTestCase):
     def pipe(self):
         r, w = os.pipe()
         self.addCleanup(os.close, r)
-        self.addCleanup(os.close, w)
-        if hasattr(os, 'set_blocking'):
-            os.set_blocking(r, False)
-        return (r, w)
+        # Close the writer before reading to get EOF if the subinterpreter
+        # failed to send its result. Win9x pipes only support blocking I/O.
+        return r, self.enterContext(os.fdopen(w, 'wb'))
 
     def test_threads_join(self):
         # Non-daemon threads should be joined at subinterpreter shutdown
@@ -1756,8 +1755,9 @@ class SubinterpThreadingTests(BaseTestCase):
 
             threading.Thread(target=f).start()
             random_sleep()
-        """ % (w,))
+        """ % (w.fileno(),))
         ret = test.support.run_in_subinterp(code)
+        w.close()
         self.assertEqual(ret, 0)
         # The thread was joined properly.
         self.assertEqual(os.read(r, 1), b"x")
@@ -1793,8 +1793,9 @@ class SubinterpThreadingTests(BaseTestCase):
 
             threading.Thread(target=f).start()
             random_sleep()
-        """ % (w,))
+        """ % (w.fileno(),))
         ret = test.support.run_in_subinterp(code)
+        w.close()
         self.assertEqual(ret, 0)
         # The thread was joined properly.
         self.assertEqual(os.read(r, 1), b"x")
@@ -1806,6 +1807,7 @@ class SubinterpThreadingTests(BaseTestCase):
         INTERP = b'I'
         FINI = b'F'
         DONE = b'D'
+        write_fd = w_interp.fileno()
 
         interp = interpreters.create()
         interp.exec(f"""if True:
@@ -1818,20 +1820,21 @@ class SubinterpThreadingTests(BaseTestCase):
             def notify_fini():
                 global done
                 done = True
-                os.write({w_interp}, {FINI!r})
+                os.write({write_fd}, {FINI!r})
                 t.join()
             threading._register_atexit(notify_fini)
 
             def task():
                 while not done:
                     time.sleep(0.1)
-                os.write({w_interp}, {DONE!r})
+                os.write({write_fd}, {DONE!r})
             t = threading.Thread(target=task)
             t.start()
 
-            os.write({w_interp}, {INTERP!r})
+            os.write({write_fd}, {INTERP!r})
             """)
         interp.close()
+        w_interp.close()
 
         self.assertEqual(os.read(r_interp, 1), INTERP)
         self.assertEqual(os.read(r_interp, 1), FINI)
