@@ -440,11 +440,8 @@ _ctypes_alloc_format_string_with_shape(int ndim, const Py_ssize_t *shape,
         /* Add the prefix "(shape[0],shape[1],...,shape[ndim-1])" */
         strcat(new_prefix, "(");
         for (k = 0; k < ndim; ++k) {
-            if (k < ndim-1) {
-                sprintf(buf, "%zd,", shape[k]);
-            } else {
-                sprintf(buf, "%zd)", shape[k]);
-            }
+            PyOS_snprintf(buf, sizeof(buf), "%zd%c", shape[k],
+                          k < ndim - 1 ? ',' : ')');
             strcat(new_prefix, buf);
         }
     }
@@ -6653,6 +6650,11 @@ _ctypes_mod_exec(PyObject *mod)
     if (_ctypes_add_objects(mod) < 0) {
         return -1;
     }
+#ifdef _Py_LEGACY_WINDOWS
+    if (PyModule_AddStringConstant(mod, "_legacy_msvcrt", "msvcrt.dll") < 0) {
+        return -1;
+    }
+#endif
 #ifdef FFI_VERSION_NUMBER
     if (_ctypes_add_version_constants(mod) < 0) {
         return -1;

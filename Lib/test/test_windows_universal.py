@@ -3,6 +3,7 @@
 import importlib.util
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -62,6 +63,19 @@ class UniversalWindowsTests(unittest.TestCase):
                 self.assertEqual(os.stat("\u042f.txt").st_mtime, 1700000000)
                 os.unlink("\u042f.txt")
             os.rmdir(path)
+
+    def test_unicode_dll_path(self):
+        self.require_nt()
+        ctypes = import_helper.import_module("_ctypes")
+        extension = import_helper.import_module("_ctypes_test")
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "\u65e5\u672c\u8a9e\u042f.pyd")
+            shutil.copyfile(extension.__file__, path)
+            handle = ctypes.LoadLibrary(path)
+            try:
+                self.assertNotEqual(handle, 0)
+            finally:
+                ctypes.FreeLibrary(handle)
 
     def test_modern_long_paths(self):
         self.require_nt()
@@ -135,6 +149,20 @@ class UniversalWindowsTests(unittest.TestCase):
             self.assertIn("Caption=", module.exec_query(
                 "SELECT Caption FROM Win32_OperatingSystem"))
 
+    def test_zstd_workers(self):
+        zstd = import_helper.import_module("compression.zstd")
+        parameter = zstd.CompressionParameter.nb_workers
+        if WIN9X or sys.getwindowsversion().major < 6:
+            self.assertEqual(parameter.bounds(), (0, 0))
+            with self.assertRaises(ValueError):
+                zstd.ZstdCompressor(options={parameter: 1})
+        else:
+            self.assertGreaterEqual(parameter.bounds()[1], 1)
+            data = bytes(range(256)) * 8192
+            compressor = zstd.ZstdCompressor(options={parameter: 1})
+            compressed = compressor.compress(data) + compressor.flush()
+            self.assertEqual(zstd.decompress(compressed), data)
+
     def test_performance_query(self):
         import _winapi
         try:
@@ -146,6 +174,29 @@ class UniversalWindowsTests(unittest.TestCase):
         else:
             self.assertGreater(info["PageSize"], 0)
             self.assertGreater(info["PhysicalTotal"], 0)
+
+    def test_sqlite_kernel_capabilities(self):
+        if importlib.util.find_spec("_sqlite3") is None:
+            self.skipTest("_sqlite3 was not built")
+        # An existing extension that fails to load is a regression.
+        sqlite3 = importlib.import_module("sqlite3")
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "capabilities.db")
+            connection = sqlite3.connect(path)
+            try:
+                mode, = connection.execute("PRAGMA journal_mode=wal").fetchone()
+                self.assertEqual(mode, "delete" if WIN9X else "wal")
+                connection.execute("PRAGMA mmap_size=1048576")
+                connection.execute("CREATE TABLE data (value BLOB)")
+                values = [(bytes([index]) * 8192,) for index in range(32)]
+                connection.executemany("INSERT INTO data VALUES (?)", values)
+                connection.commit()
+                self.assertEqual(connection.execute("PRAGMA integrity_check").fetchone(),
+                                 ("ok",))
+                self.assertEqual(connection.execute("SELECT value FROM data").fetchall(),
+                                 values)
+            finally:
+                connection.close()
 
 
 @unittest.skipUnless(WIN9X, "requires Windows 9x")

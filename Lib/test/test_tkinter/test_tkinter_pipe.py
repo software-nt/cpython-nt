@@ -23,6 +23,16 @@ class TkinterPipeTest(unittest.TestCase):
         stdout = stdout.decode()
         self.assertEqual(stdout.split(), ['hello', 'goodbye'])
 
+    def test_tkinter_pipe_eof(self):
+        proc = subprocess.run(
+            [sys.executable, "-i", "-u"],
+            input=b"import tkinter\ninterpreter = tkinter.Tcl()\nprint('hello')\n",
+            capture_output=True,
+            timeout=support.SHORT_TIMEOUT,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout.splitlines(), [b'hello'])
+
     def test_tkinter_pipe_unbuffered(self):
         args = [sys.executable, "-i", "-u"]
         proc = subprocess.Popen(args,

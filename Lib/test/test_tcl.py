@@ -283,6 +283,28 @@ class TclTest(unittest.TestCase):
         self.assertEqual(tcl.eval('set b'),'2')
         self.assertEqual(tcl.eval('set c'),'3')
 
+    def test_open_nonascii_filename(self):
+        suffixes = [suffix for suffix in (os_helper.FS_NONASCII, '\u30dd') if suffix]
+        if sys.platform == "win32":
+            # The cases exercise filenames representable by Windows ANSI APIs.
+            suffixes = [suffix for suffix in suffixes
+                        if suffix.encode('mbcs', 'replace').decode('mbcs') == suffix]
+        if not suffixes:
+            self.skipTest('no non-ASCII filename for the native encoding')
+
+        for suffix in suffixes:
+            with self.subTest(suffix=suffix):
+                filename = os_helper.TESTFN_ASCII + suffix
+                self.addCleanup(os_helper.unlink, filename)
+                with open(filename, 'w', encoding='ascii') as stream:
+                    stream.write('non-ASCII filename')
+                channel = self.interp.call('open', filename, 'r')
+                try:
+                    self.assertEqual(self.interp.call('read', channel),
+                                     'non-ASCII filename')
+                finally:
+                    self.interp.call('close', channel)
+
     def test_evalfile_null_in_result(self):
         tcl = self.interp
         filename = os_helper.TESTFN_ASCII

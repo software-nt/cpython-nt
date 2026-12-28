@@ -17,9 +17,9 @@ upstream names.
 
 ## Diagnostic profiles
 
-`--nt-only` omits the Win9x fallbacks. `--win9x` selects the Win9x
-diagnostic output directories. Both retain runtime selection for NT socket
-APIs. Their products are
+`--nt-only` omits the Win9x fallbacks. `--win9x` includes them but omits
+universal dispatch for optional dependencies such as SQLite and Zstandard.
+Both retain runtime selection for NT socket APIs. Their products are
 `cross`/`bin` and `cross-win9x`/`bin-win9x`, respectively, under
 `PCbuild/obj/nt-runtime`. The default uses `cross-universal` and
 `bin-universal`.
@@ -120,8 +120,8 @@ checks is not full-suite or release qualification for every NT version.
   reports ImportError when the WMI locator is unavailable.
 * The cross-build does not enable the experimental remote debugger, JIT, or
   free-threaded configuration. These configurations need separate validation.
-* This cross-build includes the native modules that do not require
-  third-party dependency source trees. Optional modules, venv/pip packaging,
+* Third-party modules such as SSL, SQLite, ctypes, compression libraries,
+  and Tcl/Tk require the optional dependency inputs below. Venv/pip packaging
   and installer integration require separate build support.
 
 The NT-only package has passed the smoke checks, selected NT regression
@@ -131,6 +131,77 @@ the selected regression tests. NT 6 releases need their own validation;
 running on NT 4 and current Windows does not qualify every intermediate
 release. The CPU floor, CRT ABI, filesystem limits, and availability of
 system components apply independently of the Windows version number.
+
+## Optional dependencies
+
+Supply source trees or locally built prefixes for the optional modules.
+These are the source packages used to validate the recipes. The regular
+`Platforms/Windows/get_externals.bat` may fetch newer dependency versions.
+
+| Option | Module | Validated source package |
+| --- | --- | --- |
+| `--zlib-ng <source-directory>` | Built-in `zlib` | `zlib-ng-2.2.5` |
+| `--bzip2 <source-directory>` | `_bz2` | `bzip2-1.0.8` |
+| `--xz <source-directory>` | `_lzma` | `xz-5.8.1.1` |
+| `--zstd <source-directory>` | `_zstd` | `zstd-1.5.7` |
+| `--mpdecimal <source-directory>` | `_decimal` | `mpdecimal-4.0.0` |
+| `--sqlite <source-directory>` | `_sqlite3` and `sqlite3.dll` | `sqlite-3.53.4.0` |
+| `--libffi <source-directory>` | `_ctypes` and `_ctypes_test` | `libffi-3.4.4` |
+| `--openssl <build-prefix>` | `_ssl`, `_hashlib`, and OpenSSL DLLs | `openssl-3.5.9` |
+| `--tcltk <build-prefix>` | `_tkinter`, Tcl/Tk DLLs and scripts | `tcl-8.5.19.0`, `tk-8.5.19.0` |
+
+Pass the libffi 3.4.4 source tree for `--libffi`. The PCbuild externals
+script can fetch it with `--libffi-src`. The prebuilt libffi binaries
+used by the regular MSVC build use a different CRT.
+
+### Build OpenSSL
+
+Use an unmodified OpenSSL 3.5.9 source tree; the included patch targets
+that version. The legacy dependency build
+uses GCC from the i686 MSVCRT toolchain, MSYS2 Bash, Perl and GNU make,
+and GNU patch. Git for Windows provides `usr/bin/patch.exe`.
+
+```powershell
+python -B PCbuild/legacy-nt/build_openssl.py --source externals/openssl-3.5.9 --sysroot $sysroot --msys-bin 'C:/Program Files/msys64/usr/bin' --patch 'C:/Program Files/Git/usr/bin/patch.exe'
+```
+
+Run the script from a Windows terminal. It patches a copy of the source
+under `PCbuild/obj/nt-runtime`
+and prints the prefix to pass to `build.py --openssl`. Use the same
+prefix for NT and Windows 9x. The SSL and hashing extensions share
+the same `libcrypto-3.dll`.
+
+### Build Tcl/Tk
+
+Use the `tcl-8.5.19.0` and `tk-8.5.19.0` source trees from CPython's
+`cpython-source-deps` repository and the i686 MSVCRT toolchain's `gcc`
+and `windres` tools.
+
+```powershell
+python -B PCbuild/legacy-nt/build_tcltk.py --tcl externals/tcl-8.5.19.0 --tk externals/tk-8.5.19.0 --sysroot $sysroot
+```
+
+Pass the printed prefix to `build.py --tcltk` for either target. The
+legacy package looks up Tcl and Tk scripts in `lib/tcl8.5` and
+`lib/tk8.5`. Keep these directories beside `python.exe` when copying
+the package to a guest. The build compiles a patched copy of Tk's text
+search implementation so exact searches advance past empty matches and
+stop at line boundaries when searching backwards. The Tcl build also
+patches ANSI filename validation on Windows 9x so high bytes and
+double-byte characters in the active code page can pass through.
+
+## Optional-component checks
+
+With the optional dependencies enabled, `smoke.py` also checks compression
+round trips, SSL context defaults, ctypes callbacks, decimal arithmetic,
+SQLite file contents and filenames, and Tk widgets and an event-loop timer.
+The Tk check requires an interactive Windows desktop.
+
+`test.test_windows_universal` checks Unicode DLL loading on NT, SQLite's
+NT/Win9x VFS selection and Zstandard worker capabilities. Build with
+`--test-modules` to include the native test extensions needed by these cases.
+Module-specific ctypes, SSL and Tcl/Tk regression tests accompany their
+implementations. Shared test-runner changes for older Windows are separate.
 
 ## Windows 9x limits
 
@@ -349,3 +420,49 @@ system components apply independently of the Windows version number.
   binary64 rounding step. The build output includes the license for the
   code adapted from musl. Real and complex tangent reduce angles in
   fixed-point arithmetic before calling the CRT on the reduced angle.
+
+## Optional-component limits
+
+- The optional Tcl/Tk 8.5.19 build uses Tk's script implementations of the
+  common dialogs on Windows 9x. Tcl's separately built DDE and registry
+  packages and the Win16 helper for Tcl pipelines are outside this bundle.
+  `PhotoImage.data("gif")` uses Tk 8.5's file encoder and requires a writable
+  temporary directory.
+  On Windows 9x, the interactive prompt uses blocking reads when stdin is a
+  pipe so it can detect EOF. Tk callbacks require an explicit event loop
+  while the prompt waits for input from that pipe.
+  The legacy build adds the text widget's undo and redo availability queries
+  and layout synchronization commands to Tk 8.5. It also adds the native
+  font chooser, which uses the Windows ANSI code page on Windows 9x and
+  the Unicode dialog on NT. The canvas supports rotated text and exports
+  it to PostScript. The `<<WidgetViewSync>>` virtual event requires newer Tk.
+  On the tested Windows 95 guest's 16-color display, Tk reports the nearest
+  palette color for named colors. This affects the color chooser's RGB test.
+- If the legacy system lacks the Windows certificate store APIs,
+  `ssl.enum_certificates()` and `ssl.enum_crls()` raise
+  `NotImplementedError`. A default TLS client context still requires
+  certificate and hostname verification. It uses OpenSSL's default
+  verify paths, which can be set with `SSL_CERT_FILE` or `SSL_CERT_DIR`.
+  A caller can also supply a CA bundle explicitly. OpenSSL filenames
+  on Windows 9x must round-trip through the ANSI code page.
+- SQLite selects its NT or synchronous Win9x VFS at runtime in the
+  universal build. Write-ahead logging and memory mapping require NT.
+  Database paths on 9x must round-trip through the file API's code page.
+  SQLite can report a failed filename conversion as `MemoryError`.
+- Zstandard workers require Windows condition variables. The universal
+  build enables workers when those APIs are available and reports
+  single-threaded parameter bounds on older systems.
+- On these loaders, the default `ctypes` search for an unqualified DLL
+  checks the executable's directory, its `DLLs` subdirectory and the
+  Windows system directory. DLL dependencies follow the legacy Windows
+  search order, even when `winmode` restricts the primary DLL.
+  An absolute path with only `LOAD_LIBRARY_SEARCH_SYSTEM32` raises Windows
+  error 120 because the old loader cannot confine its dependencies to the
+  system directory.
+  `os.add_dll_directory()` raises Windows error 120 when the OS lacks
+  that API. Windows 9x also requires DLL paths to round-trip through the
+  ANSI code page.
+  On Windows 9x, `ctypes.util.dllist()` gets module paths through Toolhelp
+  using the system ANSI code page.
+  The Clang/MinGW build does not translate structured exceptions raised
+  by foreign functions into Python exceptions.

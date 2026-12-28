@@ -51,9 +51,14 @@ class SimpleDialogTest(AbstractDialogTest, unittest.TestCase):
         self.assertEqual(d._buttons[0].winfo_class(), 'TButton')
         self.assertEqual(d.message.winfo_class(), 'TLabel')
         self.assertEqual(d.message.cget('anchor'), 'nw')  # cf. MessageBox
-        # The standard icons are drawn with themed images (cf. MessageBox).
-        self.assertEqual(d.bitmap.winfo_class(), 'TLabel')
-        self.assertIn('::tk::icons::warning', str(d.bitmap.cget('image')))
+        # Use the themed image when Tk supplies it and the display supports it.
+        if (d.root.winfo_depth() >= 4
+                and '::tk::icons::warning' in d.root.image_names()):
+            self.assertEqual(d.bitmap.winfo_class(), 'TLabel')
+            self.assertIn('::tk::icons::warning', str(d.bitmap.cget('image')))
+        else:
+            self.assertEqual(d.bitmap.winfo_class(), 'Label')
+            self.assertEqual(str(d.bitmap.cget('bitmap')), 'warning')
         # tk::MessageBox makes the buttons equal width.
         self.assertEqual(
             str(d.root.children['bot'].grid_columnconfigure(0)['uniform']),
@@ -93,8 +98,7 @@ class SimpleDialogTest(AbstractDialogTest, unittest.TestCase):
         # Without a detail message the message label expands.
         d = self.create()
         self.assertIsNone(d.detail)
-        self.assertEqual(d.message.pack_info()['expand'],
-                         1 if self.wantobjects else '1')
+        self.assertTrue(d.root.tk.getboolean(d.message.pack_info()['expand']))
 
     def test_detail(self):
         # The detail message is shown below the main message.
@@ -103,10 +107,8 @@ class SimpleDialogTest(AbstractDialogTest, unittest.TestCase):
         self.assertEqual(str(d.detail.cget('text')), 'More information.')
         self.assertEqual(d.detail.cget('anchor'), 'nw')  # cf. MessageBox
         # With a detail message it expands and the main message does not.
-        self.assertEqual(d.message.pack_info()['expand'],
-                         0 if self.wantobjects else '0')
-        self.assertEqual(d.detail.pack_info()['expand'],
-                         1 if self.wantobjects else '1')
+        self.assertFalse(d.root.tk.getboolean(d.message.pack_info()['expand']))
+        self.assertTrue(d.root.tk.getboolean(d.detail.pack_info()['expand']))
 
     def test_bitmap_fallback(self):
         # A non-standard bitmap has no themed image, so even the ttk version

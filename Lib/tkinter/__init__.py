@@ -2676,15 +2676,21 @@ class Wm:
             command = self._register(func)
         else:
             command = func
-        return self.tk.call(
-            'wm', 'protocol', self._w, name, command)
+        result = self.tk.call('wm', 'protocol', self._w, name, command)
+        if name is None and command is None and self.tk.wantobjects():
+            return self.tk.splitlist(result)
+        return result
 
     protocol = wm_protocol
 
     def wm_resizable(self, width=None, height=None):
         """Instruct the window manager whether this width can be resized
         in WIDTH or HEIGHT. Both values are boolean values."""
-        return self.tk.call('wm', 'resizable', self._w, width, height)
+        result = self.tk.call('wm', 'resizable', self._w, width, height)
+        if (width is None and height is None and isinstance(result, str)
+                and self.tk.wantobjects()):
+            return self._getints(result)
+        return result
 
     resizable = wm_resizable
 
@@ -4929,7 +4935,10 @@ class PhotoImage(Image):
         args = (self.name, 'get', x, y)
         if withalpha:
             args += ('-withalpha',)
-        return self.tk.call(args)
+        result = self.tk.call(args)
+        if isinstance(result, str) and self.tk.wantobjects():
+            return tuple(map(self.tk.getint, self.tk.splitlist(result)))
+        return result
 
     def put(self, data, to=None, *, format=None, metadata=None):
         """Put row formatted colors to image starting from
@@ -5071,6 +5080,18 @@ class PhotoImage(Image):
             options += ('-grayscale',)
         if background is not None:
             options += ('-background', background)
+        if TkVersion < 8.6 and isinstance(format, str) and metadata is None:
+            image_format = self.tk.splitlist(format)
+            if image_format and image_format[0].lower() == 'gif':
+                # Tk 8.5 can write GIF files but cannot return GIF data.
+                from pathlib import Path
+                from tempfile import TemporaryDirectory
+                with TemporaryDirectory() as directory:
+                    filename = Path(directory) / 'image.gif'
+                    self.write(str(filename), format=format, from_coords=from_coords,
+                               background=background, grayscale=grayscale)
+                    return filename.read_bytes()
+
         data = self.tk.call(self.name, 'data', *options)
         if isinstance(data, str):  # For wantobjects = 0.
             if format is None:

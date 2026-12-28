@@ -3,6 +3,7 @@
 import _elementtree
 import _queue
 import calendar
+import contextlib
 import faulthandler
 import importlib.util
 import json
@@ -147,6 +148,135 @@ def main():
                 writer.send_bytes(b"multiprocessing")
                 assert reader.poll(1)
                 assert reader.recv_bytes() == b"multiprocessing"
+
+    if importlib.util.find_spec("_tkinter") is not None:
+        import tkinter
+        from tkinter import ttk
+
+        interpreter = tkinter.Tcl()
+        assert interpreter.call("expr", "2**128") == 2**128
+        assert interpreter.call("format", "%s", -2147483648) == "-2147483648"
+        assert interpreter.call("set", "text", "caf\u00e9 \U0001f40d") == "caf\u00e9 \U0001f40d"
+        root = tkinter.Tk()
+        try:
+            root.withdraw()
+            label = tkinter.Label(root, text="CPython")
+            label.pack()
+            button = ttk.Button(root, text="OK")
+            button.pack()
+            root.update_idletasks()
+            assert label.cget("text") == "CPython"
+            assert button.cget("text") == "OK"
+            text = tkinter.Text(root)
+            text.insert("1.0", "\u00e9\u03bb\nx")
+            indices = ("1.0", "1.1", "1.2", "2.0", "2.1")
+            assert tuple(map(str, text.search_all("", "1.0", "end"))) == indices
+            matches = text.search_all("", "end", "1.0", backwards=True)
+            assert tuple(map(str, matches)) == indices[::-1]
+            style = ttk.Style(root)
+            if "winnative" in style.theme_names():
+                style.theme_use("winnative")
+                default_map = style.map(".")
+                style.map("LegacySmoke.TButton", **default_map)
+                assert style.map("LegacySmoke.TButton") == default_map
+            finished = tkinter.IntVar(root)
+            root.after(1, finished.set, 42)
+            root.wait_variable(finished)
+            assert finished.get() == 42
+        finally:
+            root.destroy()
+
+    for extension, module in (
+        ("_bz2", "bz2"),
+        ("_lzma", "lzma"),
+        ("_zstd", "compression.zstd"),
+    ):
+        if importlib.util.find_spec(extension) is not None:
+            codec = importlib.import_module(module)
+            data = b"legacy compression\0" * 100
+            assert codec.decompress(codec.compress(data)) == data
+
+    if importlib.util.find_spec("_ssl") is not None:
+        import _hashlib
+        import hashlib
+        import ssl
+        import warnings
+
+        assert hashlib.sha256 is _hashlib.openssl_sha256
+        assert hashlib.sha256(b"abc").hexdigest() == (
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        )
+        assert len(ssl.RAND_bytes(32)) == 32
+        with warnings.catch_warnings(record=True):
+            context = ssl.create_default_context()
+        assert context.verify_mode == ssl.CERT_REQUIRED and context.check_hostname
+
+    if importlib.util.find_spec("_ctypes") is not None:
+        import _ctypes_test
+        import ctypes
+        import nt
+
+        kernel32 = ctypes.WinDLL("kernel32", winmode=nt._LOAD_LIBRARY_SEARCH_SYSTEM32)
+        kernel32.GetCurrentProcessId.argtypes = ()
+        kernel32.GetCurrentProcessId.restype = ctypes.c_uint32
+        assert kernel32.GetCurrentProcessId() == ctypes.c_uint32(os.getpid()).value
+        assert ctypes.FormatError(2) != "<no description>"
+        if hasattr(kernel32, "AddDllDirectory"):
+            with os.add_dll_directory(os.getcwd()):
+                pass
+        else:
+            try:
+                os.add_dll_directory(os.getcwd())
+            except OSError as exc:
+                assert exc.winerror == 120  # ERROR_CALL_NOT_IMPLEMENTED
+            else:
+                raise AssertionError("AddDllDirectory unexpectedly available")
+
+        dll = ctypes.CDLL(_ctypes_test.__file__)
+        callback_type = ctypes.CFUNCTYPE(ctypes.c_int, *(ctypes.c_int,) * 5)
+        invoke = dll._testfunc_cbk_reg_int
+        invoke.argtypes = (ctypes.c_int,) * 5 + (callback_type,)
+        invoke.restype = ctypes.c_int
+        # The C function squares the arguments before passing them to the callback.
+        assert invoke(1, 2, 3, 4, 5, callback_type(lambda *args: sum(args))) == 55
+        stdcall = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_int)(lambda value: value + 1)
+        assert stdcall(41) == 42
+
+    if importlib.util.find_spec("_decimal") is not None:
+        import _decimal
+        import decimal
+        import locale
+
+        assert decimal.Decimal is _decimal.Decimal
+        value = decimal.Decimal("1.25") + decimal.Decimal("2.75")
+        assert value == 4
+        assert format(value, "n") == "4.00"
+        assert locale.localeconv()["decimal_point"]
+
+    if importlib.util.find_spec("_sqlite3") is not None:
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as directory:
+            name = "caf\xe9.db"
+            if name.encode("mbcs", "replace").decode("mbcs") != name:
+                name = "test.db"
+            database = os.path.join(directory, name)
+            value = "caf\xe9 \U0001f40d"
+            with contextlib.closing(sqlite3.connect(database)) as db:
+                db.execute("CREATE TABLE sample (value TEXT)")
+                db.execute("INSERT INTO sample VALUES (?)", (value,))
+                db.commit()
+            with contextlib.closing(sqlite3.connect(database)) as db:
+                assert db.execute("SELECT value FROM sample").fetchone() == (value,)
+            assert name in os.listdir(directory)
+            if sys.getwindowsversion().platform == 1:
+                bad_path = os.path.join(directory, "\U0001f40d.db")
+                try:
+                    with contextlib.closing(sqlite3.connect(bad_path)):
+                        raise AssertionError("accepted a SQLite filename outside the ANSI code page")
+                except (sqlite3.OperationalError, MemoryError):
+                    # SQLite can report filename conversion failure as SQLITE_NOMEM.
+                    assert os.listdir(directory) == [name]
 
     address = "127.0.0.1"
     packed = b"\x7f\0\0\x01"

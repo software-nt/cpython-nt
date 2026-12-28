@@ -12,7 +12,6 @@ if sys.platform != "win32":
 from ctypes import COMError, CopyComPointer, HRESULT
 
 
-COINIT_APARTMENTTHREADED = 0x2
 CLSCTX_SERVER = 5
 S_OK = 0
 OUT = 2
@@ -63,6 +62,7 @@ ole32.CoUninitialize.restype = None
 IID_IUnknown = create_guid("{00000000-0000-0000-C000-000000000046}")
 IID_IStream = create_guid("{0000000C-0000-0000-C000-000000000046}")
 IID_IPersist = create_guid("{0000010C-0000-0000-C000-000000000046}")
+IID_IPersistFile = create_guid("{0000010B-0000-0000-C000-000000000046}")
 CLSID_ShellLink = create_guid("{00021401-0000-0000-C000-000000000046}")
 
 # https://learn.microsoft.com/en-us/windows/win32/api/unknwn/nf-unknwn-iunknown-queryinterface(refiid_void)
@@ -81,12 +81,13 @@ proto_get_class_id = create_proto_com_method(
 
 def create_shelllink_persist(typ):
     ppst = typ()
+    # Shell Links expose the inherited IPersist methods through IPersistFile.
     # https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-cocreateinstance
     ole32.CoCreateInstance(
         byref(CLSID_ShellLink),
         None,
         CLSCTX_SERVER,
-        byref(IID_IPersist),
+        byref(IID_IPersistFile),
         byref(ppst),
     )
     return ppst
@@ -94,8 +95,8 @@ def create_shelllink_persist(typ):
 
 class ForeignFunctionsThatWillCallComMethodsTests(unittest.TestCase):
     def setUp(self):
-        # https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-coinitializeex
-        ole32.CoInitializeEx(None, COINIT_APARTMENTTHREADED)
+        # CoInitialize selects the single-threaded apartment.
+        ole32.CoInitialize(None)
 
     def tearDown(self):
         # https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-couninitialize
@@ -187,7 +188,7 @@ class ForeignFunctionsThatWillCallComMethodsTests(unittest.TestCase):
 
 class CopyComPointerTests(unittest.TestCase):
     def setUp(self):
-        ole32.CoInitializeEx(None, COINIT_APARTMENTTHREADED)
+        ole32.CoInitialize(None)
 
         class IUnknown(c_void_p):
             QueryInterface = proto_query_interface(None, IID_IUnknown)

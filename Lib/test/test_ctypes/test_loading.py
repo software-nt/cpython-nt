@@ -175,8 +175,8 @@ class LoaderTest(unittest.TestCase):
                 with self.subTest(command):
                     subprocess.check_output(
                         [sys.executable, "-c",
-                         "from ctypes import *; import nt;" + command],
-                        cwd=tmp
+                         "from ctypes import *; import nt, os;" + command],
+                        cwd=tmp,
                     )
 
             def should_fail(command):
@@ -188,6 +188,18 @@ class LoaderTest(unittest.TestCase):
                             cwd=tmp, stderr=subprocess.STDOUT,
                         )
 
+            def should_reject_unsupported(command):
+                should_pass(f"""
+try:
+    {command}
+except OSError as error:
+    assert error.winerror == 120, error
+else:
+    raise AssertionError('the requested loader policy was accepted')
+""")
+
+            has_search_flags = hasattr(ctypes.windll.kernel32, 'AddDllDirectory')
+
             # Default load should not find this in CWD
             should_fail("WinDLL('_sqlite3.dll')")
 
@@ -196,11 +208,16 @@ class LoaderTest(unittest.TestCase):
 
             # Insecure load flags should succeed
             # Clear the DLL directory to avoid safe search settings propagating
-            should_pass("windll.kernel32.SetDllDirectoryW(None); WinDLL('_sqlite3.dll', winmode=0)")
+            should_pass("getattr(windll.kernel32, 'SetDllDirectoryW', "
+                        "lambda _: None)(None); WinDLL('_sqlite3.dll', winmode=0)")
 
             # Full path load without DLL_LOAD_DIR shouldn't find dependency
-            should_fail("WinDLL(nt._getfullpathname('_sqlite3.dll'), " +
-                        "winmode=nt._LOAD_LIBRARY_SEARCH_SYSTEM32)")
+            system32_only = ("WinDLL(nt._getfullpathname('_sqlite3.dll'), "
+                             "winmode=nt._LOAD_LIBRARY_SEARCH_SYSTEM32)")
+            if has_search_flags:
+                should_fail(system32_only)
+            else:
+                should_reject_unsupported(system32_only)
 
             # Full path load with DLL_LOAD_DIR should succeed
             should_pass("WinDLL(nt._getfullpathname('_sqlite3.dll'), " +
@@ -208,8 +225,11 @@ class LoaderTest(unittest.TestCase):
                         "nt._LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR)")
 
             # User-specified directory should succeed
-            should_pass("import os; p = os.add_dll_directory(os.getcwd());" +
-                        "WinDLL('_sqlite3.dll'); p.close()")
+            if has_search_flags:
+                should_pass("p = os.add_dll_directory(os.getcwd());"
+                            "WinDLL('_sqlite3.dll'); p.close()")
+            else:
+                should_reject_unsupported("os.add_dll_directory(os.getcwd())")
 
 
 if __name__ == "__main__":

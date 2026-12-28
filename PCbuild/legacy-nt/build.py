@@ -80,14 +80,16 @@ def project_sources(name, **properties):
         yield (WINDOWS / source).resolve()
 
 
-def core_sources():
+def core_sources(with_zlib):
     for source in project_sources("pythoncore"):
-        if "_Simd" not in source.stem and source.name != "zlibmodule.c":
+        if "_Simd" in source.stem:
+            continue
+        if with_zlib or source.name != "zlibmodule.c":
             yield source
     yield ROOT / "Modules/unicodedata.c"
 
 
-def compile_core(target, common, work, jobs):
+def compile_core(target, common, work, jobs, zlib_flags):
     objects = work / "obj"
     logs = work / "logs"
     objects.mkdir(exist_ok=True)
@@ -100,6 +102,10 @@ def compile_core(target, common, work, jobs):
         "mmapmodule.c": ["-DDONT_USE_SEH"],
         "posixmodule.c": ["-Dgetpid=_getpid", "-include", "process.h"],
     }
+    if zlib_flags:
+        per_source["zlibmodule.c"] = zlib_flags
+        per_source["config.c"] = ["-D_Py_HAVE_ZLIB"]
+
     def compile_source(source):
         name = source.relative_to(ROOT).as_posix().replace("/", "_")
         obj = objects / (name + ".o")
@@ -115,7 +121,7 @@ def compile_core(target, common, work, jobs):
         return obj
 
     with ThreadPoolExecutor(max_workers=jobs) as pool:
-        compiled = list(pool.map(compile_source, core_sources()))
+        compiled = list(pool.map(compile_source, core_sources(bool(zlib_flags))))
     if None in compiled:
         raise SystemExit("Legacy core compilation failed")
     print(f"Compiled {len(compiled)} core objects", flush=True)
@@ -160,6 +166,69 @@ def import_redirects(nm, response, work, fallbacks):
         encoding="ascii",
     )
     return redirects, stubs
+
+
+def zlib_configuration(source, work):
+    headers = work / "zlib-headers"
+    headers.mkdir(exist_ok=True)
+    for name in ("zlib.h", "zconf.h"):
+        template = (source / (name + ".in")).read_text(encoding="utf-8")
+        (headers / name).write_text(
+            template.replace("@ZLIB_SYMBOL_PREFIX@", ""), encoding="utf-8"
+        )
+    shutil.copyfile(source / "zlib_name_mangling.h.empty",
+                    headers / "zlib_name_mangling.h")
+    return [
+        f"-I{headers}", f"-I{source}", "-DZLIB_COMPAT",
+        "-DDISABLE_RUNTIME_CPU_DETECTION", "-DHAVE_BUILTIN_CTZ",
+        "-DHAVE_BUILTIN_ASSUME_ALIGNED",
+    ]
+
+
+def build_zlib(target, source, work, flags):
+    project = ET.parse(WINDOWS / "zlib-ng.vcxproj")
+    objects = []
+    for group in project.findall("ms:ItemGroup", MSBUILD_NS):
+        if "Condition" in group.attrib:
+            continue
+        for item in group.findall("ms:ClCompile[@Include]", MSBUILD_NS):
+            path = item.attrib["Include"].removeprefix("$(zlibNgDir)\\")
+            file = source / path
+            if file.name in ("cpu_features.c", "functable.c"):
+                continue  # This configuration uses the generic routines directly.
+            obj = work / f"zlib-{file.stem}.o"
+            subprocess.run([*target, *flags, "-O2", "-c", file, "-o", obj],
+                           check=True)
+            objects.append(obj)
+    return objects
+
+
+def build_libffi(target, source, work):
+    headers = work / "libffi"
+    headers.mkdir(exist_ok=True)
+    template = (source / "include/ffi.h.in").read_text(encoding="utf-8")
+    for key, value in {
+        "VERSION": "3.4.4",
+        "TARGET": "X86_WIN32",
+        "HAVE_LONG_DOUBLE": "1",
+        "FFI_EXEC_TRAMPOLINE_TABLE": "0",
+    }.items():
+        template = template.replace(f"@{key}@", value)
+    (headers / "ffi.h").write_text(template, encoding="utf-8")
+    shutil.copyfile(HERE / "libffi_config.h", headers / "fficonfig.h")
+    includes = [f"-I{headers}", f"-I{source / 'src/x86'}", f"-I{source / 'include'}"]
+    objects = []
+    for name in (
+        "src/prep_cif.c", "src/types.c", "src/closures.c", "src/tramp.c",
+        "src/x86/ffi.c", "src/x86/sysv.S",
+    ):
+        obj = headers / (Path(name).stem + ".o")
+        subprocess.run([
+            *target, "-O2", "-DFFI_BUILDING", "-DFFI_STATIC_BUILD",
+            *includes, "-c", source / name, "-o", obj,
+        ], check=True)
+        objects.append(obj)
+    return includes, objects
 
 
 def build_stable_abi(clang, linker, version, package, work):
@@ -214,7 +283,10 @@ def build_test_extensions(target, link, common, import_library, package, work, w
     ], check=True)
 
 
-def build_extensions(target, link, common, import_library, package, work, win9x):
+def build_extensions(target, link, common, import_library, package, work,
+                     win9x, externals, universal=False):
+    dlls = package / "DLLs"
+    dlls.mkdir(exist_ok=True)
     modules = {
         "_asyncio": [],
         "_multiprocessing": ["-lws2_32"],
@@ -228,27 +300,176 @@ def build_extensions(target, link, common, import_library, package, work, win9x)
         "_elementtree": ["-DXML_STATIC", f"-I{ROOT / 'Modules/expat'}"],
         "winsound": ["-lwinmm", "-luser32"],
     }
-    dlls = package / "DLLs"
-    dlls.mkdir(exist_ok=True)
+    properties = {}
+    extra_sources = {}
+    bzip2_source = externals.get("bzip2")
+    if bzip2_source is not None:
+        properties["bz2Dir"] = bzip2_source
+        modules["_bz2"] = [f"-I{bzip2_source}", "-D_FILE_OFFSET_BITS=64"]
+    zstd_source = externals.get("zstd")
+    if zstd_source is not None:
+        properties["zstdDir"] = zstd_source.as_posix() + "/"
+        modules["_zstd"] = [
+            "-DZSTD_DISABLE_ASM",
+            *(f"-I{zstd_source / 'lib' / directory}"
+              for directory in ("", "common", "compress", "decompress", "dictBuilder")),
+        ]
+        if universal:
+            # Resolve Vista condition variables at runtime. On older kernels,
+            # report the same parameter bounds as a single-threaded build.
+            source = zstd_source / "lib/compress/zstd_compress.c"
+            text = source.read_text(encoding="utf-8")
+            for old, new in (
+                ("ZSTD_bounds ZSTD_cParam_getBounds(ZSTD_cParameter param)\n{",
+                 "ZSTD_bounds ZSTD_cParam_getBounds(ZSTD_cParameter param)\n{\n"
+                 "    if (legacy_zstd_worker_parameter(param) && !legacy_zstd_threads()) {\n"
+                 "        ZSTD_bounds bounds = {0, 0, 0};\n"
+                 "        return bounds;\n    }"),
+                ("size_t ZSTD_CCtxParams_setParameter(ZSTD_CCtx_params* CCtxParams,\n"
+                 "                                    ZSTD_cParameter param, int value)\n{",
+                 "size_t ZSTD_CCtxParams_setParameter(ZSTD_CCtx_params* CCtxParams,\n"
+                 "                                    ZSTD_cParameter param, int value)\n{\n"
+                 "    RETURN_ERROR_IF(value != 0 && legacy_zstd_worker_parameter(param)\n"
+                 "                    && !legacy_zstd_threads(), parameter_unsupported,\n"
+                 '                    "Windows condition variables are unavailable");'),
+            ):
+                if text.count(old) != 1:
+                    raise ValueError("Zstandard parameter function not found")
+                text = text.replace(old, new)
+            generated = work / "zstd-compress-universal.c"
+            generated.write_text(text, encoding="utf-8")
+            extra_sources["_zstd"] = [generated]
+            modules["_zstd"].extend([
+                "-DZSTD_MULTITHREAD=1", "-include", HERE / "zstd_universal.h",
+            ])
+    xz_source = externals.get("xz")
+    if xz_source is not None:
+        headers = work / "xz-headers"
+        headers.mkdir(exist_ok=True)
+        shutil.copyfile(HERE / "lzma_config.h", headers / "config.h")
+        extra_sources["_lzma"] = list(project_sources(
+            "liblzma", lzmaDir=xz_source.as_posix() + "/"
+        ))
+        modules["_lzma"] = [
+            "-DHAVE_CONFIG_H", "-DLZMA_API_STATIC", "-D_FILE_OFFSET_BITS=64",
+            "-D__USE_MINGW_ANSI_STDIO=0",
+            f"-I{headers}", f"-I{xz_source}", f"-I{xz_source / 'src/common'}",
+            *(f"-I{xz_source / 'src/liblzma' / directory}" for directory in (
+                "api", "common", "check", "delta", "lz", "lzma", "rangecoder", "simple",
+            )),
+        ]
+    mpdecimal_source = externals.get("mpdecimal")
+    if mpdecimal_source is not None:
+        headers = work / "mpdecimal-headers"
+        headers.mkdir(exist_ok=True)
+        (headers / "mpdecimal.h").write_text(
+            '#include "mpdecimal32vc.h"\n', encoding="ascii"
+        )
+        properties["mpdecimalDir"] = mpdecimal_source
+        modules["_decimal"] = [
+            "-DBUILD_LIBMPDEC", "-DCONFIG_32", "-DANSI", "-D__USE_MINGW_ANSI_STDIO=0",
+            f"-I{headers}", f"-I{mpdecimal_source / 'libmpdec'}",
+        ]
     tls = [HERE / "win9x_no_image_tls.c"] if win9x else []
-    for name, flags in modules.items():
+    sqlite_source = externals.get("sqlite")
+    if sqlite_source is not None:
+        sqlite_import = work / "libsqlite3.dll.a"
+        sqlite_flags = []
+        sqlite_amalgamation = sqlite_source / "sqlite3.c"
+        if universal:
+            # Keep both Windows backends. Older kernels need seek-based I/O
+            # and must not advertise the NT-only WAL/mmap file methods.
+            text = sqlite_amalgamation.read_text(encoding="utf-8")
+            for name in ("winIoMethod", "winIoNolockMethod"):
+                old = f"static const sqlite3_io_methods {name} = {{"
+                if text.count(old) != 1:
+                    raise ValueError(f"SQLite I/O table not found: {name}")
+                text = text.replace(old, old.replace("const ", ""))
+            old = "SQLITE_API int sqlite3_os_init(void){\n  static sqlite3_vfs winVfs = {"
+            if text.count(old) != 1:
+                raise ValueError("SQLite Windows VFS initialization not found")
+            text = text.replace(old,
+                "SQLITE_API int sqlite3_os_init(void){\n"
+                "  if( !osIsNT() ){\n"
+                "    winIoMethod.iVersion = winIoNolockMethod.iVersion = 1;\n"
+                "  }\n  static sqlite3_vfs winVfs = {")
+            sqlite_amalgamation = work / "sqlite3-universal.c"
+            sqlite_amalgamation.write_text(text, encoding="utf-8")
+            sqlite_flags = ["-DSQLITE_OS_WINNT=1", "-DSQLITE_WIN32_GETVERSIONEX=1",
+                            "-DSQLITE_LEGACY_UNIVERSAL", "-include", HERE / "sqlite_win9x.h"]
+        elif win9x:
+            sqlite_flags = [
+                "-DSQLITE_OS_WINNT=0", "-DSQLITE_WIN32_NO_OVERLAPPED",
+                "-DSQLITE_OMIT_WAL", "-DSQLITE_MAX_MMAP_SIZE=0",
+                "-include", HERE / "sqlite_win9x.h",
+            ]
         subprocess.run([
-            *target, *link, *common, "-shared", *project_sources(name),
-            *tls, import_library, *flags, "-o", dlls / (name + ".pyd"),
+            *target, *link, "-O2", "-shared", "-DSQLITE_API=__declspec(dllexport)",
+            *("-DSQLITE_" + option for option in (
+                "ENABLE_MATH_FUNCTIONS", "ENABLE_FTS4", "ENABLE_FTS5",
+                "ENABLE_PERCENTILE", "ENABLE_RTREE", "OMIT_AUTOINIT",
+            )),
+            *sqlite_flags, *tls, sqlite_amalgamation,
+            f"-Wl,--out-implib,{sqlite_import}", "-o", dlls / "sqlite3.dll",
         ], check=True)
-    wmi_tls = []
-    if win9x:
-        obj = work / "wmi-no-image-tls.o"
-        subprocess.run([*target, *common, "-c", *tls, "-o", obj], check=True)
-        wmi_tls = [obj]
-    cpp_flags = ["-std=c++17", "-fno-exceptions", "-fno-rtti",
-                 *(flag for flag in common if flag != "-std=c11")]
-    subprocess.run([
-        *target, *link, *cpp_flags, "-shared", *project_sources("_wmi"),
-        *wmi_tls, import_library, "-lole32", "-loleaut32", "-lwbemuuid", "-ladvapi32",
-        "-o", dlls / "_wmi.pyd",
-    ], check=True)
-
+        modules["_sqlite3"] = [
+            f"-I{sqlite_source}", "-DPY_SQLITE_HAVE_SERIALIZE",
+            "-DPY_SQLITE_ENABLE_LOAD_EXTENSION", sqlite_import,
+        ]
+    libffi_source = externals.get("libffi")
+    if libffi_source is not None:
+        includes, extra_sources["_ctypes"] = build_libffi(target, libffi_source, work)
+        modules["_ctypes"] = [
+            *includes, "-D__USE_MINGW_ANSI_STDIO=0", "-DFFI_STATIC_BUILD",
+            "-DUSING_MALLOC_CLOSURE_DOT_C=1", "-DHAVE_FFI_PREP_CLOSURE_LOC=1",
+            "-lole32", "-loleaut32", "-luuid",
+        ]
+        extra_sources["_ctypes_test"] = [HERE / "ctypes_test_tls.c", HERE / "ctypes_test.def"]
+        if not win9x:
+            extra_sources["_ctypes_test"].append(HERE / "win9x_no_image_tls.c")
+        # Match the undecorated stdcall exports expected by the test DLL's callers.
+        modules["_ctypes_test"] = ["-femulated-tls", "-Wl,--kill-at", "-loleaut32"]
+    openssl = externals.get("openssl")
+    if openssl is not None:
+        crypto = openssl / "lib/libcrypto.dll.a"
+        ssl = openssl / "lib/libssl.dll.a"
+        modules["_hashlib"] = [f"-I{openssl / 'include'}", crypto]
+        modules["_ssl"] = [f"-I{openssl / 'include'}", ssl, crypto, "-lws2_32"]
+        for name in ("libcrypto-3.dll", "libssl-3.dll"):
+            shutil.copy2(openssl / "bin" / name, dlls)
+    tcltk = externals.get("tcltk")
+    if tcltk is not None:
+        modules["_tkinter"] = [
+            "-DWITH_APPINIT", f"-I{tcltk / 'include'}", tcltk / "lib/libtk85.dll.a",
+            tcltk / "lib/libtcl85.dll.a",
+        ]
+        for name in ("tcl85.dll", "tk85.dll"):
+            shutil.copy2(tcltk / "bin" / name, dlls)
+        for name in ("tcl8.5", "tk8.5"):
+            shutil.copytree(tcltk / "lib" / name, package / "lib" / name,
+                            dirs_exist_ok=True)
+    for name, flags in modules.items():
+        sources = list(project_sources(name, **properties))
+        if name == "_zstd" and universal:
+            sources = [source for source in sources if source.name != "zstd_compress.c"]
+        subprocess.run([
+            *target, *link, *common, "-shared", *sources,
+            *extra_sources.get(name, ()), *tls, import_library, *flags,
+            "-o", dlls / (name + ".pyd"),
+        ], check=True)
+    if not win9x or universal:
+        wmi_tls = []
+        if win9x:
+            obj = work / "wmi-no-image-tls.o"
+            subprocess.run([*target, *common, "-c", *tls, "-o", obj], check=True)
+            wmi_tls = [obj]
+        cpp_flags = ["-std=c++17", "-fno-exceptions", "-fno-rtti",
+                     *(flag for flag in common if flag != "-std=c11")]
+        subprocess.run([
+            *target, *link, *cpp_flags, "-shared", *project_sources("_wmi"),
+            *wmi_tls, import_library, "-lole32", "-loleaut32", "-lwbemuuid", "-ladvapi32",
+            "-o", dlls / "_wmi.pyd",
+        ], check=True)
 
 def package_stdlib(package, include_tests):
     def ignore(directory, names):
@@ -279,9 +500,23 @@ def main():
     profiles.add_argument("--nt-only", action="store_true",
                           help="build the NT-only diagnostic configuration")
     profiles.add_argument("--win9x", action="store_true",
-                          help="build the Win9x diagnostic configuration")
+                          help="build the Win9x-only diagnostic configuration")
     parser.add_argument("--test-modules", "--test-limited-api", action="store_true",
                         help="include CPython's native test modules and embedding executable")
+    parser.add_argument("--zlib-ng", type=Path,
+                        help="zlib-ng source tree for built-in zlib")
+    parser.add_argument("--bzip2", type=Path, help="bzip2 source tree for the _bz2 extension")
+    parser.add_argument("--zstd", type=Path, help="Zstandard source tree for the _zstd extension")
+    parser.add_argument("--xz", type=Path, help="XZ source tree for the _lzma extension")
+    parser.add_argument("--mpdecimal", type=Path,
+                        help="mpdecimal source tree for the _decimal extension")
+    parser.add_argument("--sqlite", type=Path, help="SQLite amalgamation for the _sqlite3 extension")
+    parser.add_argument("--libffi", type=Path,
+                        help="libffi 3.4.4 source tree for _ctypes and _ctypes_test")
+    parser.add_argument("--openssl", type=Path,
+                        help="OpenSSL prefix produced by build_openssl.py for _ssl and _hashlib")
+    parser.add_argument("--tcltk", type=Path,
+                        help="Tcl/Tk prefix produced by build_tcltk.py for _tkinter")
     args = parser.parse_args()
     args.universal = args.universal or not (args.nt_only or args.win9x)
     include_win9x = args.win9x or args.universal
@@ -304,6 +539,44 @@ def main():
             parser.error(f"tool not found: {path}")
     if not (sysroot / "i686-w64-mingw32").is_dir():
         parser.error(f"expected an i686 MinGW-w64 sysroot: {sysroot}")
+    externals = {}
+    for name, header in (
+        ("zlib_ng", "zlib.h.in"),
+        ("bzip2", "bzlib.h"),
+        ("zstd", "lib/zstd.h"),
+        ("xz", "windows/config.h"),
+        ("mpdecimal", "libmpdec/mpdecimal32vc.h"),
+        ("sqlite", "sqlite3.c"),
+        ("libffi", "include/ffi.h.in"),
+    ):
+        path = getattr(args, name)
+        if path is not None:
+            path = path.resolve()
+            if not (path / header).is_file():
+                parser.error(f"missing {header} in --{name.replace('_', '-')} source tree: {path}")
+            externals[name] = path
+    if args.openssl is not None:
+        openssl = args.openssl.resolve()
+        for path in (
+            "include/openssl/ssl.h", "include/openssl/configuration.h",
+            "bin/libcrypto-3.dll", "bin/libssl-3.dll",
+            "lib/libcrypto.dll.a", "lib/libssl.dll.a",
+        ):
+            if not (openssl / path).is_file():
+                parser.error(f"missing {path} in --openssl prefix: {openssl}")
+        externals["openssl"] = openssl
+    if args.tcltk is not None:
+        tcltk = args.tcltk.resolve()
+        for path in (
+            "include/tcl.h", "include/tk.h", "bin/tcl85.dll", "bin/tk85.dll",
+            "lib/libtcl85.dll.a", "lib/libtk85.dll.a",
+            "lib/tcl8.5/init.tcl", "lib/tk8.5/tk.tcl",
+        ):
+            if not (tcltk / path).is_file():
+                parser.error(f"missing {path} in --tcltk prefix: {tcltk}")
+        externals["tcltk"] = tcltk
+    zlib_source = externals.get("zlib_ng")
+
     major, minor = python_version()
     version = major + minor
     frozen = freeze(msbuild, sys.executable, version, args.jobs)
@@ -348,10 +621,12 @@ def main():
             package / "PYUTIME.COM",
         ], check=True)
     common.extend(compat_flags)
+    zlib_flags = zlib_configuration(zlib_source, work) if zlib_source else []
     response = compile_core(
         target, [*common, "-DPy_BUILD_CORE", "-DPy_BUILD_CORE_BUILTIN", "-D_USRDLL"],
-        work, args.jobs,
+        work, args.jobs, zlib_flags,
     )
+    zlib_objects = build_zlib(target, zlib_source, work, zlib_flags) if zlib_source else []
     fallbacks = FALLBACKS | WIN9X_FALLBACKS if include_win9x else FALLBACKS
     redirects, stubs = import_redirects(nm, response, work, fallbacks)
     link = [
@@ -362,7 +637,7 @@ def main():
     import_library = work / f"libpython{version}.dll.a"
     subprocess.run([
         *target, *link, "-shared", "-o", package / f"python{version}.dll",
-        f"@{response}", redirects, stubs, *compat_flags, *compat,
+        f"@{response}", redirects, stubs, *compat_flags, *compat, *zlib_objects,
         f"-Wl,--out-implib,{import_library}",
         "-lversion", "-lws2_32", "-lshlwapi", "-ladvapi32",
     ], check=True)
@@ -382,7 +657,7 @@ def main():
         windowed, import_library, resource, "-o", package / "pythonw.exe",
     ], check=True)
     build_extensions(target, link, common, import_library, package, work,
-                     include_win9x)
+                     include_win9x, externals, args.universal)
     build_stable_abi(clang, lld_link, version, package, work)
     if args.test_modules:
         build_test_extensions(target, link, common, import_library, package,

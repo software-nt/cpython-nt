@@ -1,0 +1,329 @@
+--- a/crypto/async/arch/async_win.c
++++ b/crypto/async/arch/async_win.c
+@@ -15,9 +15,17 @@
+ #include <windows.h>
+ #include "internal/cryptlib.h"
+ 
++typedef BOOL (WINAPI *convert_fiber_to_thread_fn)(void);
++
++static convert_fiber_to_thread_fn convert_fiber_to_thread(void)
++{
++    return (convert_fiber_to_thread_fn)GetProcAddress(
++        GetModuleHandleA("kernel32.dll"), "ConvertFiberToThread");
++}
++
+ int ASYNC_is_capable(void)
+ {
+-    return 1;
++    return convert_fiber_to_thread() != NULL;
+ }
+ 
+ int ASYNC_set_mem_functions(ASYNC_stack_alloc_fn alloc_fn,
+@@ -41,7 +49,9 @@
+     if (ctx != NULL) {
+         async_fibre *fibre = &ctx->dispatcher;
+         if (fibre != NULL && fibre->fibre != NULL && fibre->converted) {
+-            ConvertFiberToThread();
++            convert_fiber_to_thread_fn convert = convert_fiber_to_thread();
++            if (convert != NULL)
++                convert();
+             fibre->fibre = NULL;
+         }
+     }
+@@ -49,6 +59,8 @@
+ 
+ int async_fibre_init_dispatcher(async_fibre *fibre)
+ {
++    if (!ASYNC_is_capable())
++        return 0;
+ #if defined(_WIN32_WINNT) && _WIN32_WINNT >= 0x600
+     fibre->fibre = ConvertThreadToFiberEx(NULL, FIBER_FLAG_FLOAT_SWITCH);
+ #else
+--- a/crypto/dso/dso_win32.c
++++ b/crypto/dso/dso_win32.c
+@@ -503,13 +503,14 @@
+         addr = t.p;
+     }
+ 
+-    if (!GetModuleHandleExW(
+-            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+-            (LPCWSTR)addr, &hModule)) {
++    /* Locate the image containing addr without acquiring a module reference. */
++    MEMORY_BASIC_INFORMATION image;
++    if (!VirtualQuery(addr, &image, sizeof(image)) || image.Type != MEM_IMAGE) {
+         ERR_raise_data(ERR_LIB_DSO, DSO_R_SYM_FAILURE, "Unable to get module handle (%lu)\n",
+             GetLastError());
+         goto out;
+     }
++    hModule = (HMODULE)image.AllocationBase;
+     wpath = (WCHAR *)OPENSSL_malloc(wpathSize * sizeof(WCHAR));
+     if (wpath == NULL) {
+         ERR_raise_data(ERR_LIB_DSO, DSO_R_NULL_HANDLE, "Path allocation failure (%lu)\n",
+--- a/crypto/init.c
++++ b/crypto/init.c
+@@ -135,7 +135,7 @@
+ 
+ #if !defined(OPENSSL_USE_NODELETE) \
+     && !defined(OPENSSL_NO_PINSHARED)
+-#if defined(DSO_WIN32) && !defined(_WIN32_WCE)
++#if defined(DSO_WIN32) && !defined(_WIN32_WCE) && _WIN32_WINNT >= 0x0501
+     {
+         HMODULE handle = NULL;
+         BOOL ret;
+@@ -708,7 +708,7 @@
+ #if !defined(OPENSSL_USE_NODELETE) \
+     && !defined(OPENSSL_NO_PINSHARED)
+     {
+-#if defined(DSO_WIN32) && !defined(_WIN32_WCE)
++#if defined(DSO_WIN32) && !defined(_WIN32_WCE) && _WIN32_WINNT >= 0x0501
+         HMODULE handle = NULL;
+         BOOL ret;
+         union {
+--- a/crypto/o_fopen.c
++++ b/crypto/o_fopen.c
+@@ -31,6 +31,9 @@
+ #if !defined(OPENSSL_NO_STDIO)
+ 
+ #include <stdio.h>
++#if defined(_WIN32)
++#include "internal/legacy_openssl_file.h"
++#endif
+ #ifdef __DJGPP__
+ #include <unistd.h>
+ #endif
+@@ -45,6 +48,10 @@
+ 
+     if (filename == NULL)
+         return NULL;
++#if defined(_WIN32)
++    if (!check_winnt())
++        return legacy_openssl_fopen(filename, mode);
++#endif
+ #if defined(_WIN32) && defined(CP_UTF8)
+     len_0 = (int)strlen(filename) + 1;
+ 
+--- a/crypto/thread/arch/thread_win.c
++++ b/crypto/thread/arch/thread_win.c
+@@ -117,7 +117,10 @@
+     CRITICAL_SECTION *mutex_p;
+ 
+     mutex_p = (CRITICAL_SECTION *)mutex;
+-    if (TryEnterCriticalSection(mutex_p))
++    typedef BOOL (WINAPI *try_enter_fn)(LPCRITICAL_SECTION);
++    try_enter_fn try_enter = (try_enter_fn)GetProcAddress(
++        GetModuleHandleA("kernel32.dll"), "TryEnterCriticalSection");
++    if (try_enter != NULL && try_enter(mutex_p))
+         return 1;
+ 
+     return 0;
+--- a/crypto/threads_win.c
++++ b/crypto/threads_win.c
+@@ -446,7 +446,7 @@
+         /* Don't set error, to avoid recursion blowup. */
+         return NULL;
+ 
+-#if !defined(_WIN32_WCE)
++#if !defined(_WIN32_WCE) && _WIN32_WINNT >= 0x0500
+     /* 0x400 is the spin count value suggested in the documentation */
+     if (!InitializeCriticalSectionAndSpinCount(lock, 0x400)) {
+         OPENSSL_free(lock);
+--- /dev/null
++++ b/include/internal/legacy_crypt32.h
+@@ -0,0 +1,19 @@
++#ifndef LEGACY_CRYPT32_H
++#define LEGACY_CRYPT32_H
++
++#include <windows.h>
++#include <wincrypt.h>
++#include <string.h>
++
++static HMODULE legacy_load_crypt32(void)
++{
++    char path[MAX_PATH];
++    UINT length = GetSystemDirectoryA(path, sizeof(path));
++    static const char suffix[] = "\\CRYPT32.DLL";
++    if (length == 0 || length > sizeof(path) - sizeof(suffix))
++        return NULL;
++    memcpy(path + length, suffix, sizeof(suffix));
++    return LoadLibraryA(path);
++}
++
++#endif
+--- /dev/null
++++ b/include/internal/legacy_openssl_file.h
+@@ -0,0 +1,47 @@
++/* Win9x may lack the UTF-8 code page and the wide CRT file open. */
++#include <errno.h>
++#include <openssl/asn1.h>
++
++static FILE *legacy_openssl_fopen(const char *filename, const char *mode)
++{
++    WCHAR wide[MAX_PATH], decoded[MAX_PATH];
++    char narrow[MAX_PATH];
++    size_t bytes = strlen(filename);
++    if (bytes > 3 * (MAX_PATH - 1)) {
++        errno = ENAMETOOLONG;
++        return NULL;
++    }
++
++    int remaining = (int)bytes, used = 0;
++    while (remaining > 0) {
++        unsigned long value;
++        int count = UTF8_getc((const unsigned char *)filename, remaining, &value);
++        if (count <= 0 || value > 0xffff) {
++            errno = EILSEQ;
++            return NULL;
++        }
++        if (used == MAX_PATH - 1) {
++            errno = ENAMETOOLONG;
++            return NULL;
++        }
++        wide[used++] = (WCHAR)value;
++        filename += count;
++        remaining -= count;
++    }
++    wide[used] = L'\0';
++
++    BOOL substituted = FALSE;
++    int length = WideCharToMultiByte(CP_ACP, 0, wide, -1, narrow, sizeof(narrow),
++                                     NULL, &substituted);
++    if (length == 0) {
++        errno = GetLastError() == ERROR_INSUFFICIENT_BUFFER ? ENAMETOOLONG : EILSEQ;
++        return NULL;
++    }
++    if (substituted ||
++        MultiByteToWideChar(CP_ACP, 0, narrow, length, decoded, MAX_PATH) != used + 1 ||
++        memcmp(wide, decoded, (used + 1) * sizeof(*wide)) != 0) {
++        errno = EILSEQ;
++        return NULL;
++    }
++    return fopen(narrow, mode);
++}
+--- a/include/internal/thread_arch.h
++++ b/include/internal/thread_arch.h
+@@ -24,7 +24,7 @@
+ #elif defined(OPENSSL_THREADS) && defined(OPENSSL_SYS_WINDOWS) && defined(_WIN32_WINNT)
+ #if _WIN32_WINNT >= 0x0600
+ #define OPENSSL_THREADS_WINNT
+-#elif _WIN32_WINNT >= 0x0501
++#elif _WIN32_WINNT >= 0x0400
+ #define OPENSSL_THREADS_WINNT
+ #define OPENSSL_THREADS_WINNT_LEGACY
+ #else
+--- a/providers/implementations/rands/seeding/rand_win.c
++++ b/providers/implementations/rands/seeding/rand_win.c
+@@ -86,8 +86,13 @@
+     if (buffer != NULL) {
+         size_t bytes = 0;
+         /* poll the CryptoAPI PRNG */
++#if _WIN32_WINNT < 0x0501
++        if (CryptAcquireContextA(&hProvider, NULL, NULL, PROV_RSA_FULL,
++                CRYPT_VERIFYCONTEXT)
++#else
+         if (CryptAcquireContextW(&hProvider, NULL, NULL, PROV_RSA_FULL,
+                 CRYPT_VERIFYCONTEXT | CRYPT_SILENT)
++#endif
+             != 0) {
+             if (CryptGenRandom(hProvider, bytes_needed, buffer) != 0)
+                 bytes = bytes_needed;
+@@ -106,9 +111,15 @@
+     if (buffer != NULL) {
+         size_t bytes = 0;
+         /* poll the Pentium PRG with CryptoAPI */
++#if _WIN32_WINNT < 0x0501
++        if (CryptAcquireContextA(&hProvider, NULL,
++                "Intel Hardware Cryptographic Service Provider", PROV_INTEL_SEC,
++                CRYPT_VERIFYCONTEXT)
++#else
+         if (CryptAcquireContextW(&hProvider, NULL,
+                 INTEL_DEF_PROV, PROV_INTEL_SEC,
+                 CRYPT_VERIFYCONTEXT | CRYPT_SILENT)
++#endif
+             != 0) {
+             if (CryptGenRandom(hProvider, bytes_needed, buffer) != 0)
+                 bytes = bytes_needed;
+--- a/providers/implementations/storemgmt/winstore_store.c
++++ b/providers/implementations/storemgmt/winstore_store.c
+@@ -27,7 +27,7 @@
+ #ifdef __CYGWIN__
+ #include <windows.h>
+ #endif
+-#include <wincrypt.h>
++#include "internal/legacy_crypt32.h"
+ 
+ enum {
+     STATE_IDLE,
+@@ -41,6 +41,10 @@
+     unsigned char *subject;
+     size_t subject_len;
+ 
++    HMODULE crypt32;
++    __typeof__(&CertCloseStore) close_store;
++    __typeof__(&CertFindCertificateInStore) find_cert;
++    __typeof__(&CertFreeCertificateContext) free_cert;
+     HCERTSTORE win_store;
+     const CERT_CONTEXT *win_ctx;
+     int state;
+@@ -51,7 +55,7 @@
+ static void winstore_win_reset(struct winstore_ctx_st *ctx)
+ {
+     if (ctx->win_ctx != NULL) {
+-        CertFreeCertificateContext(ctx->win_ctx);
++        ctx->free_cert(ctx->win_ctx);
+         ctx->win_ctx = NULL;
+     }
+ 
+@@ -68,7 +72,7 @@
+     name.cbData = ctx->subject_len;
+     name.pbData = ctx->subject;
+ 
+-    ctx->win_ctx = (name.cbData == 0 ? NULL : CertFindCertificateInStore(ctx->win_store, X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, 0, CERT_FIND_SUBJECT_NAME, &name, ctx->win_ctx));
++    ctx->win_ctx = (name.cbData == 0 ? NULL : ctx->find_cert(ctx->win_store, X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, 0, CERT_FIND_SUBJECT_NAME, &name, ctx->win_ctx));
+ 
+     ctx->state = (ctx->win_ctx == NULL) ? STATE_EOF : STATE_READ;
+ }
+@@ -85,14 +89,29 @@
+         return NULL;
+ 
+     ctx->provctx = provctx;
+-    ctx->win_store = CertOpenSystemStoreW(0, L"ROOT");
+-    if (ctx->win_store == NULL) {
+-        OPENSSL_free(ctx);
+-        return NULL;
+-    }
++    ctx->crypt32 = legacy_load_crypt32();
++    if (ctx->crypt32 == NULL)
++        goto error;
++    __typeof__(&CertOpenSystemStoreA) open_store =
++        (__typeof__(open_store))GetProcAddress(ctx->crypt32, "CertOpenSystemStoreA");
++    ctx->close_store = (__typeof__(ctx->close_store))GetProcAddress(ctx->crypt32, "CertCloseStore");
++    ctx->find_cert = (__typeof__(ctx->find_cert))GetProcAddress(ctx->crypt32, "CertFindCertificateInStore");
++    ctx->free_cert = (__typeof__(ctx->free_cert))GetProcAddress(ctx->crypt32, "CertFreeCertificateContext");
++    if (open_store == NULL || ctx->close_store == NULL ||
++        ctx->find_cert == NULL || ctx->free_cert == NULL)
++        goto error;
++    ctx->win_store = open_store(0, "ROOT");
++    if (ctx->win_store == NULL)
++        goto error;
+ 
+     winstore_win_reset(ctx);
+     return ctx;
++
++error:
++    if (ctx->crypt32 != NULL)
++        FreeLibrary(ctx->crypt32);
++    OPENSSL_free(ctx);
++    return NULL;
+ }
+ 
+ static void *winstore_attach(void *provctx, OSSL_CORE_BIO *cin)
+@@ -322,7 +341,8 @@
+     struct winstore_ctx_st *ctx = loaderctx;
+ 
+     winstore_win_reset(ctx);
+-    CertCloseStore(ctx->win_store, 0);
++    ctx->close_store(ctx->win_store, 0);
++    FreeLibrary(ctx->crypt32);
+     OSSL_DECODER_CTX_free(ctx->dctx);
+     OPENSSL_free(ctx->propq);
+     OPENSSL_free(ctx->subject);

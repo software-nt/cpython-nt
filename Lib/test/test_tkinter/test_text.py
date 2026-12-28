@@ -1,7 +1,7 @@
 import unittest
 import tkinter
 from tkinter import TclError
-from test.support import requires
+from test.support import requires, SHORT_TIMEOUT, sleeping_retry
 from test.test_tkinter.support import setUpModule  # noqa: F401
 from test.test_tkinter.support import AbstractTkTest, requires_tk
 
@@ -35,8 +35,39 @@ class TextTest(AbstractTkTest, unittest.TestCase):
         # sync(command) schedules a one-shot callback.
         events = []
         text.sync(command=lambda: events.append('synced'))
+        for _ in sleeping_retry(SHORT_TIMEOUT):
+            text.update()
+            if events:
+                break
         text.update()
         self.assertEqual(events, ['synced'])
+
+    def test_sync_pending_line_heights(self):
+        text = self.text
+        self.require_mapped(text)
+        text.sync()
+        height = text.count('1.0', 'end', 'ypixels')[0]
+        text.insert('1.0', 'Lorem ipsum\n' * 200)
+        self.assertIs(text.pendingsync(), True)
+        text.sync()
+        self.assertIs(text.pendingsync(), False)
+        self.assertGreater(text.count('1.0', 'end', 'ypixels')[0], height)
+
+    def test_sync_callback_after_layout(self):
+        text = self.text
+        self.require_mapped(text)
+        text.insert('1.0', 'Lorem ipsum\n' * 200)
+        self.assertIs(text.pendingsync(), True)
+        calls = []
+        text.sync(command=lambda: calls.append(text.count('1.0', 'end', 'ypixels')))
+        self.assertEqual(calls, [])
+        for _ in sleeping_retry(SHORT_TIMEOUT):
+            text.update()
+            if calls:
+                break
+        text.update()
+        self.assertIs(text.pendingsync(), False)
+        self.assertEqual(calls, [text.count('1.0', 'end', 'ypixels')])
 
     def test_index(self):
         text = self.text
@@ -325,9 +356,16 @@ class TextTest(AbstractTkTest, unittest.TestCase):
         self.assertIs(text.edit_canundo(), False)
         self.assertIs(text.edit_canredo(), False)
 
+        text.edit_separator()
+        self.assertIs(text.edit_canundo(), False)
+
         text.insert('1.0', 'spam')
         self.assertIs(text.edit_canundo(), True)
         self.assertIs(text.edit_canredo(), False)
+        text.configure(undo=False)
+        self.assertIs(text.edit_canundo(), False)
+        text.configure(undo=True)
+        self.assertIs(text.edit_canundo(), True)
 
         text.edit_undo()
         self.assertIs(text.edit_canundo(), False)

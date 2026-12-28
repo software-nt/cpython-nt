@@ -182,7 +182,7 @@ class PhotoImageTest(BaseImageTest, AbstractTkTest, unittest.TestCase):
         cls.testfile = support.findfile('python.gif', subdir='tkinterdata')
 
     def colorlist(self, *args):
-        if tkinter.TkVersion >= 8.6 and self.wantobjects:
+        if self.wantobjects:
             return args
         else:
             return tkinter._join(args)
