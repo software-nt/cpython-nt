@@ -1,0 +1,13 @@
+@rem Deactivation for the Windows 95 and 98 command interpreter.
+@if not "%_OLD_VIRTUAL_PROMPT%"=="" set PROMPT=%_OLD_VIRTUAL_PROMPT%
+@set _OLD_VIRTUAL_PROMPT=
+
+@if not "%_OLD_VIRTUAL_PYTHONHOME%"=="" set PYTHONHOME=%_OLD_VIRTUAL_PYTHONHOME%
+@set _OLD_VIRTUAL_PYTHONHOME=
+
+@if not "%_OLD_VIRTUAL_PATH_SET%"=="" set PATH=%_OLD_VIRTUAL_PATH%
+@set _OLD_VIRTUAL_PATH=
+@set _OLD_VIRTUAL_PATH_SET=
+
+@set VIRTUAL_ENV=
+@set VIRTUAL_ENV_PROMPT=

@@ -4,6 +4,8 @@
  * This launcher looks for a nearby pyvenv.cfg to find the correct home
  * directory, and then launches the original Python executable from it.
  * The name of this executable is passed as argv[0].
+ * The legacy build also uses the process launcher for pip's executable
+ * scripts, which append a UTF-8 shebang and a ZIP archive to the PE image.
  */
 
 #define __STDC_WANT_LIB_EXT1__ 1
@@ -17,11 +19,16 @@
 #include <stdbool.h>
 #include <tchar.h>
 #include <assert.h>
+#include <wchar.h>
 
 #define MS_WINDOWS
 #include "patchlevel.h"
 
+#ifdef _Py_LEGACY_WINDOWS
+#define MAXLEN MAX_PATH
+#else
 #define MAXLEN PATHCCH_MAX_CCH
+#endif
 #define MSGSIZE 1024
 
 #define RC_NO_STD_HANDLES   100
@@ -45,6 +52,53 @@
 
 static FILE * log_fp = NULL;
 
+#ifdef _Py_LEGACY_WIN9X
+extern BOOL legacy_win9x(void);
+extern DWORD WINAPI legacy_GetModuleFileNameW(HMODULE, LPWSTR, DWORD);
+extern DWORD WINAPI legacy_GetFileAttributesW(LPCWSTR);
+extern HANDLE WINAPI legacy_CreateFileW(LPCWSTR, DWORD, DWORD,
+    LPSECURITY_ATTRIBUTES, DWORD, DWORD, HANDLE);
+extern BOOL WINAPI legacy_SetEnvironmentVariableW(LPCWSTR, LPCWSTR);
+extern BOOL legacy_create_process_ansi(LPCWSTR, LPCWSTR, BOOL, DWORD,
+    LPCWSTR, LPCWSTR, const STARTUPINFOW *, PROCESS_INFORMATION *);
+#define GetModuleFileNameW legacy_GetModuleFileNameW
+#define GetFileAttributesW legacy_GetFileAttributesW
+#define CreateFileW legacy_CreateFileW
+#define SetEnvironmentVariableW legacy_SetEnvironmentVariableW
+#endif
+
+static int
+format_message(wchar_t *buffer, size_t size, const wchar_t *format, va_list args)
+{
+#ifdef _Py_LEGACY_WINDOWS
+    int result = _vsnwprintf(buffer, size, format, args);
+    buffer[size - 1] = L'\0';
+    return result;
+#else
+    return _vsnwprintf_s(buffer, size, _TRUNCATE, format, args);
+#endif
+}
+
+static void
+show_error(const wchar_t *message)
+{
+#ifdef _WINDOWS
+#ifdef _Py_LEGACY_WIN9X
+    if (legacy_win9x()) {
+        char ansi[2 * MSGSIZE];
+        if (WideCharToMultiByte(CP_ACP, 0, message, -1,
+                                ansi, sizeof(ansi), NULL, NULL)) {
+            MessageBoxA(NULL, ansi, "Python venv launcher", MB_OK);
+        }
+        return;
+    }
+#endif
+    MessageBoxW(NULL, message, L"Python venv launcher is sorry to say ...", MB_OK);
+#else
+    fwprintf(stderr, L"%ls\n", message);
+#endif
+}
+
 void
 debug(wchar_t * format, ...)
 {
@@ -54,10 +108,10 @@ debug(wchar_t * format, ...)
         wchar_t buffer[MAXLEN];
         int r = 0;
         va_start(va, format);
-        r = vswprintf_s(buffer, MAXLEN, format, va);
+        r = format_message(buffer, MAXLEN, format, va);
         va_end(va);
 
-        if (r <= 0) {
+        if (r <= 0 || r >= MAXLEN) {
             return;
         }
         fwprintf(log_fp, L"%ls\n", buffer);
@@ -71,7 +125,8 @@ debug(wchar_t * format, ...)
 }
 
 
-void
+#ifndef _Py_LEGACY_WINDOWS
+static void
 formatWinerror(int rc, wchar_t * message, int size)
 {
     FormatMessageW(
@@ -79,6 +134,7 @@ formatWinerror(int rc, wchar_t * message, int size)
         NULL, rc, MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT),
         message, size, NULL);
 }
+#endif
 
 
 void
@@ -86,7 +142,9 @@ winerror(int err, wchar_t * format, ... )
 {
     va_list va;
     wchar_t message[MSGSIZE];
+#ifndef _Py_LEGACY_WINDOWS
     wchar_t win_message[MSGSIZE];
+#endif
     int len;
 
     if (err == 0) {
@@ -94,21 +152,23 @@ winerror(int err, wchar_t * format, ... )
     }
 
     va_start(va, format);
-    len = _vsnwprintf_s(message, MSGSIZE, _TRUNCATE, format, va);
+    len = format_message(message, MSGSIZE, format, va);
     va_end(va);
 
+#ifdef _Py_LEGACY_WINDOWS
+    if (len >= 0 && len < MSGSIZE) {
+        _snwprintf(message + len, MSGSIZE - len, L": Windows error %d", err);
+        message[MSGSIZE - 1] = L'\0';
+    }
+#else
     formatWinerror(err, win_message, MSGSIZE);
     if (len >= 0) {
         _snwprintf_s(&message[len], MSGSIZE - len, _TRUNCATE, L": %ls",
                      win_message);
     }
 
-#if !defined(_WINDOWS)
-    fwprintf(stderr, L"%ls\n", message);
-#else
-    MessageBoxW(NULL, message, L"Python venv launcher is sorry to say ...",
-               MB_OK);
 #endif
+    show_error(message);
 }
 
 
@@ -119,15 +179,10 @@ error(wchar_t * format, ... )
     wchar_t message[MSGSIZE];
 
     va_start(va, format);
-    _vsnwprintf_s(message, MSGSIZE, _TRUNCATE, format, va);
+    format_message(message, MSGSIZE, format, va);
     va_end(va);
 
-#if !defined(_WINDOWS)
-    fwprintf(stderr, L"%ls\n", message);
-#else
-    MessageBoxW(NULL, message, L"Python venv launcher is sorry to say ...",
-               MB_OK);
-#endif
+    show_error(message);
 }
 
 
@@ -143,17 +198,41 @@ isEnvVarSet(const wchar_t *name)
 bool
 join(wchar_t *buffer, size_t bufferLength, const wchar_t *fragment)
 {
+#ifdef _Py_LEGACY_WINDOWS
+    size_t length = wcslen(buffer);
+    size_t suffix = wcslen(fragment);
+    bool separator = length && buffer[length - 1] != L'\\' &&
+                     buffer[length - 1] != L'/';
+    if (length + separator + suffix >= bufferLength) {
+        return false;
+    }
+    if (separator) {
+        buffer[length++] = L'\\';
+    }
+    wmemcpy(buffer + length, fragment, suffix + 1);
+    return true;
+#else
     if (SUCCEEDED(PathCchCombineEx(buffer, bufferLength, buffer, fragment, PATHCCH_ALLOW_LONG_PATHS))) {
         return true;
     }
     return false;
+#endif
 }
 
 
 bool
 split_parent(wchar_t *buffer, size_t bufferLength)
 {
+#ifdef _Py_LEGACY_WINDOWS
+    wchar_t *separator = wcsrchr(buffer, L'\\');
+    if (separator == NULL) {
+        return false;
+    }
+    *separator = L'\0';
+    return true;
+#else
     return SUCCEEDED(PathCchRemoveFileSpec(buffer, bufferLength));
+#endif
 }
 
 
@@ -172,7 +251,8 @@ calculate_pyvenvcfg_path(wchar_t *pyvenvcfg_path, size_t maxlen)
         error(L"path buffer is too large");
         return RC_INTERNAL_ERROR;
     }
-    if (!GetModuleFileNameW(NULL, pyvenvcfg_path, (DWORD)maxlen)) {
+    DWORD length = GetModuleFileNameW(NULL, pyvenvcfg_path, (DWORD)maxlen);
+    if (!length || length >= maxlen) {
         winerror(GetLastError(), L"failed to read executable directory");
         return RC_NO_COMMANDLINE;
     }
@@ -257,13 +337,93 @@ find_home_value(const char *buffer, DWORD maxlen, const char **start, DWORD *len
     return 0;
 }
 
+#ifdef _Py_LEGACY_WIN9X
+/* Windows 95 may not provide the UTF-8 code page. pyvenv.cfg is UTF-8
+   regardless of the active ANSI code page. */
+static DWORD
+decode_utf8(const char *text, DWORD length, wchar_t *out, DWORD capacity)
+{
+    const unsigned char *p = (const unsigned char *)text;
+    const unsigned char *end = p + length;
+    DWORD written = 0;
+    while (p < end) {
+        unsigned int ch = *p++;
+        if (ch >= 0x80) {
+            unsigned int more;
+            unsigned int minimum;
+            if (ch >= 0xc2 && ch <= 0xdf) {
+                more = 1;
+                minimum = 0x80;
+                ch &= 0x1f;
+            }
+            else if (ch >= 0xe0 && ch <= 0xef) {
+                more = 2;
+                minimum = 0x800;
+                ch &= 0x0f;
+            }
+            else if (ch >= 0xf0 && ch <= 0xf4) {
+                more = 3;
+                minimum = 0x10000;
+                ch &= 0x07;
+            }
+            else {
+                goto invalid;
+            }
+            if (end - p < more) {
+                goto invalid;
+            }
+            while (more--) {
+                if ((*p & 0xc0) != 0x80) {
+                    goto invalid;
+                }
+                ch = (ch << 6) | (*p++ & 0x3f);
+            }
+            if (ch < minimum || ch > 0x10ffff || (ch >= 0xd800 && ch <= 0xdfff)) {
+                goto invalid;
+            }
+        }
+        if (capacity - written < (ch > 0xffff ? 2 : 1)) {
+            SetLastError(ERROR_INSUFFICIENT_BUFFER);
+            return 0;
+        }
+        if (ch > 0xffff) {
+            ch -= 0x10000;
+            out[written++] = (wchar_t)(0xd800 + (ch >> 10));
+            ch = 0xdc00 + (ch & 0x3ff);
+        }
+        out[written++] = (wchar_t)ch;
+    }
+    return written;
+
+invalid:
+    SetLastError(ERROR_NO_UNICODE_TRANSLATION);
+    return 0;
+}
+#endif
+
+
+static DWORD
+decode_path(const char *text, DWORD length, wchar_t *path, DWORD capacity)
+{
+    DWORD count = MultiByteToWideChar(CP_UTF8, 0, text, length, path, capacity);
+#ifdef _Py_LEGACY_WIN9X
+    if (!count && GetLastError() == ERROR_INVALID_PARAMETER && legacy_win9x()) {
+        count = decode_utf8(text, length, path, capacity);
+    }
+#endif
+    return count;
+}
+
 
 int
 read_home(const wchar_t *pyvenv_cfg, wchar_t *home_path, size_t maxlen)
 {
+    DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE;
+#ifndef _Py_LEGACY_WINDOWS
+    share |= FILE_SHARE_DELETE;
+#endif
     HANDLE hFile = CreateFileW(pyvenv_cfg, GENERIC_READ,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        NULL, OPEN_EXISTING, 0, NULL);
+        share, NULL, OPEN_EXISTING, 0, NULL);
 
     if (hFile == INVALID_HANDLE_VALUE) {
         winerror(GetLastError(), L"failed to open '%ls'", pyvenv_cfg);
@@ -283,7 +443,7 @@ read_home(const wchar_t *pyvenv_cfg, wchar_t *home_path, size_t maxlen)
     // Ensure null termination
     buffer[len] = '\0';
 
-    char *home;
+    const char *home;
     DWORD home_len;
     if (!find_home_value(buffer, sizeof(buffer), &home, &home_len)) {
         error(L"no home= specified in '%ls'", pyvenv_cfg);
@@ -293,7 +453,7 @@ read_home(const wchar_t *pyvenv_cfg, wchar_t *home_path, size_t maxlen)
     if ((DWORD)maxlen != maxlen) {
         maxlen = 8192;
     }
-    len = MultiByteToWideChar(CP_UTF8, 0, home, home_len, home_path, (DWORD)maxlen);
+    len = decode_path(home, home_len, home_path, (DWORD)maxlen - 1);
     if (!len) {
         winerror(GetLastError(), L"failed to decode home setting in '%ls'", pyvenv_cfg);
         return RC_BAD_VENV_CFG;
@@ -330,7 +490,7 @@ smuggle_path()
     // what we _really_ want is the directory of the venv. We always copy the
     // redirectors, so if we've made the venv, this will be correct.
     DWORD len = GetModuleFileNameW(NULL, buffer, MAXLEN);
-    if (!len) {
+    if (!len || len >= MAXLEN) {
         winerror(GetLastError(), L"Failed to get own executable path");
         return RC_INTERNAL_ERROR;
     }
@@ -381,11 +541,13 @@ ctrl_c_handler(DWORD code)
 static int
 launch(const wchar_t *executable, wchar_t *cmdline)
 {
+#ifndef _Py_LEGACY_WINDOWS
     HANDLE job;
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION info;
+#endif
     DWORD rc;
     BOOL ok;
-    STARTUPINFOW si;
+    STARTUPINFOW si = {sizeof(si)};
     PROCESS_INFORMATION pi;
 
 #if defined(_WINDOWS)
@@ -400,11 +562,17 @@ launch(const wchar_t *executable, wchar_t *cmdline)
     */
     MSG msg;
 
+#ifdef _Py_LEGACY_WINDOWS
+    PeekMessageA(&msg, NULL, 0, 0, PM_NOREMOVE);
+#else
     PostMessage(0, 0, 0, 0);
     GetMessage(&msg, 0, 0, 0);
 #endif
+#endif
 
-    debug(L"run_child: about to run '%ls' with '%ls'\n", executable, cmdline);
+    debug(L"run_child: about to run '%ls' with '%ls'\n",
+          executable ? executable : L"", cmdline);
+#ifndef _Py_LEGACY_WINDOWS
     job = CreateJobObject(NULL, NULL);
     ok = QueryInformationJobObject(job, JobObjectExtendedLimitInformation,
                                    &info, sizeof(info), &rc);
@@ -420,8 +588,8 @@ launch(const wchar_t *executable, wchar_t *cmdline)
         winerror(GetLastError(), L"Job information setting failed");
         return RC_CREATE_PROCESS;
     }
-    memset(&si, 0, sizeof(si));
     GetStartupInfoW(&si);
+#endif
     ok = safe_duplicate_handle(GetStdHandle(STD_INPUT_HANDLE), &si.hStdInput, L"stdin");
     if (!ok) {
         return RC_NO_STD_HANDLES;
@@ -436,6 +604,11 @@ launch(const wchar_t *executable, wchar_t *cmdline)
     }
 
     ok = SetConsoleCtrlHandler(ctrl_c_handler, TRUE);
+#if defined(_Py_LEGACY_WINDOWS) && defined(_WINDOWS)
+    if (!ok && GetLastError() == ERROR_INVALID_HANDLE) {
+        ok = TRUE;
+    }
+#endif
     if (!ok) {
         winerror(GetLastError(), L"control handler setting failed");
         return RC_CREATE_PROCESS;
@@ -443,16 +616,27 @@ launch(const wchar_t *executable, wchar_t *cmdline)
 
     // Keep the show window state from our own STARTUPINFO.
     si.dwFlags = STARTF_USESTDHANDLES | (si.dwFlags & STARTF_USESHOWWINDOW);
-    // If we have no console (for example, we were started with
-    // DETACHED_PROCESS), do not let the child allocate a new console.
-    ok = CreateProcessW(executable, cmdline, NULL, NULL, TRUE,
-                        GetConsoleCP() ? 0 : DETACHED_PROCESS,
-                        NULL, NULL, &si, &pi);
+#ifdef _Py_LEGACY_WIN9X
+    if (legacy_win9x()) {
+        ok = legacy_create_process_ansi(executable, cmdline, TRUE, 0,
+                                        NULL, NULL, &si, &pi);
+    }
+    else
+#endif
+    {
+        // If we have no console (for example, we were started with
+        // DETACHED_PROCESS), do not let the child allocate a new console.
+        ok = CreateProcessW(executable, cmdline, NULL, NULL, TRUE,
+                            GetConsoleCP() ? 0 : DETACHED_PROCESS,
+                            NULL, NULL, &si, &pi);
+    }
     if (!ok) {
         winerror(GetLastError(), L"Unable to create process using '%ls'", cmdline);
         return RC_CREATE_PROCESS;
     }
+#ifndef _Py_LEGACY_WINDOWS
     AssignProcessToJobObject(job, pi.hProcess);
+#endif
     CloseHandle(pi.hThread);
     WaitForSingleObjectEx(pi.hProcess, INFINITE, FALSE);
     ok = GetExitCodeProcess(pi.hProcess, &rc);
@@ -465,19 +649,112 @@ launch(const wchar_t *executable, wchar_t *cmdline)
 }
 
 
-int
-process(int argc, wchar_t ** argv)
+#ifdef _Py_LEGACY_SCRIPT_LAUNCHER
+static DWORD
+image_size(void)
 {
-    int exitCode;
-    wchar_t pyvenvcfg_path[MAXLEN];
-    wchar_t home_path[MAXLEN];
+    const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)GetModuleHandleA(NULL);
+    const IMAGE_NT_HEADERS *image = (const IMAGE_NT_HEADERS *)((const char *)dos + dos->e_lfanew);
+    const IMAGE_SECTION_HEADER *sections = IMAGE_FIRST_SECTION(image);
+    DWORD end = image->OptionalHeader.SizeOfHeaders;
+    for (WORD i = 0; i < image->FileHeader.NumberOfSections; i++) {
+        DWORD section_end = sections[i].PointerToRawData + sections[i].SizeOfRawData;
+        if (section_end > end) {
+            end = section_end;
+        }
+    }
+    return end;
+}
 
+static int
+launch_script(const wchar_t *command)
+{
+    wchar_t script[MAXLEN];
+    DWORD length = GetModuleFileNameW(NULL, script, MAXLEN);
+    if (!length || length >= MAXLEN) {
+        return RC_NO_COMMANDLINE;
+    }
+    script[length] = L'\0';
+
+    HANDLE file = CreateFileW(script, GENERIC_READ, FILE_SHARE_READ, NULL,
+                              OPEN_EXISTING, 0, NULL);
+    if (file == INVALID_HANDLE_VALUE) {
+        winerror(GetLastError(), L"failed to open script launcher '%ls'", script);
+        return RC_NO_COMMANDLINE;
+    }
+    char line[4 * MAXLEN];
+    DWORD size;
+    // The legacy build strips the launcher so its shebang starts immediately
+    // after the last PE section's raw data.
+    BOOL ok = SetFilePointer(file, image_size(), NULL, FILE_BEGIN) != INVALID_SET_FILE_POINTER
+              && ReadFile(file, line, sizeof(line), &size, NULL);
+    CloseHandle(file);
+    char *end = ok ? memchr(line, '\n', size) : NULL;
+    if (end == NULL || end <= line + 2 || line[0] != '#' || line[1] != '!' ||
+        memchr(line, '\0', end - line) != NULL) {
+        error(L"invalid shebang in script launcher '%ls'", script);
+        return RC_NO_COMMANDLINE;
+    }
+    if (end[-1] == '\r') {
+        end--;
+    }
+    wchar_t interpreter[MAXLEN];
+    DWORD count = decode_path(line + 2, end - (line + 2), interpreter, MAXLEN - 1);
+    if (!count) {
+        winerror(GetLastError(), L"failed to decode shebang in '%ls'", script);
+        return RC_NO_COMMANDLINE;
+    }
+    interpreter[count] = L'\0';
+
+    // Skip the executable's argv[0]. Forward the original quoting of the
+    // remaining arguments, including any empty or backslash-ended arguments.
+    bool quoted = false;
+    while (*command) {
+        if (*command == L'"') {
+            quoted = !quoted;
+        }
+        else if (!quoted && (*command == L' ' || *command == L'\t')) {
+            break;
+        }
+        command++;
+    }
+    size_t capacity = count + length + wcslen(command) + 4;
+    wchar_t *child = malloc(capacity * sizeof(*child));
+    if (child == NULL) {
+        return RC_NO_MEMORY;
+    }
+    _snwprintf(child, capacity, L"%ls \"%ls\"%ls", interpreter, script, command);
+    int result = launch(NULL, child);
+    free(child);
+    return result;
+}
+#endif
+
+
+static int
+launch_command(const wchar_t *executable, wchar_t *command)
+{
+#ifdef _Py_LEGACY_SCRIPT_LAUNCHER
+    return launch_script(command);
+#else
+    return launch(executable, command);
+#endif
+}
+
+
+static int
+process(void)
+{
     if (isEnvVarSet(L"PYLAUNCHER_DEBUG")) {
         setvbuf(stderr, (char *)NULL, _IONBF, 0);
         log_fp = stderr;
     }
 
-    exitCode = calculate_pyvenvcfg_path(pyvenvcfg_path, MAXLEN);
+    const wchar_t *executable = NULL;
+#ifndef _Py_LEGACY_SCRIPT_LAUNCHER
+    wchar_t pyvenvcfg_path[MAXLEN];
+    wchar_t home_path[MAXLEN];
+    int exitCode = calculate_pyvenvcfg_path(pyvenvcfg_path, MAXLEN);
     if (exitCode) return exitCode;
 
     exitCode = read_home(pyvenvcfg_path, home_path, MAXLEN);
@@ -490,25 +767,60 @@ process(int argc, wchar_t ** argv)
     // pass through our original argv[0] in an environment variable.
     exitCode = smuggle_path();
     if (exitCode) return exitCode;
+    executable = home_path;
+#endif
 
-    exitCode = launch(home_path, GetCommandLineW());
-    return exitCode;
+#ifdef _Py_LEGACY_WIN9X
+    if (legacy_win9x()) {
+        const char *ansi = GetCommandLineA();
+        int count = MultiByteToWideChar(CP_ACP, 0, ansi, -1, NULL, 0);
+        if (!count) {
+            return RC_NO_COMMANDLINE;
+        }
+        wchar_t *command = malloc(count * sizeof(*command));
+        if (command == NULL) {
+            return RC_NO_MEMORY;
+        }
+        int result = RC_NO_COMMANDLINE;
+        if (MultiByteToWideChar(CP_ACP, 0, ansi, -1, command, count)) {
+            result = launch_command(executable, command);
+        }
+        free(command);
+        return result;
+    }
+#endif
+    return launch_command(executable, GetCommandLineW());
 }
 
 
-#if defined(_WINDOWS)
+#if defined(_WINDOWS) && defined(_Py_LEGACY_WIN9X)
+
+int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
+                  LPSTR lpstrCmd, int nShow)
+{
+    return process();
+}
+
+#elif defined(_WINDOWS)
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
                    LPWSTR lpstrCmd, int nShow)
 {
-    return process(__argc, __wargv);
+    return process();
+}
+
+#elif defined(_Py_LEGACY_WIN9X)
+
+int main(void)
+{
+    return process();
 }
 
 #else
 
 int cdecl wmain(int argc, wchar_t ** argv)
 {
-    return process(argc, argv);
+    return process();
 }
 
 #endif

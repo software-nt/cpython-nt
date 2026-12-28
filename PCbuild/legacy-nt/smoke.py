@@ -532,6 +532,32 @@ def main():
     # selective inheritance still requires the newer kernel API.
     assert subprocess.check_output(python + ["print(42)"], timeout=10).strip() == b"42"
 
+    with tempfile.TemporaryDirectory(dir=os.getcwd()) as directory:
+        name = "venv caf\xe9"
+        if name.encode("mbcs", "replace").decode("mbcs") != name:
+            name = "venv folder"
+        environment = os.path.join(directory, name)
+        subprocess.run(
+            [sys.executable, "-E", "-B", "-m", "venv", "--without-pip", environment],
+            check=True, timeout=15,
+        )
+        scripts = os.path.join(environment, "Scripts")
+        encoding = "mbcs" if sys.getwindowsversion().platform == 1 else "utf-8"
+        with open(os.path.join(scripts, "activate.bat"), encoding=encoding) as stream:
+            assert "__VENV_DIR__" not in stream.read()
+        for executable in ("python.exe", "pythonw.exe"):
+            marker = os.path.join(environment, executable + ".txt")
+            command = (
+                "import pyexpat, sys; from pathlib import Path; "
+                "Path(sys.argv[1]).write_text(sys.prefix, encoding='utf-8')"
+            )
+            subprocess.run(
+                [os.path.join(scripts, executable), "-E", "-B", "-c", command, marker],
+                check=True, timeout=15,
+            )
+            with open(marker, encoding="utf-8") as stream:
+                assert os.path.realpath(stream.read()) == os.path.realpath(environment)
+
     import asyncio
     assert asyncio.run(async_check()) == 42
     context = multiprocessing.get_context("spawn")

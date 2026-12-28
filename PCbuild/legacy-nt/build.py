@@ -9,6 +9,8 @@ import subprocess
 import sys
 import xml.etree.ElementTree as ET
 
+from build_pip import patch_pip_wheel
+
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -471,18 +473,46 @@ def build_extensions(target, link, common, import_library, package, work,
             "-o", dlls / "_wmi.pyd",
         ], check=True)
 
-def package_stdlib(package, include_tests):
+def package_stdlib(package, include_tests, venv_launchers=(), pip_launchers=()):
     def ignore(directory, names):
         ignored = {name for name in names
                    if name == "__pycache__" or name.endswith((".pyc", ".pyo", ".exe", ".pdb"))}
         if not include_tests:
             ignored.update(name for name in names if name in ("test", "tests"))
-        # Third-party packaging and its launchers belong to a separate build step.
-        if Path(directory).name == "ensurepip":
-            ignored.add("_bundled")
         return ignored
 
     shutil.copytree(ROOT / "Lib", package / "Lib", dirs_exist_ok=True, ignore=ignore)
+
+    lib = package / "Lib"
+    for wheel in sorted((lib / "ensurepip" / "_bundled").glob("pip-*.whl")):
+        wheel.write_bytes(patch_pip_wheel(wheel, pip_launchers))
+    for launcher in venv_launchers:
+        shutil.copyfile(launcher, lib / "venv" / "scripts" / "nt" / launcher.name)
+
+
+def build_launchers(target, link, common, launcher_flags, work, win9x, *, script=False,
+                    resources=()):
+    directory = work / ("script-launchers" if script else "venv-launchers")
+    directory.mkdir(exist_ok=True)
+    platform_sources = [HERE / "win9x.c"] if win9x else []
+    if win9x:
+        launcher_flags = [*launcher_flags, "-D_Py_LEGACY_LAUNCHER"]
+    launchers = []
+    for windowed in (False, True):
+        flags = ["-mwindows", "-D_WINDOWS", '-DEXENAME=L"pythonw.exe"'] if windowed else []
+        name = "venvwlauncher.exe" if windowed else "venvlauncher.exe"
+        if script:
+            flags += ["-D_Py_LEGACY_SCRIPT_LAUNCHER", "-Wl,--strip-all"]
+            name = "w32.exe" if windowed else "t32.exe"
+        launcher = directory / name
+        subprocess.run([
+            *target, *link, *common, *launcher_flags, *flags,
+            "-ffunction-sections", "-Wl,--gc-sections",
+            WINDOWS / "venvlauncher.c", *platform_sources,
+            "-lshlwapi", *resources, "-o", launcher,
+        ], check=True)
+        launchers.append(launcher)
+    return launchers
 
 
 def main():
@@ -647,6 +677,7 @@ def main():
     resource = work / "python-manifest.o"
     subprocess.run([windres, "-O", "coff", "-i", resource_script,
                     "-o", resource], check=True)
+    resources = [resource]
     subprocess.run([
         *target, *link, *common, *launcher_flags, ROOT / "Programs/python.c",
         import_library, resource, "-o", package / "python.exe",
@@ -656,16 +687,24 @@ def main():
         *target, *link, *common, *launcher_flags, "-mwindows", "-D_WINDOWS",
         windowed, import_library, resource, "-o", package / "pythonw.exe",
     ], check=True)
+    venv_launchers = build_launchers(
+        target, link, common, launcher_flags, work, include_win9x, resources=resources,
+    )
+    pip_launchers = build_launchers(
+        target, link, common, launcher_flags, work, include_win9x, script=True,
+        resources=resources,
+    )
     build_extensions(target, link, common, import_library, package, work,
                      include_win9x, externals, args.universal)
     build_stable_abi(clang, lld_link, version, package, work)
     if args.test_modules:
         build_test_extensions(target, link, common, import_library, package,
                               work, include_win9x)
-    package_stdlib(package, args.test_modules)
+    package_stdlib(package, args.test_modules, venv_launchers, pip_launchers)
     shutil.copyfile(ROOT / "LICENSE", package / "LICENSE.txt")
     shutil.copyfile(HERE / "fma.LICENSE", package / "fma.LICENSE")
     shutil.copyfile(HERE / "smoke.py", package / "smoke.py")
+    shutil.copyfile(HERE / "smoke_pip.py", package / "smoke_pip.py")
     print(f"Legacy Windows startup build: {package}")
 
 

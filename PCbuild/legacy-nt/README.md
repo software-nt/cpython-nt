@@ -121,8 +121,9 @@ checks is not full-suite or release qualification for every NT version.
 * The cross-build does not enable the experimental remote debugger, JIT, or
   free-threaded configuration. These configurations need separate validation.
 * Third-party modules such as SSL, SQLite, ctypes, compression libraries,
-  and Tcl/Tk require the optional dependency inputs below. Venv/pip packaging
-  and installer integration require separate build support.
+  and Tcl/Tk require the optional dependency inputs below. The build includes
+  venv launchers and adapts the bundled pip wheel; installer integration
+  remains separate.
 
 The NT-only package has passed the smoke checks, selected NT regression
 tests, wide-file-timestamp checks, and redirected-handle checks on NT 4 SP6,
@@ -140,7 +141,7 @@ These are the source packages used to validate the recipes. The regular
 
 | Option | Module | Validated source package |
 | --- | --- | --- |
-| `--zlib-ng <source-directory>` | Built-in `zlib` | `zlib-ng-2.2.5` |
+| `--zlib-ng <source-directory>` | Built-in `zlib` and compressed wheel support | `zlib-ng-2.2.5` |
 | `--bzip2 <source-directory>` | `_bz2` | `bzip2-1.0.8` |
 | `--xz <source-directory>` | `_lzma` | `xz-5.8.1.1` |
 | `--zstd <source-directory>` | `_zstd` | `zstd-1.5.7` |
@@ -202,6 +203,29 @@ NT/Win9x VFS selection and Zstandard worker capabilities. Build with
 `--test-modules` to include the native test extensions needed by these cases.
 Module-specific ctypes, SSL and Tcl/Tk regression tests accompany their
 implementations. Shared test-runner changes for older Windows are separate.
+
+## Venv and pip packaging
+
+The cross-build packages console and windowed venv redirectors under
+`Lib/venv/scripts/nt`. It also adapts a copy of the bundled pip wheel and
+embeds compatible console and GUI script launchers in that copy. The source
+wheel is unchanged. Keep `pythonw.exe` beside `python.exe` in the package.
+
+The cross-built launchers omit their own Windows job-object setup. The
+regular MSVC venv launchers retain upstream job-object handling.
+
+With `zlib` enabled, run these checks from a writable local copy of the package:
+
+```bat
+python.exe -E -B smoke.py
+python.exe -E -B smoke_pip.py
+```
+
+The first check creates a venv and starts its console and windowed
+interpreters. The pip check creates a venv with pip, installs an offline
+test wheel, runs its console and GUI entry points, and uninstalls it.
+On the tested Windows 95 guest, bootstrap from an optical image stalled;
+the same package completed the check from the local disk.
 
 ## Windows 9x limits
 
@@ -423,6 +447,17 @@ implementations. Shared test-runner changes for older Windows are separate.
 
 ## Optional-component limits
 
+- The legacy build bundles a pip wheel with older shell folder lookup and
+  Win32 4.0 console and GUI script launchers. Pip uses its bundled CA set if
+  the system certificate APIs required by truststore are unavailable. On
+  Windows 9x, the wheel installer generates `RECORD` once because these
+  systems cannot rename a file over an existing destination. Upgrading pip
+  from an external wheel installs that wheel's own launcher and API support.
+- On Windows 95 and 98, `ENV\Scripts\activate.bat` and `deactivate` use
+  `COMMAND.COM` syntax. Activation uses the ANSI code page for the script
+  and an 8.3 path for the `Scripts` entry in `PATH`. Prompt characters that
+  the code page or batch syntax cannot represent are replaced with `?`.
+  Start `COMMAND.COM /E:4096` if activation runs out of environment space.
 - The optional Tcl/Tk 8.5.19 build uses Tk's script implementations of the
   common dialogs on Windows 9x. Tcl's separately built DDE and registry
   packages and the Win16 helper for Tcl pipelines are outside this bundle.
