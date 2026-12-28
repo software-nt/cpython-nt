@@ -511,6 +511,35 @@ _locale_localeconv_impl(PyObject *module)
 #undef GET_LOCALE_STRING
 }
 
+#ifdef _Py_LEGACY_WIN9X
+static int
+legacy_collation_code_page(void)
+{
+    const char *name = setlocale(LC_COLLATE, NULL);
+    if (name && strcmp(name, "C") == 0) {
+        return 0;
+    }
+    const char *dot = name ? strrchr(name, '.') : NULL;
+    return dot ? atoi(dot + 1) : (int)GetACP();
+}
+
+static PyObject *
+legacy_strcoll(PyObject *left, PyObject *right, int code_page)
+{
+    PyObject *a = PyUnicode_EncodeCodePage(code_page, left, "replace");
+    if (a == NULL) {
+        return NULL;
+    }
+    PyObject *b = PyUnicode_EncodeCodePage(code_page, right, "replace");
+    PyObject *result = NULL;
+    if (b != NULL) {
+        result = PyLong_FromLong(strcoll(PyBytes_AS_STRING(a), PyBytes_AS_STRING(b)));
+        Py_DECREF(b);
+    }
+    Py_DECREF(a);
+    return result;
+}
+#endif
 
 #if defined(HAVE_WCSCOLL)
 
@@ -538,6 +567,14 @@ _locale_strcoll_impl(PyObject *module, PyObject *os1, PyObject *os2)
     ws2 = PyUnicode_AsWideCharString(os2, NULL);
     if (ws2 == NULL)
         goto done;
+#ifdef _Py_LEGACY_WIN9X
+    if (GetVersion() & 0x80000000U) {
+        int code_page = legacy_collation_code_page();
+        result = code_page ? legacy_strcoll(os1, os2, code_page)
+                           : PyLong_FromLong(wcscmp(ws1, ws2));
+        goto done;
+    }
+#endif
     /* Collate the strings. */
     result = PyLong_FromLong(wcscoll(ws1, ws2));
   done:
@@ -550,6 +587,59 @@ _locale_strcoll_impl(PyObject *module, PyObject *os1, PyObject *os2)
 
 #ifdef HAVE_WCSXFRM
 
+#ifdef _Py_LEGACY_WIN9X
+static PyObject *
+legacy_strxfrm(PyObject *text, const wchar_t *wide, Py_ssize_t length)
+{
+    int code_page = legacy_collation_code_page();
+    if (code_page == 0) {
+        return PyUnicode_FromKindAndData(PyUnicode_2BYTE_KIND, wide, length);
+    }
+
+    // Win9x wcsxfrm can write past an undersized destination. Query the
+    // narrow CRT function with input in the selected locale's code page.
+    PyObject *encoded = PyUnicode_EncodeCodePage(code_page, text, "replace");
+    if (encoded == NULL) {
+        return NULL;
+    }
+    const char *source = PyBytes_AS_STRING(encoded);
+    PyObject *result = NULL;
+    char *key = NULL;
+    errno = 0;
+    size_t needed = strxfrm(NULL, source, 0);
+    if (errno) {
+        PyErr_SetFromErrno(PyExc_OSError);
+        goto exit;
+    }
+    if (needed >= PY_SSIZE_T_MAX ||
+        (key = PyMem_Malloc(needed + 1)) == NULL)
+    {
+        PyErr_NoMemory();
+        goto exit;
+    }
+
+    errno = 0;
+    size_t used = strxfrm(key, source, needed + 1);
+    if (errno) {
+        PyErr_SetFromErrno(PyExc_OSError);
+        goto exit;
+    }
+    if (used > needed) {
+        PyErr_SetString(PyExc_ValueError, "locale changed during collation");
+        goto exit;
+    }
+    // Some versions of MSVCRT include the terminator in the returned size.
+    if (used && key[used - 1] == '\0') {
+        --used;
+    }
+    result = PyUnicode_DecodeLatin1(key, used, NULL);
+
+exit:
+    PyMem_Free(key);
+    Py_DECREF(encoded);
+    return result;
+}
+#endif
 
 /*[clinic input]
 _locale.strxfrm
@@ -578,6 +668,12 @@ _locale_strxfrm_impl(PyObject *module, PyObject *str)
                         "embedded null character");
         goto exit;
     }
+#ifdef _Py_LEGACY_WIN9X
+    if (GetVersion() & 0x80000000U) {
+        result = legacy_strxfrm(str, s, n1);
+        goto exit;
+    }
+#endif
 
     errno = 0;
     /* Query the size with a real one-element buffer: DragonFly BSD's

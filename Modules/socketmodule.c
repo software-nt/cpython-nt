@@ -4016,6 +4016,21 @@ _socket_socket_listen_impl(PySocketSockObject *s, int backlog)
 
 #endif
 
+#ifdef _Py_LEGACY_WIN9X
+static Py_ssize_t
+win9x_stream_io_length(PySocketSockObject *s, Py_ssize_t length, int flags)
+{
+    /* Large stream buffers can fail with WSAENOBUFS on Win9x. Bound the
+       default send/recv calls, leaving datagrams and special flags intact. */
+    const Py_ssize_t chunk_size = 16 * 1024;
+    if (length > chunk_size && s->sock_type == SOCK_STREAM && flags == 0 &&
+        (GetVersion() & 0x80000000UL))
+    {
+        return chunk_size;
+    }
+    return length;
+}
+#endif
 
 struct sock_recv {
     char *cbuf;
@@ -4030,6 +4045,9 @@ sock_recv_impl(PySocketSockObject *s, void *data)
     struct sock_recv *ctx = data;
 
 #ifdef MS_WINDOWS
+#ifdef _Py_LEGACY_WIN9X
+    ctx->len = win9x_stream_io_length(s, ctx->len, ctx->flags);
+#endif
     if (ctx->len > INT_MAX)
         ctx->len = INT_MAX;
     ctx->result = recv(get_sock_fd(s), ctx->cbuf, (int)ctx->len, ctx->flags);
@@ -4729,6 +4747,9 @@ sock_send_impl(PySocketSockObject *s, void *data)
     struct sock_send *ctx = data;
 
 #ifdef MS_WINDOWS
+#ifdef _Py_LEGACY_WIN9X
+    ctx->len = win9x_stream_io_length(s, ctx->len, ctx->flags);
+#endif
     if (ctx->len > INT_MAX)
         ctx->len = INT_MAX;
     ctx->result = send(get_sock_fd(s), ctx->buf, (int)ctx->len, ctx->flags);
@@ -8368,6 +8389,9 @@ socket_exec(PyObject *m)
     ADD_INT_MACRO(m, SO_REUSEADDR);
 #endif
 #ifdef SO_EXCLUSIVEADDRUSE
+#ifdef _Py_LEGACY_WIN9X
+    if (!(GetVersion() & 0x80000000UL))
+#endif
     {
         ADD_INT_MACRO(m, SO_EXCLUSIVEADDRUSE);
     }

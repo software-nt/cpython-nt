@@ -1,4 +1,5 @@
-/* Resolve Winsock and IP Helper APIs at runtime on Windows NT. */
+/* Native Winsock and IP Helper APIs on NT, with the existing Win9x paths
+   retained for kernels that do not provide them. */
 #include <wspiapi.h>
 #include <iphlpapi.h>
 

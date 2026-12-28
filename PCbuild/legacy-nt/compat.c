@@ -158,6 +158,12 @@ LONG WINAPI legacy_BCryptGenRandom(void *algorithm, BYTE *data, ULONG size, ULON
     BOOL ok = TRUE;
     while (size != 0) {
         ULONG chunk = size;
+#ifdef _Py_LEGACY_WIN9X
+        /* Large requests are disproportionately slow in the Win95 provider. */
+        if (chunk > 64 * 1024) {
+            chunk = 64 * 1024;
+        }
+#endif
         ok = CryptGenRandom(random_provider, chunk, data);
         if (!ok) {
             break;
@@ -191,6 +197,13 @@ void WINAPI legacy_GetCurrentThreadStackLimits(ULONG_PTR *low, ULONG_PTR *high)
         legacy_unavailable("VirtualQuery(current stack)");
     *low = (ULONG_PTR)info.AllocationBase;
     *high = (ULONG_PTR)tib->StackBase;
+#ifdef _Py_LEGACY_WIN9X
+    /* The Win9x stack may stop growing above its allocation base. */
+    if ((GetVersion() & 0x80000000UL) &&
+        *high > 384 * 1024 && *low < *high - 384 * 1024) {
+        *low = *high - 384 * 1024;
+    }
+#endif
 }
 
 BOOL WINAPI legacy_SetThreadStackGuarantee(ULONG *size)
@@ -540,7 +553,12 @@ BOOL WINAPI legacy_GetFileInformationByHandleEx(HANDLE file, FILE_INFO_BY_HANDLE
         legacy_unavailable("GetFileInformationByHandleEx (information class)");
     }
     if (!query || !convert_error) {
+#ifdef _Py_LEGACY_WIN9X
+        extern BOOL legacy_file_metadata(HANDLE, FILE_INFO_BY_HANDLE_CLASS, void *, DWORD);
+        return legacy_file_metadata(file, type, buffer, size);
+#else
         legacy_unavailable("NtQueryInformationFile or RtlNtStatusToDosError");
+#endif
     }
     status = query(file, &io, buffer, size, native_type);
     if (status < 0) {
@@ -838,6 +856,26 @@ legacy_GetLongPathNameW(LPCWSTR path, LPWSTR buffer, DWORD capacity)
     return legacy_expand_path(path, buffer, capacity, FALSE);
 }
 
+#ifdef _Py_LEGACY_WIN9X
+DWORD
+legacy_win9x_finalpath(LPCWSTR path, LPWSTR buffer, DWORD capacity)
+{
+    if (wcsncmp(path, L"\\\\?\\", 4) == 0) {
+        SetLastError(ERROR_BAD_NETPATH);
+        return 0;
+    }
+    wchar_t absolute[MAX_PATH];
+    DWORD length = GetFullPathNameW(path, MAX_PATH, absolute, NULL);
+    if (!length) {
+        return 0;
+    }
+    if (length >= MAX_PATH) {
+        SetLastError(ERROR_FILENAME_EXCED_RANGE);
+        return 0;
+    }
+    return legacy_expand_path(absolute, buffer, capacity, TRUE);
+}
+#endif
 
 HANDLE WINAPI
 legacy_FindFirstVolumeW(LPWSTR volume, DWORD capacity)
@@ -912,6 +950,18 @@ legacy_CopyFile2(LPCWSTR source, LPCWSTR target,
         /* Native file symlinks were introduced with Vista. */
         flags &= ~COPY_FILE_COPY_SYMLINK;
     }
+#ifdef _Py_LEGACY_WIN9X
+    extern BOOL legacy_win9x(void);
+    extern BOOL legacy_copyfile_a(LPCWSTR, LPCWSTR, BOOL);
+    if (legacy_win9x()) {
+        flags &= ~COPY_FILE_ALLOW_DECRYPTED_DESTINATION;
+        if (flags & ~COPY_FILE_FAIL_IF_EXISTS) {
+            return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
+        }
+        BOOL ok = legacy_copyfile_a(source, target, flags & COPY_FILE_FAIL_IF_EXISTS);
+        return ok ? S_OK : HRESULT_FROM_WIN32(GetLastError());
+    }
+#endif
     if (LOBYTE(LOWORD(version)) < 5 || LOWORD(version) == MAKEWORD(5, 0)) {
         flags &= ~COPY_FILE_ALLOW_DECRYPTED_DESTINATION;
     }
@@ -1010,6 +1060,12 @@ legacy_RegDeleteTreeW(HKEY key, LPCWSTR sub_key)
     }
 
     DWORD options = REG_OPTION_OPEN_LINK;
+#ifdef _Py_LEGACY_WIN9X
+    extern BOOL legacy_win9x(void);
+    if (legacy_win9x()) {
+        options = 0;
+    }
+#endif
     typedef NTSTATUS (NTAPI *DeleteKey)(HANDLE);
     DeleteKey delete_key = NULL;
     NtStatusToError status_to_error = NULL;
@@ -1041,6 +1097,20 @@ legacy_RegDeleteTreeW(HKEY key, LPCWSTR sub_key)
     return status;
 }
 
+#ifdef _Py_LEGACY_WIN9X
+static unsigned int
+legacy_invariant_case(unsigned int ch, BOOL upper)
+{
+    extern unsigned int _PyUnicode_ToLowercase(unsigned int);
+    extern unsigned int _PyUnicode_ToUppercase(unsigned int);
+    unsigned int mapped = upper ? _PyUnicode_ToUppercase(ch)
+                                : _PyUnicode_ToLowercase(ch);
+    unsigned int original = upper ? _PyUnicode_ToLowercase(mapped)
+                                  : _PyUnicode_ToUppercase(mapped);
+    /* Keep distinct names such as the ohm sign and capital omega distinct. */
+    return original == ch ? mapped : ch;
+}
+#endif
 
 int WINAPI legacy_CompareStringOrdinal(LPCWSTR left, int left_length,
                                       LPCWSTR right, int right_length, BOOL ignore_case)
@@ -1050,6 +1120,30 @@ int WINAPI legacy_CompareStringOrdinal(LPCWSTR left, int left_length,
         GetModuleHandleA("kernel32.dll"), "CompareStringOrdinal");
     if (compare)
         return compare(left, left_length, right, right_length, ignore_case);
+#ifdef _Py_LEGACY_WIN9X
+    extern BOOL legacy_win9x(void);
+    if (legacy_win9x()) {
+        if (!left || !right || left_length < -1 || right_length < -1) {
+            SetLastError(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        size_t left_size = left_length == -1 ? wcslen(left) : (size_t)left_length;
+        size_t right_size = right_length == -1 ? wcslen(right) : (size_t)right_length;
+        for (size_t i = 0; i < left_size && i < right_size; i++) {
+            unsigned int a = left[i];
+            unsigned int b = right[i];
+            if (ignore_case) {
+                a = legacy_invariant_case(a, TRUE);
+                b = legacy_invariant_case(b, TRUE);
+            }
+            if (a != b) {
+                return a < b ? CSTR_LESS_THAN : CSTR_GREATER_THAN;
+            }
+        }
+        return left_size == right_size ? CSTR_EQUAL
+             : left_size < right_size ? CSTR_LESS_THAN : CSTR_GREATER_THAN;
+    }
+#endif
     return CompareStringW(LOCALE_SYSTEM_DEFAULT, ignore_case ? NORM_IGNORECASE : 0,
                           left, left_length, right, right_length);
 }
@@ -1398,7 +1492,18 @@ HANDLE WINAPI legacy_CreateWaitableTimerExW(LPSECURITY_ATTRIBUTES security,
         SetLastError(ERROR_INVALID_PARAMETER);
         return NULL;
     }
+#ifdef _Py_LEGACY_WIN9X
+    typedef HANDLE (WINAPI *CreateTimer)(LPSECURITY_ATTRIBUTES, BOOL, LPCWSTR);
+    CreateTimer create = (CreateTimer)GetProcAddress(GetModuleHandleA("kernel32.dll"),
+                                                     "CreateWaitableTimerW");
+    if (create == NULL) {
+        SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
+        return NULL;
+    }
+    return create(security, !!(flags & CREATE_WAITABLE_TIMER_MANUAL_RESET), name);
+#else
     return CreateWaitableTimerW(security, !!(flags & CREATE_WAITABLE_TIMER_MANUAL_RESET), name);
+#endif
 }
 
 BOOL WINAPI legacy_SetWaitableTimerEx(HANDLE timer, const LARGE_INTEGER *due,
@@ -1416,7 +1521,19 @@ BOOL WINAPI legacy_SetWaitableTimerEx(HANDLE timer, const LARGE_INTEGER *due,
         SetLastError(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
+#ifdef _Py_LEGACY_WIN9X
+    typedef BOOL (WINAPI *SetTimer)(HANDLE, const LARGE_INTEGER *, LONG,
+                                   PTIMERAPCROUTINE, void *, BOOL);
+    SetTimer set = (SetTimer)GetProcAddress(GetModuleHandleA("kernel32.dll"),
+                                            "SetWaitableTimer");
+    if (set == NULL) {
+        SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
+        return FALSE;
+    }
+    return set(timer, due, period, callback, context, FALSE);
+#else
     return SetWaitableTimer(timer, due, period, callback, context, FALSE);
+#endif
 }
 
 int WINAPI legacy_LCMapStringEx(LPCWSTR locale, DWORD flags, LPCWSTR source,
@@ -1443,6 +1560,30 @@ int WINAPI legacy_LCMapStringEx(LPCWSTR locale, DWORD flags, LPCWSTR source,
     if (length == 0 && GetLastError() == ERROR_INVALID_PARAMETER)
         length = LCMapStringW(MAKELCID(MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US), SORT_DEFAULT),
                               flags, source, source_length, destination, capacity);
+#ifdef _Py_LEGACY_WIN9X
+    if (length == 0 && (GetLastError() == ERROR_CALL_NOT_IMPLEMENTED ||
+                        GetLastError() == ERROR_INVALID_PARAMETER)) {
+        if (source_length == -1) {
+            source_length = (int)wcslen(source) + 1;
+        }
+        if (source_length <= 0 || capacity < 0) {
+            SetLastError(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        if (capacity == 0) {
+            return source_length;
+        }
+        if (capacity < source_length) {
+            SetLastError(ERROR_INSUFFICIENT_BUFFER);
+            return 0;
+        }
+        for (int i = 0; i < source_length; i++) {
+            destination[i] = (wchar_t)legacy_invariant_case(
+                source[i], flags == LCMAP_UPPERCASE);
+        }
+        return source_length;
+    }
+#endif
     return length;
 }
 
@@ -1514,6 +1655,13 @@ HRESULT WINAPI legacy_PathCchCombineEx(wchar_t *out, size_t capacity,
     size_t length;
     if (out == NULL || capacity == 0 || (dir == NULL && part == NULL) || flags > 1)
         return E_INVALIDARG;
+#ifdef _Py_LEGACY_WIN9X
+    extern BOOL legacy_win9x(void);
+    extern HRESULT legacy_combine_path(wchar_t *, size_t, const wchar_t *, const wchar_t *);
+    if (legacy_win9x()) {
+        return legacy_combine_path(out, capacity, dir, part);
+    }
+#endif
     if (dir_length >= MAX_PATH || part_length >= MAX_PATH ||
         dir_length + part_length + 2 > MAX_PATH)
         return HRESULT_FROM_WIN32(ERROR_FILENAME_EXCED_RANGE);

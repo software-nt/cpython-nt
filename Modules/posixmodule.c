@@ -1831,6 +1831,43 @@ static PyObject *
 legacy_convertenviron(void)
 {
     LPWCH wide;
+#ifdef _Py_LEGACY_WIN9X
+    extern BOOL legacy_win9x(void);
+    BOOL ansi = legacy_win9x();
+    if (ansi) {
+        LPCH block = GetEnvironmentStringsA();
+        if (block == NULL) {
+            return PyErr_SetFromWindowsErr(0);
+        }
+        /* Win9x can leave an empty entry at the start of the block after
+           its last variable is removed. New variables follow that entry. */
+        const char *start = block + (*block == '\0');
+        const char *end = start;
+        while (*end != '\0') {
+            end += strlen(end) + 1;
+        }
+        int size = (int)(end - start + 1);
+        int count = MultiByteToWideChar(CP_ACP, 0, start, size, NULL, 0);
+        wide = NULL;
+        if (count != 0) {
+            wide = PyMem_New(wchar_t, count);
+            if (wide == NULL) {
+                FreeEnvironmentStringsA(block);
+                return PyErr_NoMemory();
+            }
+            if (MultiByteToWideChar(CP_ACP, 0, start, size, wide, count) == 0) {
+                PyMem_Free(wide);
+                wide = NULL;
+            }
+        }
+        DWORD error = GetLastError();
+        FreeEnvironmentStringsA(block);
+        if (wide == NULL) {
+            return PyErr_SetFromWindowsErr(error);
+        }
+    }
+    else
+#endif
     {
         wide = GetEnvironmentStringsW();
         if (wide == NULL) {
@@ -1858,6 +1895,12 @@ legacy_convertenviron(void)
         Py_XDECREF(key);
         Py_XDECREF(value);
     }
+#ifdef _Py_LEGACY_WIN9X
+    if (ansi) {
+        PyMem_Free(wide);
+    }
+    else
+#endif
     {
         FreeEnvironmentStringsW(wide);
     }
@@ -2250,6 +2293,11 @@ win32_xstat_slow_impl(const wchar_t *path, struct _Py_stat_struct *result,
     BOOL isUnhandledTag = FALSE;
     int retval = 0;
 
+#ifdef _Py_LEGACY_WIN9X
+    extern BOOL legacy_win9x(void);
+    extern BOOL legacy_win9x_volume_serial(LPCWSTR, DWORD *);
+    BOOL win9x = legacy_win9x();
+#endif
 
     DWORD access = FILE_READ_ATTRIBUTES;
     DWORD flags = FILE_FLAG_BACKUP_SEMANTICS; /* Allow opening directories. */
@@ -2267,6 +2315,22 @@ win32_xstat_slow_impl(const wchar_t *path, struct _Py_stat_struct *result,
             /* Try reading the parent directory. */
             BOOL found = attributes_from_dir(path, &basicInfo, &standardInfo,
                                              &tagInfo.ReparseTag);
+#ifdef _Py_LEGACY_WIN9X
+            if (!found && win9x) {
+                /* A drive root has no directory entry to enumerate. */
+                DWORD find_error = GetLastError();
+                DWORD attrs = GetFileAttributesW(path);
+                if (attrs != INVALID_FILE_ATTRIBUTES &&
+                    (attrs & FILE_ATTRIBUTE_DIRECTORY))
+                {
+                    basicInfo.FileAttributes = attrs;
+                    found = TRUE;
+                }
+                else {
+                    SetLastError(find_error);
+                }
+            }
+#endif
             if (!found) {
                 /* Cannot read the parent directory. */
                 switch (GetLastError()) {
@@ -2406,6 +2470,15 @@ win32_xstat_slow_impl(const wchar_t *path, struct _Py_stat_struct *result,
     }
 
     _Py_attribute_data_to_stat(&standardInfo, tagInfo.ReparseTag, &basicInfo, pIdInfo, result);
+#ifdef _Py_LEGACY_WIN9X
+    if (!pIdInfo && win9x) {
+        /* The directory enumeration API cannot report the volume serial. */
+        DWORD serial;
+        if (legacy_win9x_volume_serial(path, &serial)) {
+            result->st_dev = serial;
+        }
+    }
+#endif
     update_st_mode_from_path(path, basicInfo.FileAttributes, result);
 
 cleanup:
@@ -2462,6 +2535,20 @@ win32_xstat(const wchar_t *path, struct _Py_stat_struct *result, BOOL traverse)
     /* Protocol violation: we explicitly clear errno, instead of
        setting it to a POSIX error. Callers should use GetLastError. */
     int code = win32_xstat_impl(path, result, traverse);
+#ifdef _Py_LEGACY_WIN9X
+    extern BOOL legacy_win9x(void);
+    extern BOOL legacy_win9x_trim_directory(LPCWSTR, wchar_t [MAX_PATH]);
+    if (code < 0 && legacy_win9x()) {
+        DWORD error = GetLastError();
+        wchar_t trimmed[MAX_PATH];
+        if (legacy_win9x_trim_directory(path, trimmed)) {
+            code = win32_xstat_impl(trimmed, result, traverse);
+        }
+        else {
+            SetLastError(error);
+        }
+    }
+#endif
     errno = 0;
 
     /* ctime is only deprecated from 3.12, so we copy birthtime across */
@@ -4237,6 +4324,13 @@ os_chmod_impl(PyObject *module, path_t *path, int mode, int dir_fd,
 
 #ifdef MS_WINDOWS
     result = 0;
+#ifdef _Py_LEGACY_WIN9X
+    extern BOOL legacy_win9x(void);
+    if (legacy_win9x()) {
+        /* Win9x has no reparse points and changes attributes by path. */
+        follow_symlinks = 0;
+    }
+#endif
     Py_BEGIN_ALLOW_THREADS
     if (path->is_fd) {
         result = win32_fchmod(path->fd, mode);
@@ -5026,6 +5120,24 @@ find_first_directory_entry(const wchar_t *search, const wchar_t *directory,
                            WIN32_FIND_DATAW *entry)
 {
     HANDLE handle = FindFirstFileW(search, entry);
+#ifdef _Py_LEGACY_WIN9X
+    if (handle == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PATH_NOT_FOUND
+        && directory != NULL)
+    {
+        extern BOOL legacy_win9x(void);
+        DWORD error = ERROR_PATH_NOT_FOUND;
+        if (legacy_win9x()) {
+            // Win9x reports a missing path for a search inside a file.
+            DWORD attributes = GetFileAttributesW(directory);
+            if (attributes != INVALID_FILE_ATTRIBUTES &&
+                !(attributes & FILE_ATTRIBUTE_DIRECTORY))
+            {
+                error = ERROR_DIRECTORY;
+            }
+        }
+        SetLastError(error);
+    }
+#endif
     return handle;
 }
 #endif
@@ -5488,7 +5600,12 @@ os__path_isdevdrive_impl(PyObject *module, path_t *path)
     PyObject *r = NULL;
     wchar_t volume[MAX_PATH];
     UINT drive_type;
+#ifdef _Py_LEGACY_WIN9X
+    extern BOOL legacy_win9x(void);
+    const BOOL skip_volume_query = legacy_win9x();
+#else
     const BOOL skip_volume_query = FALSE;
+#endif
 
     Py_BEGIN_ALLOW_THREADS
     if (!GetVolumePathNameW(path->wide, volume, MAX_PATH)) {
@@ -5654,6 +5771,26 @@ os__getfinalpathname_impl(PyObject *module, path_t *path)
     int result_length;
     PyObject *result;
 
+#ifdef _Py_LEGACY_WIN9X
+    extern BOOL legacy_win9x(void);
+    extern DWORD legacy_win9x_finalpath(LPCWSTR, LPWSTR, DWORD);
+    if (legacy_win9x()) {
+        wchar_t resolved[MAX_PATH];
+        Py_BEGIN_ALLOW_THREADS
+        result_length = legacy_win9x_finalpath(path->wide, resolved,
+                                                Py_ARRAY_LENGTH(resolved));
+        Py_END_ALLOW_THREADS
+        if (!result_length) {
+            return win32_error_object("GetFullPathNameW", path->object);
+        }
+        assert(result_length < Py_ARRAY_LENGTH(resolved));
+        result = PyUnicode_FromWideChar(resolved, result_length);
+        if (result && PyBytes_Check(path->object)) {
+            Py_SETREF(result, PyUnicode_EncodeFSDefault(result));
+        }
+        return result;
+    }
+#endif
 
     Py_BEGIN_ALLOW_THREADS
     hFile = _Py_WinCreateFile(
@@ -5911,6 +6048,13 @@ _testFileTypeByName(LPCWSTR path, int testedType)
            testedType == PY_IFLNK || testedType == PY_IFMNT ||
            testedType == PY_IFLRP || testedType == PY_IFRRP);
 
+#ifdef _Py_LEGACY_WIN9X
+    extern BOOL legacy_win9x(void);
+    extern BOOL legacy_win9x_isdir(LPCWSTR);
+    if (testedType == PY_IFDIR && legacy_win9x()) {
+        return legacy_win9x_isdir(path);
+    }
+#endif
 
     FILE_STAT_BASIC_INFORMATION info;
     if (_Py_GetFileInformationByName(path, FileStatBasicByNameInfo, &info,
@@ -6015,6 +6159,13 @@ _testFileExistsByName(LPCWSTR path, BOOL followLinks)
     }
 
     DWORD error = GetLastError();
+#ifdef _Py_LEGACY_WIN9X
+    extern BOOL legacy_win9x(void);
+    extern BOOL legacy_win9x_isdir(LPCWSTR);
+    if (legacy_win9x() && legacy_win9x_isdir(path)) {
+        return TRUE;
+    }
+#endif
 #ifdef _Py_LEGACY_WINDOWS
     /* Old console drivers require data access even to open a console
        handle for an existence check. */
@@ -6343,7 +6494,12 @@ os_mkdir_impl(PyObject *module, path_t *path, int mode, int dir_fd)
     // For API sets that don't support these APIs, we have no choice
     // but to silently create a directory with default ACL.
 #if defined(MS_WINDOWS_APP) || defined(MS_WINDOWS_SYSTEM)
+#ifdef _Py_LEGACY_WIN9X
+    extern BOOL legacy_win9x(void);
+    const BOOL has_acl = !legacy_win9x();
+#else
     const BOOL has_acl = TRUE;
+#endif
     if (mode == 0700 /* 0o700 */ && has_acl) {
         ULONG sdSize;
         pSecAttr = &secAttr;
@@ -7336,11 +7492,37 @@ os_utime_impl(PyObject *module, path_t *path, PyObject *times, PyObject *ns,
         return NULL;
     }
 
+#ifdef _Py_LEGACY_WIN9X
+    extern BOOL legacy_win9x(void);
+    extern BOOL legacy_win9x_isdir(LPCWSTR);
+    extern BOOL legacy_win9x_directory_utime(LPCWSTR, const FILETIME *, const FILETIME *);
+    BOOL directory, updated;
+    Py_BEGIN_ALLOW_THREADS
+    directory = legacy_win9x() && legacy_win9x_isdir(path->wide);
+    updated = directory && legacy_win9x_directory_utime(path->wide, &atime, &mtime);
+    Py_END_ALLOW_THREADS
+    if (directory) {
+        if (!updated) {
+            return path_error(path);
+        }
+        Py_RETURN_NONE;
+    }
+#endif
 
     Py_BEGIN_ALLOW_THREADS
     hFile = _Py_WinCreateFile(path->wide, FILE_WRITE_ATTRIBUTES, 0,
                         NULL, OPEN_EXISTING,
                         FILE_FLAG_BACKUP_SEMANTICS, NULL);
+#ifdef _Py_LEGACY_WIN9X
+    extern BOOL legacy_win9x_file_times_fit(LPCWSTR, const FILETIME *, const FILETIME *);
+    if (hFile != INVALID_HANDLE_VALUE && legacy_win9x() &&
+        !legacy_win9x_file_times_fit(path->wide, &atime, &mtime))
+    {
+        CloseHandle(hFile);
+        hFile = INVALID_HANDLE_VALUE;
+        SetLastError(ERROR_INVALID_DATA);
+    }
+#endif
     Py_END_ALLOW_THREADS
     if (hFile == INVALID_HANDLE_VALUE) {
         return path_error(path);
@@ -10208,7 +10390,15 @@ win32_getppid(void)
     }
 #endif
 
-#if defined(_Py_LEGACY_WINDOWS)
+#ifdef _Py_LEGACY_WIN9X
+    extern DWORD legacy_win9x_parent_pid(void);
+    DWORD parent = legacy_win9x_parent_pid();
+    if (!parent) {
+        return PyErr_SetFromWindowsErr(0);
+    }
+    // Match the signed process IDs returned by the Win9x CRT's getpid().
+    return PyLong_FromLong((LONG)parent);
+#elif defined(_Py_LEGACY_WINDOWS)
     return PyErr_SetFromWindowsErr(ERROR_CALL_NOT_IMPLEMENTED);
 #else
     // If failure occurs in win32_getppid_fast(), fall back to using the PSS API.
@@ -10273,6 +10463,17 @@ os_getlogin_impl(PyObject *module)
 {
     PyObject *result = NULL;
 #ifdef MS_WINDOWS
+#ifdef _Py_LEGACY_WIN9X
+    extern BOOL legacy_win9x(void);
+    if (legacy_win9x()) {
+        char user_name[(UNLEN + 1) * MB_LEN_MAX];
+        DWORD size = sizeof(user_name);
+        if (!GetUserNameA(user_name, &size)) {
+            return PyErr_SetFromWindowsErr(0);
+        }
+        return PyUnicode_DecodeMBCS(user_name, size - 1, "strict");
+    }
+#endif
     wchar_t user_name[UNLEN + 1];
     DWORD num_chars = Py_ARRAY_LENGTH(user_name);
 
@@ -10343,14 +10544,30 @@ os_getuid_impl(PyObject *module)
 #endif /* MS_WINDOWS */
 
 #ifdef HAVE_KILL
+#ifdef _Py_LEGACY_WIN9X
+typedef int64_t kill_pid_t;
+#else
 typedef pid_t kill_pid_t;
+#endif
 
 static int
 kill_pid_converter(PyObject *obj, void *ptr)
 {
     kill_pid_t *pid = ptr;
+#ifdef _Py_LEGACY_WIN9X
+    if (PyLong_AsInt64(obj, pid) < 0) {
+        return 0;
+    }
+    /* Accept both DWORD process IDs and the signed IDs returned by getpid(). */
+    if (*pid < INT32_MIN || *pid > UINT32_MAX) {
+        PyErr_SetString(PyExc_OverflowError, "process ID out of range");
+        return 0;
+    }
+    return 1;
+#else
     *pid = PyLong_AsPid(obj);
     return *pid != (pid_t)-1 || !PyErr_Occurred();
+#endif
 }
 
 /*[clinic input]
@@ -12177,6 +12394,17 @@ os_dup2_impl(PyObject *module, int fd, int fd2, int inheritable)
      * upon close(), and therefore below.
      */
 #ifdef MS_WINDOWS
+#ifdef _Py_LEGACY_WIN9X
+    extern BOOL legacy_win9x(void);
+    if (!inheritable && legacy_win9x()) {
+        // Fail before the CRT replaces fd2 with an inheritable descriptor.
+        if (_Py_get_osfhandle(fd) == INVALID_HANDLE_VALUE) {
+            return -1;
+        }
+        PyErr_SetFromWindowsErr(ERROR_CALL_NOT_IMPLEMENTED);
+        return -1;
+    }
+#endif
 
     Py_BEGIN_ALLOW_THREADS
     _Py_BEGIN_SUPPRESS_IPH

@@ -89,6 +89,11 @@ winsound_PlaySound_impl(PyObject *module, PyObject *sound, int flags)
     int ok;
     wchar_t *wsound;
     Py_buffer view = {NULL, NULL};
+#ifdef _Py_LEGACY_WIN9X
+    BOOL use_ansi = (GetVersion() & 0x80000000UL) != 0;
+    PyObject *encoded = NULL;
+    const char *ansi_name = NULL;
+#endif
 
     if (sound == Py_None) {
         wsound = NULL;
@@ -124,15 +129,54 @@ winsound_PlaySound_impl(PyObject *module, PyObject *sound, int flags)
             Py_DECREF(obj);
             return NULL;
         }
-        wsound = PyUnicode_AsWideCharString(obj, NULL);
-        Py_DECREF(obj);
-        if (wsound == NULL) return NULL;
+#ifdef _Py_LEGACY_WIN9X
+        if (use_ansi) {
+            if (PyUnicode_FindChar(obj, 0, 0, PyUnicode_GetLength(obj), 1) != -1) {
+                PyErr_SetString(PyExc_ValueError, "embedded null character");
+                Py_DECREF(obj);
+                return NULL;
+            }
+            encoded = PyUnicode_AsMBCSString(obj);
+            Py_DECREF(obj);
+            if (encoded == NULL) {
+                return NULL;
+            }
+            ansi_name = PyBytes_AsString(encoded);
+            if (ansi_name == NULL) {
+                Py_DECREF(encoded);
+                return NULL;
+            }
+            wsound = NULL;
+        }
+        else
+#endif
+        {
+            wsound = PyUnicode_AsWideCharString(obj, NULL);
+            Py_DECREF(obj);
+            if (wsound == NULL) return NULL;
+        }
     }
 
 
     Py_BEGIN_ALLOW_THREADS
+#ifdef _Py_LEGACY_WIN9X
+    if (use_ansi) {
+        LPCSTR data = ansi_name != NULL ? ansi_name : (LPCSTR)wsound;
+        ok = PlaySoundA(data, NULL, flags);
+    }
+    else {
+        typedef BOOL (WINAPI *PlaySoundWide)(LPCWSTR, HMODULE, DWORD);
+        PlaySoundWide native = (PlaySoundWide)GetProcAddress(
+            GetModuleHandleA("winmm.dll"), "PlaySoundW");
+        ok = native != NULL && native(wsound, NULL, flags);
+    }
+#else
     ok = PlaySoundW(wsound, NULL, flags);
+#endif
     Py_END_ALLOW_THREADS
+#ifdef _Py_LEGACY_WIN9X
+    Py_XDECREF(encoded);
+#endif
     if (view.obj) {
         PyBuffer_Release(&view);
     } else if (sound != Py_None) {

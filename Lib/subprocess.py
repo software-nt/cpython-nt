@@ -83,6 +83,7 @@ _DEFAULT_CLOSE_FDS = True
 if _mswindows:
     import _winapi
     _winver = sys.getwindowsversion()
+    _win9x = _winver.platform == 1
     if _winver.platform == 2 and _winver.major < 6:
         _DEFAULT_CLOSE_FDS = _LEGACY_CLOSE_FDS
     from _winapi import (CREATE_NEW_CONSOLE, CREATE_NEW_PROCESS_GROUP,  # noqa: F401
@@ -1730,8 +1731,9 @@ class Popen:
                                     "handle_list" in attribute_list and
                                     attribute_list["handle_list"])
 
-            # If we were given an handle_list or need to create one
-            if have_handle_list or (use_std_handles and close_fds):
+            # Windows 9x passes the STARTF_USESTDHANDLES handles
+            # even when CreateProcess disables general handle inheritance.
+            if have_handle_list or (use_std_handles and close_fds and not _win9x):
                 if attribute_list is None:
                     attribute_list = startupinfo.lpAttributeList = {}
                 handle_list = attribute_list["handle_list"] = \
@@ -1776,9 +1778,14 @@ class Popen:
                 else:
                     comspec = executable
 
-                if not comspec.startswith('"'):
-                    comspec = f'"{comspec}"'
-                args = '{} /c "{}"'.format(comspec, args)
+                if _win9x and os.path.basename(comspec).lower() == 'command.com':
+                    # COMMAND.COM treats the outer quotes used for cmd.exe
+                    # as part of the command instead of removing them.
+                    args = f'{list2cmdline([comspec])} /c {args}'
+                else:
+                    if not comspec.startswith('"'):
+                        comspec = f'"{comspec}"'
+                    args = '{} /c "{}"'.format(comspec, args)
 
             if cwd is not None:
                 cwd = os.fsdecode(cwd)

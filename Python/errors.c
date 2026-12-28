@@ -843,6 +843,22 @@ winerror_message(DWORD code)
         return message;
     }
 
+    /* Windows 95 and 98 export FormatMessageW as an unimplemented stub. */
+    if (GetLastError() == ERROR_CALL_NOT_IMPLEMENTED) {
+        char *ansi = NULL;
+        length = FormatMessageA(flags, NULL, code, language,
+                                (LPSTR)&ansi, 0, NULL);
+        if (length != 0) {
+            while (length > 0 && ((unsigned char)ansi[length - 1] <= ' ' ||
+                                  ansi[length - 1] == '.')) {
+                length--;
+            }
+            PyObject *message = PyUnicode_DecodeMBCS(ansi, length, "replace");
+            LocalFree(ansi);
+            return message;
+        }
+    }
+
     /* Some legacy Windows releases lack Winsock messages. These English
        fallback descriptions are based on Lib/socket.py's errorTab. */
     static const struct {

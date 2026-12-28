@@ -436,6 +436,28 @@ class PlatformTest(unittest.TestCase):
         res = platform.win32_ver(release, version, csd, ptype)
         self.assertSequenceEqual(res, (release, version, csd, ptype), seq_type=tuple)
 
+    def test_win32_ver_win9x(self):
+        for release, minor, build, revision in (
+            ('95', 0, 1212, ' B '),
+            ('98', 10, 2222, ' A '),
+            ('Me', 90, 3000, ''),
+        ):
+            with self.subTest(release=release):
+                winver = mock.Mock(major=4, minor=minor, build=build, platform=1,
+                                   service_pack=revision, device_family='Desktop')
+                with (
+                    mock.patch.object(sys, 'getwindowsversion', return_value=winver,
+                                      create=True),
+                    mock.patch.object(platform, '_wmi_query', side_effect=OSError),
+                    mock.patch.object(platform, '_syscmd_ver',
+                                      side_effect=AssertionError('unexpected shell lookup')),
+                ):
+                    self.assertEqual(
+                        platform.win32_ver(),
+                        (release, f'4.{minor}.{build}', revision.strip(), ''),
+                    )
+
+
     def test_mac_ver(self):
         res = platform.mac_ver()
 

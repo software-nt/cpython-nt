@@ -22,7 +22,7 @@ import time
 from . import util
 
 from . import AuthenticationError, BufferTooShort
-from .context import reduction
+from .context import get_spawning_popen, reduction
 _ForkingPickler = reduction.ForkingPickler
 
 try:
@@ -46,6 +46,10 @@ CONNECTION_TIMEOUT = 20.
 
 _mmap_counter = itertools.count()
 _MAX_PIPE_ATTEMPTS = 100
+_win9x = sys.platform == 'win32' and sys.getwindowsversion().platform == 1
+
+if _win9x:
+    import select
 
 default_family = 'AF_INET'
 families = ['AF_INET']
@@ -57,7 +61,7 @@ if hasattr(socket, 'AF_UNIX') and sys.platform != 'cygwin':
     default_family = 'AF_UNIX'
     families += ['AF_UNIX']
 
-if sys.platform == 'win32':
+if sys.platform == 'win32' and not _win9x:
     default_family = 'AF_PIPE'
     families += ['AF_PIPE']
 
@@ -77,7 +81,7 @@ def arbitrary_address(family):
     Return an arbitrary free address for the given family
     '''
     if family == 'AF_INET':
-        return ('localhost', 0)
+        return ('127.0.0.1' if _win9x else 'localhost', 0)
     elif family == 'AF_INET6':
         return ('::1', 0)
     elif family == 'AF_UNIX':
@@ -94,6 +98,8 @@ def arbitrary_address(family):
         raise ValueError('unrecognized family')
 
 def _validate_family(family):
+    if _win9x and family == 'AF_PIPE':
+        raise NotImplementedError('Windows 9x cannot host named pipes')
     '''
     Checks if the family is valid for the current environment.
     '''
@@ -470,6 +476,72 @@ class Connection(_ConnectionBase):
         return bool(r)
 
 
+if _win9x:
+    def _read_anonymous_pipe(handle, size):
+        try:
+            return _winapi.ReadFile(handle, min(size, 16384))[0]
+        except OSError as exc:
+            if exc.winerror != _winapi.ERROR_BROKEN_PIPE:
+                raise
+            return b''
+
+    class _AnonymousPipeConnection(Connection):
+        """A framed byte stream over one or two Windows 9x pipe handles."""
+
+        def __init__(self, reader, writer):
+            self._reader_handle = reader
+            self._writer_handle = writer
+            super().__init__(reader if reader is not None else writer,
+                             readable=reader is not None, writable=writer is not None)
+
+        def _close(self, _close=_winapi.CloseHandle):
+            try:
+                if self._reader_handle is not None:
+                    _close(self._reader_handle)
+            finally:
+                if self._writer_handle is not None:
+                    _close(self._writer_handle)
+
+        def _send(self, buf):
+            view = memoryview(buf)
+            while view:
+                written, _ = _winapi.WriteFile(self._writer_handle, view[:16384])
+                if not written:
+                    raise BrokenPipeError("pipe write made no progress")
+                view = view[written:]
+
+        def _recv(self, size):
+            return super()._recv(size, _read_anonymous_pipe)
+
+        def _ready(self):
+            self._check_closed()
+            self._check_readable()
+            try:
+                return _winapi.PeekNamedPipe(self._reader_handle)[0] != 0
+            except OSError as exc:
+                if exc.winerror != _winapi.ERROR_BROKEN_PIPE:
+                    raise
+                return True
+
+    def _anonymous_pipe(duplex):
+        r1, w1 = _winapi.CreatePipe(None, 4096)
+        r2 = w2 = first = None
+        try:
+            if duplex:
+                r2, w2 = _winapi.CreatePipe(None, 4096)
+            first = _AnonymousPipeConnection(r1, w2)
+            r1 = w2 = None
+            second = _AnonymousPipeConnection(r2, w1)
+            return first, second
+        except BaseException:
+            if first is not None:
+                first.close()
+            for handle in (r1, w1, r2, w2):
+                if handle is not None:
+                    _winapi.CloseHandle(handle)
+            raise
+
+
 #
 # Public functions
 #
@@ -594,6 +666,8 @@ else:
         '''
         Returns pair of connection objects at either end of a pipe
         '''
+        if _win9x:
+            return _anonymous_pipe(duplex)
         if duplex:
             openmode = _winapi.PIPE_ACCESS_DUPLEX
             access = _winapi.GENERIC_READ | _winapi.GENERIC_WRITE
@@ -1089,6 +1163,37 @@ if sys.platform == 'win32':
 
     _ready_errors = {_winapi.ERROR_BROKEN_PIPE, _winapi.ERROR_NETNAME_DELETED}
 
+    if _win9x:
+        def _wait_win9x(objects, timeout):
+            pipes = []
+            sockets = {}
+            handles = {}
+            for obj in objects:
+                if isinstance(obj, _AnonymousPipeConnection):
+                    pipes.append(obj)
+                elif hasattr(obj, "fileno"):
+                    sockets.setdefault(obj.fileno(), []).append(obj)
+                else:
+                    handles[obj.__index__()] = obj
+            fds = list(sockets)
+            deadline = None if timeout is None else time.monotonic() + max(0, timeout)
+            while True:
+                ready = {pipe for pipe in pipes if pipe._ready()}
+                for offset in range(0, len(fds), 60):
+                    readable, _, _ = select.select(fds[offset:offset + 60], [], [], 0)
+                    for fd in readable:
+                        ready.update(sockets[fd])
+                ready.update(handles[h] for h in _exhaustive_wait(handles, 0))
+                if ready:
+                    return [obj for obj in objects if obj in ready]
+                # Sockets and anonymous pipes cannot share a kernel wait.
+                delay = 0.01
+                if deadline is not None:
+                    delay = min(delay, deadline - time.monotonic())
+                    if delay <= 0:
+                        return []
+                time.sleep(delay)
+
     def wait(object_list, timeout=None):
         '''
         Wait till an object in object_list is ready/readable.
@@ -1104,6 +1209,9 @@ if sys.platform == 'win32':
             elif timeout > 0:
                 time.sleep(timeout)
             return []
+
+        if _win9x and any(hasattr(obj, "fileno") for obj in object_list):
+            return _wait_win9x(object_list, timeout)
 
         if timeout is None:
             timeout = INFINITE
@@ -1235,6 +1343,44 @@ if sys.platform == 'win32':
         handle = dh.detach()
         return PipeConnection(handle, readable, writable)
     reduction.register(PipeConnection, reduce_pipe_connection)
+
+    if _win9x:
+        def reduce_anonymous_pipe(conn):
+            popen = get_spawning_popen()
+            if popen is not None:
+                reader = popen.duplicate_for_child(conn.fileno()) if conn.readable else None
+                writer = (popen.duplicate_for_child(conn._writer_handle)
+                          if conn.writable else None)
+                return _AnonymousPipeConnection, (reader, writer)
+            reader = writer = None
+            if conn.readable:
+                # Preserve the original access mask for Windows 9x pipes.
+                reader = reduction.DupHandle(conn.fileno(), 0,
+                                             options=_winapi.DUPLICATE_SAME_ACCESS)
+            try:
+                if conn.writable:
+                    writer = reduction.DupHandle(conn._writer_handle, 0,
+                                                 options=_winapi.DUPLICATE_SAME_ACCESS)
+            except BaseException:
+                if reader is not None:
+                    _winapi.CloseHandle(reader.detach())
+                raise
+            return rebuild_anonymous_pipe, (reader, writer)
+
+        def rebuild_anonymous_pipe(reader, writer):
+            rhandle = whandle = None
+            try:
+                if reader is not None:
+                    rhandle = reader.detach()
+                if writer is not None:
+                    whandle = writer.detach()
+                return _AnonymousPipeConnection(rhandle, whandle)
+            except BaseException:
+                for handle in (rhandle, whandle):
+                    if handle is not None:
+                        _winapi.CloseHandle(handle)
+                raise
+        reduction.register(_AnonymousPipeConnection, reduce_anonymous_pipe)
 
 else:
     def reduce_connection(conn):

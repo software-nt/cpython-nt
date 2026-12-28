@@ -868,6 +868,13 @@ _winapi_CreateNamedPipe_impl(PyObject *module, LPCWSTR name, DWORD open_mode,
         in_buffer_size, default_timeout, security_attributes);
     Py_END_ALLOW_THREADS
 
+#ifdef _Py_LEGACY_WIN9X
+    /* The Windows 95 stub returns NULL for an unimplemented named pipe. */
+    if (handle == NULL) {
+        PyErr_SetFromWindowsErr(ERROR_CALL_NOT_IMPLEMENTED);
+        return INVALID_HANDLE_VALUE;
+    }
+#endif
     if (handle == INVALID_HANDLE_VALUE)
         PyErr_SetFromWindowsErr(0);
 
@@ -1264,6 +1271,12 @@ cleanup:
 }
 
 #ifdef MS_WINDOWS_DESKTOP
+#ifdef _Py_LEGACY_WIN9X
+extern BOOL legacy_win9x(void);
+extern BOOL legacy_create_process_ansi(LPCWSTR, LPCWSTR, BOOL, DWORD, LPCWSTR,
+                                       LPCWSTR, const STARTUPINFOW *,
+                                       PROCESS_INFORMATION *);
+#endif
 
 typedef struct {
     LPPROC_THREAD_ATTRIBUTE_LIST attribute_list;
@@ -1488,6 +1501,15 @@ _winapi_CreateProcess_impl(PyObject *module, const wchar_t *application_name,
         creation_flags |= EXTENDED_STARTUPINFO_PRESENT;
     }
     Py_BEGIN_ALLOW_THREADS
+#ifdef _Py_LEGACY_WIN9X
+    if (legacy_win9x()) {
+        result = legacy_create_process_ansi(application_name, command_line_copy,
+                                            inherit_handles, creation_flags,
+                                            wenvironment, current_directory,
+                                            &si.StartupInfo, &pi);
+    }
+    else
+#endif
     {
         result = CreateProcessW(application_name,
                                command_line_copy,
@@ -2410,6 +2432,10 @@ _batched_WaitForMultipleObjects_thread(LPVOID param)
     return 0;
 }
 
+#ifdef _Py_LEGACY_WIN9X
+static PyObject *_winapi_WaitForMultipleObjects_impl(PyObject *, PyObject *,
+                                                     BOOL, DWORD);
+#endif
 
 /*[clinic input]
 _winapi.BatchedWaitForMultipleObjects
@@ -2464,6 +2490,25 @@ _winapi_BatchedWaitForMultipleObjects_impl(PyObject *module,
         return wait_all ? Py_NewRef(Py_None) : PyList_New(0);
     }
 
+#ifdef _Py_LEGACY_WIN9X
+    /* A single wait fits without creating helper threads on Windows 9x. */
+    if (!wait_all && nhandles < MAXIMUM_WAIT_OBJECTS && legacy_win9x()) {
+        PyObject *status = _winapi_WaitForMultipleObjects_impl(
+            module, handle_seq, FALSE, milliseconds);
+        if (status == NULL) {
+            return NULL;
+        }
+        long wait_result = PyLong_AsLong(status);
+        Py_DECREF(status);
+        if (wait_result == WAIT_TIMEOUT) {
+            return PyErr_SetExcFromWindowsErr(PyExc_OSError, WAIT_TIMEOUT);
+        }
+        if (wait_result >= WAIT_ABANDONED_0) {
+            return PyErr_SetExcFromWindowsErr(PyExc_OSError, ERROR_ABANDONED_WAIT_0);
+        }
+        return Py_BuildValue("[l]", wait_result - WAIT_OBJECT_0);
+    }
+#endif
 
     /* If this is the main thread then make the wait interruptible
        by Ctrl-C. When waiting for *all* handles, it is only checked
@@ -2568,13 +2613,14 @@ _winapi_BatchedWaitForMultipleObjects_impl(PyObject *module,
 
         for (i = 0; i < thread_count; ++i) {
             BatchedWaitData *data = thread_data[i];
+            DWORD thread_id;  // Windows 9x requires this output parameter.
             data->thread = CreateThread(
                 NULL,
                 1,  // smallest possible initial stack
                 _batched_WaitForMultipleObjects_thread,
                 (LPVOID)data,
                 CREATE_SUSPENDED,
-                NULL
+                &thread_id
             );
             if (!data->thread) {
                 err = GetLastError();
@@ -3040,6 +3086,75 @@ _winapi_GetConsoleScreenBufferInfo_impl(PyObject *module, HANDLE handle)
 }
 
 
+#ifdef _Py_LEGACY_WIN9X
+static PyObject *
+read_mime_registry_ansi(PyObject *callback)
+{
+    HKEY root;
+    LSTATUS status = RegOpenKeyExA(HKEY_CLASSES_ROOT, NULL, 0, KEY_READ, &root);
+    if (status != ERROR_SUCCESS) {
+        return PyErr_SetFromWindowsErr(status);
+    }
+
+    PyObject *result = NULL;
+    for (DWORD i = 0;; ++i) {
+        char extension[256], type[512];
+        DWORD extension_size = sizeof(extension);
+        DWORD type_size = sizeof(type) - 1;
+        DWORD value_type = REG_NONE;
+        HKEY subkey;
+
+        Py_BEGIN_ALLOW_THREADS
+        status = RegEnumKeyExA(root, i, extension, &extension_size,
+                              NULL, NULL, NULL, NULL);
+        if (status == ERROR_SUCCESS) {
+            if (extension_size && extension[0] == '.') {
+                status = RegOpenKeyExA(root, extension, 0, KEY_QUERY_VALUE, &subkey);
+                if (status == ERROR_SUCCESS) {
+                    status = RegQueryValueExA(subkey, "Content Type", NULL,
+                                              &value_type, (BYTE *)type, &type_size);
+                    RegCloseKey(subkey);
+                }
+            }
+        }
+        Py_END_ALLOW_THREADS
+
+        if (status == ERROR_NO_MORE_ITEMS) {
+            result = Py_NewRef(Py_None);
+            break;
+        }
+        if (status == ERROR_FILE_NOT_FOUND || status == ERROR_MORE_DATA ||
+            status == ERROR_ACCESS_DENIED) {
+            continue;
+        }
+        if (status != ERROR_SUCCESS) {
+            PyErr_SetFromWindowsErr(status);
+            break;
+        }
+        if (value_type != REG_SZ || type_size == 0) {
+            continue;
+        }
+
+        type[type_size] = '\0';
+        PyObject *py_type = PyUnicode_DecodeMBCS(type, strlen(type), "strict");
+        if (py_type == NULL) {
+            break;
+        }
+        PyObject *py_extension = PyUnicode_DecodeMBCS(extension, extension_size, "strict");
+        PyObject *called = py_extension
+            ? PyObject_CallFunctionObjArgs(callback, py_type, py_extension, NULL)
+            : NULL;
+        Py_DECREF(py_type);
+        Py_XDECREF(py_extension);
+        if (called == NULL) {
+            break;
+        }
+        Py_DECREF(called);
+    }
+    RegCloseKey(root);
+    return result;
+}
+#endif
 
 
 /*[clinic input]
@@ -3058,6 +3173,12 @@ _winapi__mimetypes_read_windows_registry_impl(PyObject *module,
                                               PyObject *on_type_read)
 /*[clinic end generated code: output=20829f00bebce55b input=cd357896d6501f68]*/
 {
+#ifdef _Py_LEGACY_WIN9X
+    // The wide registry enumeration APIs are stubs on Windows 95 and 98.
+    if (GetVersion() & 0x80000000UL) {
+        return read_mime_registry_ansi(on_type_read);
+    }
+#endif
 #define CCH_EXT 128
 #define CB_TYPE 510
     struct {

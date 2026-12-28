@@ -316,7 +316,11 @@ load_extension_legacy(const wchar_t *name, DWORD flags)
         SetLastError(ERROR_FILENAME_EXCED_RANGE);
         return NULL;
     }
+#ifdef _Py_LEGACY_WIN9X
+    return _Py_LegacyLoadLibraryA(path, LOAD_WITH_ALTERED_SEARCH_PATH);
+#else
     return LoadLibraryExW(path, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
+#endif
 }
 #endif
 

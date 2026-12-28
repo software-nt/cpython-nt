@@ -41,7 +41,12 @@ legacy_conio_detach(void)
 static BOOL
 unicode_console(void)
 {
+#ifdef _Py_LEGACY_WIN9X
+    extern BOOL legacy_win9x(void);
+    return !legacy_win9x();
+#else
     return TRUE;
+#endif
 }
 
 wint_t

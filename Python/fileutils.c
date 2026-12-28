@@ -2023,9 +2023,16 @@ Py_fopen(PyObject *path, const char *mode)
         return NULL;
     }
 
-    if (set_inheritable(fileno(f), 0, 1, NULL) < 0) {
-        fclose(f);
-        return NULL;
+    // The Windows 9x _wfopen replacement already uses _O_NOINHERIT.
+#ifdef _Py_LEGACY_WIN9X
+    extern BOOL legacy_win9x(void);
+    if (!legacy_win9x())
+#endif
+    {
+        if (set_inheritable(fileno(f), 0, 1, NULL) < 0) {
+            fclose(f);
+            return NULL;
+        }
     }
     return f;
 }
@@ -2824,6 +2831,23 @@ _Py_wgetcwd(wchar_t *buf, size_t buflen)
 {
 #ifdef MS_WINDOWS
     int ibuflen = (int)Py_MIN(buflen, INT_MAX);
+#  ifdef _Py_LEGACY_WIN9X
+    extern BOOL legacy_win9x(void);
+    if (legacy_win9x()) {
+        // The old CRT's _wgetcwd() fails on Windows 9x. The legacy build
+        // maps this Win32 call to its ANSI implementation on that system.
+        DWORD length = GetCurrentDirectoryW(ibuflen, buf);
+        if (length == 0) {
+            errno = winerror_to_errno(GetLastError());
+            return NULL;
+        }
+        if (length >= (DWORD)ibuflen) {
+            errno = ERANGE;
+            return NULL;
+        }
+        return buf;
+    }
+#  endif
     return _wgetcwd(buf, ibuflen);
 #else
     char fname[MAXPATHLEN];
@@ -2865,6 +2889,24 @@ _Py_dup(int fd)
     if (handle == INVALID_HANDLE_VALUE)
         return -1;
 
+#ifdef _Py_LEGACY_WIN9X
+    extern BOOL legacy_win9x(void);
+    extern BOOL legacy_win9x_dup_handle(int, HANDLE, HANDLE *, int *);
+    if (legacy_win9x()) {
+        HANDLE duplicate;
+        int mode;
+        if (!legacy_win9x_dup_handle(fd, handle, &duplicate, &mode)) {
+            PyErr_SetFromWindowsErr(0);
+            return -1;
+        }
+        int copied = _Py_open_osfhandle_noraise(duplicate, mode);
+        if (copied < 0) {
+            PyErr_SetFromErrno(PyExc_OSError);
+            CloseHandle(duplicate);
+        }
+        return copied;
+    }
+#endif
 
     Py_BEGIN_ALLOW_THREADS
     _Py_BEGIN_SUPPRESS_IPH
