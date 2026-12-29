@@ -82,6 +82,9 @@ WIN32 is still required for the locale module.
 
 #define MS_WIN32 /* only support win32 and greater. */
 #define MS_WINDOWS
+#ifdef Py_LEGACY_WINDOWS
+#define _Py_IsWin9x() ((GetVersion() & 0x80000000UL) != 0)
+#endif
 #ifndef PYTHONPATH
 #	define PYTHONPATH ".\\DLLs;.\\lib;.\\lib\\plat-win;.\\lib\\lib-tk"
 #endif

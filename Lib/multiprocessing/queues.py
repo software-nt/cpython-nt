@@ -47,7 +47,7 @@ import _multiprocessing
 from . import Pipe
 from .synchronize import Lock, BoundedSemaphore, Semaphore, Condition
 from .util import debug, info, Finalize, register_after_fork, is_exiting
-from .forking import assert_spawning
+from .forking import assert_spawning, _win9x
 
 #
 # Queue type using a pipe, buffer and thread
@@ -62,7 +62,7 @@ class Queue(object):
         self._reader, self._writer = Pipe(duplex=False)
         self._rlock = Lock()
         self._opid = os.getpid()
-        if sys.platform == 'win32':
+        if sys.platform == 'win32' and not _win9x:
             self._wlock = None
         else:
             self._wlock = Lock()
@@ -238,7 +238,7 @@ class Queue(object):
         nwait = notempty.wait
         bpopleft = buffer.popleft
         sentinel = _sentinel
-        if sys.platform != 'win32':
+        if writelock is not None:
             wacquire = writelock.acquire
             wrelease = writelock.release
         else:
@@ -350,7 +350,7 @@ class SimpleQueue(object):
     def __init__(self):
         self._reader, self._writer = Pipe(duplex=False)
         self._rlock = Lock()
-        if sys.platform == 'win32':
+        if sys.platform == 'win32' and not _win9x:
             self._wlock = None
         else:
             self._wlock = Lock()

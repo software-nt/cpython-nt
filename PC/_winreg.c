@@ -747,6 +747,31 @@ countStrings(char *data, int len)
 
 /* Convert PyObject into Registry data.
    Allocates space as needed. */
+static PyObject *
+encode_registry_unicode(PyObject *value)
+{
+    PyObject *encoded = PyUnicode_AsEncodedString(value, "mbcs", NULL);
+#ifdef Py_LEGACY_WINDOWS
+    if (encoded && _Py_IsWin9x()) {
+        PyObject *decoded = PyUnicode_DecodeMBCS(PyString_AS_STRING(encoded),
+                                                PyString_GET_SIZE(encoded), "strict");
+        if (!decoded) {
+            Py_DECREF(encoded);
+            return NULL;
+        }
+        if (PyUnicode_Compare(value, decoded) != 0) {
+            Py_DECREF(decoded);
+            Py_DECREF(encoded);
+            PyErr_SetString(PyExc_UnicodeError,
+                            "registry value cannot be represented in the Windows ANSI code page");
+            return NULL;
+        }
+        Py_DECREF(decoded);
+    }
+#endif
+    return encoded;
+}
+
 static BOOL
 Py2Reg(PyObject *value, DWORD typ, BYTE **retDataBuf, DWORD *retDataSize)
 {
@@ -778,10 +803,7 @@ Py2Reg(PyObject *value, DWORD typ, BYTE **retDataBuf, DWORD *retDataSize)
                 *retDataSize = 1;
             else {
                 if (PyUnicode_Check(value)) {
-                    value = PyUnicode_AsEncodedString(
-                                  value,
-                                  "mbcs",
-                                  NULL);
+                    value = encode_registry_unicode(value);
                     if (value==NULL)
                         return FALSE;
                     need_decref = 1;
@@ -831,10 +853,7 @@ Py2Reg(PyObject *value, DWORD typ, BYTE **retDataBuf, DWORD *retDataSize)
                         obs[j] = t;
                         Py_INCREF(t);
                     } else if (PyUnicode_Check(t)) {
-                        obs[j] = PyUnicode_AsEncodedString(
-                                        t,
-                                        "mbcs",
-                                        NULL);
+                        obs[j] = encode_registry_unicode(t);
                         if (obs[j]==NULL)
                             goto reg_multi_fail;
                     } else
@@ -1073,6 +1092,63 @@ PyCreateKeyEx(PyObject *self, PyObject *args)
     return PyHKEY_FromHKEY(retKey);
 }
 
+#ifdef Py_LEGACY_WINDOWS
+/* RegDeleteKeyA on Win9x also deletes every subkey. Check for subkeys first
+   to keep DeleteKey nonrecursive, as it is on NT. */
+static long
+win9x_delete_key(HKEY key, const char *name)
+{
+    HKEY child;
+    DWORD subkeys = 0;
+    long rc;
+    if (!*name)
+        return ERROR_INVALID_PARAMETER;
+    rc = RegOpenKeyExA(key, name, 0, KEY_ENUMERATE_SUB_KEYS, &child);
+    if (rc != ERROR_SUCCESS)
+        return rc;
+    rc = RegQueryInfoKeyA(child, NULL, NULL, NULL, &subkeys, NULL,
+                          NULL, NULL, NULL, NULL, NULL, NULL);
+    RegCloseKey(child);
+    if (rc != ERROR_SUCCESS)
+        return rc;
+    return subkeys ? ERROR_ACCESS_DENIED : RegDeleteKeyA(key, name);
+}
+
+static PyObject *
+win9x_expand_environment_strings(const Py_UNICODE *source)
+{
+    PyObject *value, *encoded, *result = NULL;
+    DWORD capacity = 1024;
+    value = PyUnicode_FromUnicode(source, wcslen(source));
+    if (value == NULL)
+        return NULL;
+    encoded = encode_registry_unicode(value);
+    Py_DECREF(value);
+    if (encoded == NULL)
+        return NULL;
+    for (;;) {
+        DWORD length;
+        char *expanded = (char *)PyMem_Malloc(capacity);
+        if (expanded == NULL) {
+            PyErr_NoMemory();
+            break;
+        }
+        length = ExpandEnvironmentStringsA(PyString_AS_STRING(encoded),
+                                           expanded, capacity);
+        if (length == 0)
+            PyErr_SetFromWindowsErrWithFunction(0, "ExpandEnvironmentStrings");
+        else if (length <= capacity)
+            result = PyUnicode_DecodeMBCS(expanded, strlen(expanded), "strict");
+        PyMem_Free(expanded);
+        if (length <= capacity)
+            break;
+        capacity = length;
+    }
+    Py_DECREF(encoded);
+    return result;
+}
+#endif
+
 static PyObject *
 PyDeleteKey(PyObject *self, PyObject *args)
 {
@@ -1084,6 +1160,11 @@ PyDeleteKey(PyObject *self, PyObject *args)
         return NULL;
     if (!PyHKEY_AsHKEY(obKey, &hKey, FALSE))
         return NULL;
+#ifdef Py_LEGACY_WINDOWS
+    if (_Py_IsWin9x())
+        rc = win9x_delete_key(hKey, subKey);
+    else
+#endif
     rc = RegDeleteKey(hKey, subKey );
     if (rc != ERROR_SUCCESS)
         return PyErr_SetFromWindowsErrWithFunction(rc, "RegDeleteKey");
@@ -1102,7 +1183,11 @@ PyDeleteKeyEx(PyObject *self, PyObject *args)
     char *subKey;
     long rc;
     int res = 0;
+#ifdef KEY_WOW64_64KEY
     REGSAM sam = KEY_WOW64_64KEY;
+#else
+    REGSAM sam = 0x0100; /* KEY_WOW64_64KEY on older SDKs */
+#endif
 
     if (!PyArg_ParseTuple(args, "Os|ii:DeleteKeyEx",
                                               &obKey, &subKey, &sam, &res))
@@ -1281,6 +1366,10 @@ PyExpandEnvironmentStrings(PyObject *self, PyObject *args)
 
     if (!PyArg_ParseTuple(args, "u:ExpandEnvironmentStrings", &src))
         return NULL;
+#ifdef Py_LEGACY_WINDOWS
+    if (_Py_IsWin9x())
+        return win9x_expand_environment_strings(src);
+#endif
 
     retValueSize = ExpandEnvironmentStringsW(src, retValue, 0);
     if (retValueSize == 0) {
@@ -1376,7 +1465,7 @@ PyQueryInfoKey(PyObject *self, PyObject *args)
   PyObject *obKey;
   long rc;
   DWORD nSubKeys, nValues;
-  FILETIME ft;
+  FILETIME ft = {0, 0}; /* Win9x does not record key write times. */
   LARGE_INTEGER li;
   PyObject *l;
   PyObject *ret;
@@ -1624,7 +1713,8 @@ PySetValueEx(PyObject *self, PyObject *args)
         return NULL;
     }
     Py_BEGIN_ALLOW_THREADS
-    rc = RegSetValueEx(hKey, valueName, 0, typ, data, len);
+    /* Windows 95 rejects a null pointer even when the length is zero. */
+    rc = RegSetValueEx(hKey, valueName, 0, typ, data ? data : (BYTE *)"", len);
     Py_END_ALLOW_THREADS
     PyMem_DEL(data);
     if (rc != ERROR_SUCCESS)

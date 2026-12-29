@@ -2416,6 +2416,22 @@ The mode and buffersize arguments are as for the built-in open() function.");
 
 #endif /* NO_DUP */
 
+#if defined(MS_WINDOWS) && defined(Py_LEGACY_WINDOWS)
+/* Large stream buffers can fail with WSAENOBUFS on Win9x. Bound the default
+   send and recv calls, leaving datagrams and special flags intact. */
+static int
+legacy_stream_length(PySocketSockObject *s, Py_ssize_t len, int flags)
+{
+    const int chunk_size = 16 * 1024;
+    if (len > chunk_size && s->sock_type == SOCK_STREAM && flags == 0 &&
+        _Py_IsWin9x())
+        return chunk_size;
+    return len > INT_MAX ? INT_MAX : (int)len;
+}
+#else
+#define legacy_stream_length(s, len, flags) ((int)(len))
+#endif
+
 /*
  * This is the guts of the recv() and recv_into() methods, which reads into a
  * char buffer.  If you have any inc/dec ref to do to the objects that contain
@@ -2444,7 +2460,8 @@ sock_recv_guts(PySocketSockObject *s, char* cbuf, int len, int flags)
     Py_BEGIN_ALLOW_THREADS
     timeout = internal_select_ex(s, 0, interval);
     if (!timeout)
-        outlen = recv(s->sock_fd, cbuf, len, flags);
+        outlen = recv(s->sock_fd, cbuf,
+                      legacy_stream_length(s, len, flags), flags);
     Py_END_ALLOW_THREADS
 
     if (timeout == 1) {
@@ -2825,7 +2842,7 @@ sock_send(PySocketSockObject *s, PyObject *args)
         if (len > INT_MAX) {
             len = INT_MAX;
         }
-        n = send(s->sock_fd, buf, (int)len, flags);
+        n = send(s->sock_fd, buf, legacy_stream_length(s, len, flags), flags);
 #else
         n = send(s->sock_fd, buf, len, flags);
 #endif
@@ -2884,7 +2901,7 @@ sock_sendall(PySocketSockObject *s, PyObject *args)
             if (len > INT_MAX) {
                 len = INT_MAX;
             }
-            n = send(s->sock_fd, buf, (int)len, flags);
+            n = send(s->sock_fd, buf, legacy_stream_length(s, len, flags), flags);
 #else
             n = send(s->sock_fd, buf, len, flags);
 #endif

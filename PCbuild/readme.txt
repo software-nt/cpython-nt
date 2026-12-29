@@ -11,6 +11,14 @@ Quick Start Guide
 4.  (Optional, but recommended) Run the test suite with "rt.bat -q".
 
 
+Building for legacy Windows using MinGW-w64
+------------------------------------------
+
+An opt-in cross-build produces one 32-bit package for Windows 95 OSR 2.1,
+Windows 98 SE, Windows NT 4 SP6, Windows 2000 SP4, and newer systems. The
+Visual Studio builds described below do not use it. See legacy-nt/README.md
+for the build instructions, platform limitations, and test coverage.
+
 Building Python using MSVC 9.0 via MSBuild
 ------------------------------------------
 

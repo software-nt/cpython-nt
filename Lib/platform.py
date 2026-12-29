@@ -669,6 +669,15 @@ def win32_ver(release='', version='', csd='', ptype=''):
         from _winreg import OpenKeyEx, QueryValueEx, CloseKey, HKEY_LOCAL_MACHINE
 
     winver = getwindowsversion()
+    if winver[3] == 1:
+        # Windows 9x reports its actual version. Asking COMMAND.COM would
+        # start a DOS session, which hangs if the current directory exceeds
+        # the DOS path limit.
+        release = {(4, 0): '95', (4, 10): '98', (4, 90): 'Me'}.get(
+            winver[:2], release)
+        version = '{0}.{1}.{2}'.format(*winver[:3])
+        return release, version, winver[4].strip() or csd, ptype
+
     # The core uses RtlGetVersion when available; no optional ctypes is needed.
     maj, min, build = winver[:3]
     version = '{0}.{1}.{2}'.format(maj, min, build)

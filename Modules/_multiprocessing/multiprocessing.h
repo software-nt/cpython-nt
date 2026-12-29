@@ -170,6 +170,9 @@ extern HANDLE sigint_event;
 typedef struct {
     PyObject_HEAD
     HANDLE handle;
+#ifdef Py_LEGACY_WINDOWS
+    HANDLE write_handle;
+#endif
     int flags;
     PyObject *weakreflist;
     char buffer[CONNECTION_BUFFER_SIZE];

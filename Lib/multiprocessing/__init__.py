@@ -114,7 +114,8 @@ def cpu_count():
         try:
             num = int(os.environ['NUMBER_OF_PROCESSORS'])
         except (ValueError, KeyError):
-            num = 0
+            # Windows 95 and 98 use one processor and do not set the variable.
+            num = 1 if sys.getwindowsversion()[3] == 1 else 0
     elif 'bsd' in sys.platform or sys.platform == 'darwin':
         comm = '/sbin/sysctl -n hw.ncpu'
         if sys.platform == 'darwin':

@@ -611,15 +611,24 @@ class Popen(object):
                 startupinfo.dwFlags |= _subprocess.STARTF_USESHOWWINDOW
                 startupinfo.wShowWindow = _subprocess.SW_HIDE
                 comspec = os.environ.get("COMSPEC", "cmd.exe")
-                args = '{} /c "{}"'.format (comspec, args)
+                command_com = os.path.basename(comspec).lower() == "command.com"
+                raw_shell = command_com and sys.getwindowsversion()[3] == 1
+                if raw_shell:
+                    # COMMAND.COM consumes its /C tail verbatim.
+                    args = '"{}" /c {}'.format(comspec, args)
+                else:
+                    args = '{} /c "{}"'.format(comspec, args)
                 if (_subprocess.GetVersion() >= 0x80000000 or
-                        os.path.basename(comspec).lower() == "command.com"):
+                        command_com):
                     # Win9x, or using command.com on NT. We need to
                     # use the w9xpopen intermediate program. For more
                     # information, see KB Q150956
                     # (http://web.archive.org/web/20011105084002/http://support.microsoft.com/support/kb/articles/Q150/9/56.asp)
                     w9xpopen = self._find_w9xpopen()
-                    args = '"%s" %s' % (w9xpopen, args)
+                    if raw_shell:
+                        args = '"%s" --raw %s' % (w9xpopen, args)
+                    else:
+                        args = '"%s" %s' % (w9xpopen, args)
                     # Not passing CREATE_NEW_CONSOLE has been known to
                     # cause random failures on win9x.  Specifically a
                     # dialog: "Your program accessed mem currently in
@@ -723,6 +732,10 @@ class Popen(object):
                     except IOError as e:
                         if e.errno == errno.EPIPE:
                             # communicate() should ignore broken pipe error
+                            pass
+                        elif e.errno == 0 and sys.getwindowsversion()[3] == 1:
+                            # The Windows 9x CRT can leave errno unset
+                            # when the child closes the stdin pipe.
                             pass
                         elif e.errno == errno.EINVAL:
                             # bpo-19612, bpo-30418: On Windows, stdin.write()

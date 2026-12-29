@@ -256,8 +256,17 @@ fileio_init(PyObject *oself, PyObject *args, PyObject *kwds)
             PyErr_SetString(PyExc_TypeError, "embedded NUL character");
             return -1;
         }
+#ifdef Py_LEGACY_WINDOWS
+        if (_Py_IsWin9x()) {
+            stringobj = _Py_EncodeWin9xPath(nameobj);
+            if (stringobj == NULL)
+                return -1;
+            name = PyBytes_AS_STRING(stringobj);
+            widename = NULL;
+        }
+#endif
     }
-    if (widename == NULL)
+    if (widename == NULL && stringobj == NULL)
 #endif
     if (fd < 0)
     {

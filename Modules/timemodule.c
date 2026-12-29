@@ -1267,6 +1267,7 @@ static double
 floattime(void)
 {
 #ifdef MS_WINDOWS
+    SYSTEMTIME now;
     FILETIME filetime;
     typedef void (WINAPI *get_time_fn)(FILETIME *);
     static get_time_fn get_time;
@@ -1277,16 +1278,24 @@ floattime(void)
         get_time = (get_time_fn)GetProcAddress(kernel,
                                               "GetSystemTimePreciseAsFileTime");
         if (!get_time)
-            get_time = GetSystemTimeAsFileTime;
+            get_time = (get_time_fn)GetProcAddress(kernel, "GetSystemTimeAsFileTime");
         checked = 1;
     }
-    get_time(&filetime);
+    if (get_time)
+        get_time(&filetime);
+    else {
+        /* Windows 95 does not export GetSystemTimeAsFileTime. */
+        GetSystemTime(&now);
+        if (!SystemTimeToFileTime(&now, &filetime))
+            goto crt_time;
+    }
     {
         PY_LONG_LONG ticks = ((PY_LONG_LONG)filetime.dwHighDateTime << 32)
                              | filetime.dwLowDateTime;
         return (double)(ticks - win32_epoch * win32_ticks_per_second)
                / win32_ticks_per_second;
     }
+crt_time:
 #endif
     /* There are three ways to get the time:
       (1) gettimeofday() -- resolution in microseconds

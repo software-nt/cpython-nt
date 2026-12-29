@@ -215,6 +215,53 @@ win32_WaitNamedPipe(PyObject *self, PyObject *args)
     Py_RETURN_NONE;
 }
 
+#ifdef Py_LEGACY_WINDOWS
+static PyObject *
+win32_DuplicateSocket(PyObject *self, PyObject *args)
+{
+    SOCKET sock;
+    DWORD pid;
+    WSAPROTOCOL_INFOA info;
+
+    if (!PyArg_ParseTuple(args, F_HANDLE F_DWORD ":DuplicateSocket", &sock, &pid))
+        return NULL;
+    memset(&info, 0, sizeof(info));
+    if (WSADuplicateSocketA(sock, pid, &info) == SOCKET_ERROR)
+        return PyErr_SetFromWindowsErr(WSAGetLastError());
+    return PyString_FromStringAndSize((const char *)&info, sizeof(info));
+}
+
+static PyObject *
+win32_SocketConnection(PyObject *self, PyObject *args)
+{
+    const char *data;
+    Py_ssize_t size;
+    int readable, writable;
+    WSAPROTOCOL_INFOA info;
+    SOCKET sock;
+    PyObject *connection;
+
+    if (!PyArg_ParseTuple(args, "s#ii:SocketConnection", &data, &size,
+                          &readable, &writable))
+        return NULL;
+    if (size != sizeof(info)) {
+        PyErr_SetString(PyExc_ValueError, "invalid Winsock protocol information");
+        return NULL;
+    }
+    memcpy(&info, data, sizeof(info));
+    /* socket() creates overlapped sockets. Match the source descriptor. */
+    sock = WSASocketA(FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO,
+                      &info, 0, WSA_FLAG_OVERLAPPED);
+    if (sock == INVALID_SOCKET)
+        return PyErr_SetFromWindowsErr(WSAGetLastError());
+    connection = PyObject_CallFunction((PyObject *)&ConnectionType, F_HANDLE "ii",
+                                       sock, readable, writable);
+    if (!connection)
+        closesocket(sock);
+    return connection;
+}
+#endif
+
 static PyMethodDef win32_methods[] = {
     WIN32_FUNCTION(CloseHandle),
     WIN32_FUNCTION(GetLastError),
@@ -225,6 +272,10 @@ static PyMethodDef win32_methods[] = {
     WIN32_FUNCTION(CreateNamedPipe),
     WIN32_FUNCTION(SetNamedPipeHandleState),
     WIN32_FUNCTION(WaitNamedPipe),
+#ifdef Py_LEGACY_WINDOWS
+    WIN32_FUNCTION(DuplicateSocket),
+    WIN32_FUNCTION(SocketConnection),
+#endif
     {NULL}
 };
 

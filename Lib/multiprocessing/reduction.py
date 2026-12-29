@@ -42,7 +42,7 @@ import threading
 
 import _multiprocessing
 from multiprocessing import current_process
-from multiprocessing.forking import Popen, duplicate, close, ForkingPickler
+from multiprocessing.forking import Popen, duplicate, close, ForkingPickler, _win9x
 from multiprocessing.util import register_after_fork, debug, sub_debug
 from multiprocessing.connection import Client, Listener
 
@@ -61,6 +61,7 @@ if not(sys.platform == 'win32' or hasattr(_multiprocessing, 'recvfd')):
 if sys.platform == 'win32':
     import _subprocess
     from _multiprocessing import win32
+    from multiprocessing.forking import reduce_connection as reduce_connection_for_child
 
     def send_handle(conn, handle, destination_pid):
         process_handle = win32.OpenProcess(
@@ -87,12 +88,16 @@ else:
 #
 
 _cache = set()
+_socket_cache = {}
 
 def _reset(obj):
     global _lock, _listener, _cache
     for h in _cache:
         close(h)
     _cache.clear()
+    for connection in _socket_cache.itervalues():
+        connection.close()
+    _socket_cache.clear()
     _lock = threading.Lock()
     _listener = None
 
@@ -122,11 +127,25 @@ def _serve():
     while 1:
         try:
             conn = _listener.accept()
-            handle_wanted, destination_pid = conn.recv()
-            _cache.remove(handle_wanted)
-            send_handle(conn, handle_wanted, destination_pid)
-            close(handle_wanted)
-            conn.close()
+            try:
+                request = conn.recv()
+                if _win9x and len(request) == 3 and request[2] == 'socket':
+                    handle_wanted, destination_pid, _ = request
+                    sock = _socket_cache.pop(handle_wanted)
+                    try:
+                        conn.send_bytes(win32.DuplicateSocket(sock.fileno(),
+                                                              destination_pid))
+                    finally:
+                        sock.close()
+                else:
+                    handle_wanted, destination_pid = request
+                    _cache.remove(handle_wanted)
+                    try:
+                        send_handle(conn, handle_wanted, destination_pid)
+                    finally:
+                        close(handle_wanted)
+            finally:
+                conn.close()
         except:
             if not is_exiting():
                 import traceback
@@ -163,8 +182,25 @@ def rebuild_handle(pickled_data):
 #
 
 def reduce_connection(conn):
+    if _win9x:
+        if Popen.thread_is_spawning():
+            return reduce_connection_for_child(conn)
+        address = _get_listener().address
+        info = win32.DuplicateSocket(conn.fileno(), os.getpid())
+        copy = win32.SocketConnection(info, conn.readable, conn.writable)
+        handle = copy.fileno()
+        _socket_cache[handle] = copy
+        return rebuild_socket_connection, (address, handle, conn.readable, conn.writable)
     rh = reduce_handle(conn.fileno())
     return rebuild_connection, (rh, conn.readable, conn.writable)
+
+def rebuild_socket_connection(address, handle, readable, writable):
+    conn = Client(address, authkey=current_process().authkey)
+    try:
+        conn.send((handle, os.getpid(), 'socket'))
+        return win32.SocketConnection(conn.recv_bytes(), readable, writable)
+    finally:
+        conn.close()
 
 def rebuild_connection(reduced_handle, readable, writable):
     handle = rebuild_handle(reduced_handle)
@@ -173,6 +209,10 @@ def rebuild_connection(reduced_handle, readable, writable):
         )
 
 ForkingPickler.register(_multiprocessing.Connection, reduce_connection)
+if _win9x:
+    # Connection.send() and Queue use the ordinary pickle registry.
+    import copy_reg
+    copy_reg.pickle(_multiprocessing.Connection, reduce_connection)
 
 #
 # Register `socket.socket` with `ForkingPickler`
@@ -203,8 +243,39 @@ ForkingPickler.register(socket.socket, reduce_socket)
 if sys.platform == 'win32':
 
     def reduce_pipe_connection(conn):
+        if _win9x and conn._write_handle is not None:
+            if Popen.thread_is_spawning():
+                return reduce_connection_for_child(conn)
+            handle = conn.fileno()
+            _get_listener()
+            rh = reduce_handle(handle)
+            try:
+                rw = None
+                if conn._write_handle != handle:
+                    rw = reduce_handle(conn._write_handle)
+            except:
+                _cache.remove(rh[1])
+                close(rh[1])
+                raise
+            return rebuild_anonymous_pipe_connection, (rh, conn.readable,
+                                                       conn.writable, rw)
         rh = reduce_handle(conn.fileno())
         return rebuild_pipe_connection, (rh, conn.readable, conn.writable)
+
+    def rebuild_anonymous_pipe_connection(reduced_handle, readable, writable,
+                                          reduced_writer):
+        handle = rebuild_handle(reduced_handle)
+        writer = handle
+        try:
+            if reduced_writer is not None:
+                writer = rebuild_handle(reduced_writer)
+            return _multiprocessing.PipeConnection(handle, readable, writable,
+                                                  writer)
+        except:
+            if writer != handle:
+                close(writer)
+            close(handle)
+            raise
 
     def rebuild_pipe_connection(reduced_handle, readable, writable):
         handle = rebuild_handle(reduced_handle)
@@ -213,3 +284,5 @@ if sys.platform == 'win32':
             )
 
     ForkingPickler.register(_multiprocessing.PipeConnection, reduce_pipe_connection)
+    if _win9x:
+        copy_reg.pickle(_multiprocessing.PipeConnection, reduce_pipe_connection)

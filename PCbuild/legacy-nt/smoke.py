@@ -1,4 +1,4 @@
-"""Smoke-test a copied Python 2 runtime on Windows NT."""
+"""Smoke-test the core Python 2 runtime on NT and Windows 95/98."""
 from __future__ import print_function
 
 import os
@@ -64,9 +64,13 @@ def main():
             process.join()
         parent.close()
 
-    directory = tempfile.mkdtemp().decode('mbcs')
+    win9x = sys.getwindowsversion()[3] == 1
+    directory = tempfile.mkdtemp()
+    if not win9x:
+        directory = directory.decode('mbcs')
     try:
-        filename = os.path.join(directory, u'\u96ea\u2603.txt')
+        name = 'smoke.txt' if win9x else u'\u96ea\u2603.txt'
+        filename = os.path.join(directory, name)
         with open(filename, 'wb') as stream:
             stream.write(data)
         with open(filename, 'rb') as stream:
@@ -84,7 +88,7 @@ def main():
     assert 0.05 < time.clock() - start < 5.0
     assert subprocess.check_output([sys.executable, '-E', '-B', '-c',
                                     "print('child process')"]).strip() == b'child process'
-    print('Python 2 NT core, files, threads, sockets and IPC smoke passed')
+    print('Python 2 core, files, threads, sockets and IPC smoke passed')
 
 
 if __name__ == '__main__':

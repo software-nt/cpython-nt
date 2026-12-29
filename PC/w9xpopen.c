@@ -18,11 +18,31 @@
 #include <windows.h>
 #include <stdio.h>
 #include <stdlib.h>  /* for malloc and its friends */
+#include <string.h>
 
 const char *usage =
 "This program is used by Python's os.popen function\n"
 "to work around a limitation in Windows 95/98.  It is\n"
 "not designed to be used as a stand-alone program.";
+
+static char *raw_command(void)
+{
+    const char *tail = GetCommandLineA();
+    if (*tail == '"') {
+        tail = strchr(tail + 1, '"');
+        if (tail == NULL)
+            return NULL;
+        ++tail;
+    }
+    else
+        tail += strcspn(tail, " \t");
+    tail += strspn(tail, " \t");
+    if (strncmp(tail, "--raw", strlen("--raw")) != 0)
+        return NULL;
+    tail += strlen("--raw");
+    tail += strspn(tail, " \t");
+    return _strdup(tail);
+}
 
 int main(int argc, char *argv[])
 {
@@ -50,6 +70,12 @@ int main(int argc, char *argv[])
             fprintf(stdout, "Internal popen error - no args specified\n%s\n", usage);
         }
         return 1;
+    }
+    if (argc > 2 && strcmp(argv[1], "--raw") == 0) {
+        cmdline = raw_command();
+        if (cmdline == NULL)
+            return -1;
+        goto start_child;
     }
     /* Build up the command-line from the args.
        Args with a space are quoted, existing quotes are escaped.
@@ -81,6 +107,7 @@ int main(int argc, char *argv[])
     }
     *cmdlinefill = '\0';
 
+start_child:
     /* Make child process use this app's standard files. */
     ZeroMemory(&si, sizeof si);
     si.cb = sizeof si;

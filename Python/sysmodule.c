@@ -609,8 +609,20 @@ sys_getwindowsversion(PyObject *self)
     OSVERSIONINFOEX ver;
 #endif
     ver.dwOSVersionInfoSize = sizeof(ver);
+#ifdef Py_LEGACY_WINDOWS
+    if (!GetVersionEx((OSVERSIONINFO*) &ver)) {
+        /* Windows 95 accepts the original structure size. */
+        memset(&ver, 0, sizeof(ver));
+        ver.dwOSVersionInfoSize = sizeof(OSVERSIONINFO);
+        if (!GetVersionEx((OSVERSIONINFO*) &ver))
+            return PyErr_SetFromWindowsErr(0);
+    }
+    if (ver.dwPlatformId == VER_PLATFORM_WIN32_WINDOWS)
+        ver.dwBuildNumber = LOWORD(ver.dwBuildNumber);
+#else
     if (!GetVersionEx((OSVERSIONINFO*) &ver))
         return PyErr_SetFromWindowsErr(0);
+#endif
     if (ver.dwPlatformId == VER_PLATFORM_WIN32_NT) {
         typedef LONG (WINAPI *get_version_fn)(OSVERSIONINFOW *);
         HMODULE ntdll = GetModuleHandleA("ntdll.dll");

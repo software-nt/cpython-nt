@@ -15,6 +15,25 @@ typedef struct NRMUTEX {
     HANDLE hevent ;
 } NRMUTEX, *PNRMUTEX ;
 
+#if defined(Py_LEGACY_WINDOWS) && defined(_MSC_VER) && _MSC_VER < 1400 && defined(_M_IX86)
+/* VC6 imports InterlockedCompareExchange, which Windows 95 lacks. */
+static LONG
+win32_compare_exchange(LONG *target, LONG value, LONG comparand)
+{
+    LONG previous;
+    __asm {
+        mov ecx, target
+        mov edx, value
+        mov eax, comparand
+        lock cmpxchg dword ptr [ecx], edx
+        mov previous, eax
+    }
+    return previous;
+}
+#else
+#define win32_compare_exchange InterlockedCompareExchange
+#endif
+
 
 BOOL
 InitializeNonRecursiveMutex(PNRMUTEX mutex)
@@ -42,7 +61,7 @@ EnterNonRecursiveMutex(PNRMUTEX mutex, BOOL wait)
     /* InterlockedIncrement(&mutex->owned) == 0 means that no thread currently owns the mutex */
     if (!wait)
     {
-        if (InterlockedCompareExchange(&mutex->owned, 0, -1) != -1)
+        if (win32_compare_exchange(&mutex->owned, 0, -1) != -1)
             return WAIT_TIMEOUT ;
         ret = WAIT_OBJECT_0 ;
     }
