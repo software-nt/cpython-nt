@@ -126,7 +126,7 @@ corresponding Unix manual entries for more information on calls.");
 #define HAVE_SYSTEM     1
 #define HAVE_WAIT       1
 #else
-#ifdef _MSC_VER         /* Microsoft compiler */
+#if defined(_MSC_VER) || defined(__MINGW32__)
 #define HAVE_GETCWD     1
 #define HAVE_SPAWNV     1
 #define HAVE_EXECV      1
@@ -167,7 +167,7 @@ corresponding Unix manual entries for more information on calls.");
 #endif  /* ! __WATCOMC__ || __QNX__ */
 #endif /* ! __IBMC__ */
 
-#ifndef _MSC_VER
+#if !defined(_MSC_VER) && !defined(__MINGW32__)
 
 #if defined(__sgi)&&_COMPILER_VERSION>=700
 /* declare ctermid_r if compiling with MIPSPro 7.x in ANSI C mode
@@ -264,7 +264,7 @@ extern int lstat(const char *, struct stat *);
 #endif
 #endif
 
-#ifdef _MSC_VER
+#if defined(_MSC_VER) || defined(__MINGW32__)
 #ifdef HAVE_DIRECT_H
 #include <direct.h>
 #endif
@@ -661,7 +661,7 @@ _PyVerify_fd_dup2(int fd1, int fd2)
 */
 #include <crt_externs.h>
 static char **environ;
-#elif !defined(_MSC_VER) && ( !defined(__WATCOMC__) || defined(__QNX__) )
+#elif !defined(_MSC_VER) && !defined(__MINGW32__) && ( !defined(__WATCOMC__) || defined(__QNX__) )
 extern char **environ;
 #endif /* !_MSC_VER */
 
@@ -1049,15 +1049,18 @@ win32_wchdir(LPCWSTR path)
 #       define STAT win32_stat
 #       define FSTAT win32_fstat
 #       define STRUCT_STAT struct win32_stat
+typedef PY_LONG_LONG stat_time_t;
 #else
 #       define STAT stat
 #       define FSTAT fstat
 #       define STRUCT_STAT struct stat
+typedef time_t stat_time_t;
 #endif
 
 #ifdef MS_WINDOWS
 /* The CRT of Windows has a number of flaws wrt. its stat() implementation:
    - time stamps are restricted to second resolution
+   - time stamps must fit in time_t
    - file modification times suffer from forth-and-back conversions between
      UTC and local time
    Therefore, we implement our own stat, based on the Win32 API directly.
@@ -1073,36 +1076,69 @@ struct win32_stat{
     int st_gid;
     int st_rdev;
     __int64 st_size;
-    time_t st_atime;
+    stat_time_t st_atime;
     int st_atime_nsec;
-    time_t st_mtime;
+    stat_time_t st_mtime;
     int st_mtime_nsec;
-    time_t st_ctime;
+    stat_time_t st_ctime;
     int st_ctime_nsec;
 };
 
-static __int64 secs_between_epochs = 11644473600; /* Seconds between 1.1.1601 and 1.1.1970 */
+/* FILETIME counts 100 ns intervals since 1601-01-01 UTC. */
+static const long filetime_ticks_per_second = 10000000;
+static const stat_time_t secs_between_epochs = 11644473600;
 
 static void
-FILE_TIME_to_time_t_nsec(FILETIME *in_ptr, time_t *time_out, int* nsec_out)
+filetime_to_stat_time(const FILETIME *in, stat_time_t *sec, int *nsec)
 {
-    /* XXX endianness. Shouldn't matter, as all Windows implementations are little-endian */
-    /* Cannot simply cast and dereference in_ptr,
-       since it might not be aligned properly */
-    __int64 in;
-    memcpy(&in, in_ptr, sizeof(in));
-    *nsec_out = (int)(in % 10000000) * 100; /* FILETIME is in units of 100 nsec. */
-    *time_out = Py_SAFE_DOWNCAST((in / 10000000) - secs_between_epochs, __int64, time_t);
+    unsigned PY_LONG_LONG ticks = ((unsigned PY_LONG_LONG)in->dwHighDateTime << 32)
+                                | in->dwLowDateTime;
+    *sec = (stat_time_t)(ticks / filetime_ticks_per_second) - secs_between_epochs;
+    *nsec = (int)(ticks % filetime_ticks_per_second) * 100;
 }
 
-static void
-time_t_to_FILE_TIME(time_t time_in, int nsec_in, FILETIME *out_ptr)
+static int
+filetime_from_object(PyObject *obj, FILETIME *out)
 {
-    /* XXX endianness */
-    __int64 out;
-    out = time_in + secs_between_epochs;
-    out = out * 10000000 + nsec_in / 100;
-    memcpy(out_ptr, &out, sizeof(out));
+    /* FileTimeToSystemTime requires the high bit to be clear. */
+    const stat_time_t min_sec = -secs_between_epochs;
+    const stat_time_t max_sec = PY_LLONG_MAX / filetime_ticks_per_second
+                              - secs_between_epochs;
+    stat_time_t sec, ticks;
+    long fraction = 0;
+
+    if (PyFloat_Check(obj)) {
+        double value = PyFloat_AS_DOUBLE(obj);
+        double whole;
+        if (Py_IS_NAN(value)) {
+            PyErr_SetString(PyExc_ValueError, "cannot convert float NaN to integer");
+            return -1;
+        }
+        if (value < min_sec || value >= max_sec + 1.0)
+            goto overflow;
+        whole = floor(value);
+        sec = (stat_time_t)whole;
+        fraction = (long)((value - whole) * filetime_ticks_per_second);
+    }
+    else {
+        sec = PyLong_AsLongLong(obj);
+        if (sec == -1 && PyErr_Occurred())
+            return -1;
+        if (sec < min_sec || sec > max_sec)
+            goto overflow;
+    }
+
+    ticks = (sec + secs_between_epochs) * filetime_ticks_per_second;
+    if (ticks > PY_LLONG_MAX - fraction)
+        goto overflow;
+    ticks += fraction;
+    out->dwLowDateTime = (DWORD)ticks;
+    out->dwHighDateTime = (DWORD)(ticks >> 32);
+    return 0;
+
+overflow:
+    PyErr_SetString(PyExc_OverflowError, "timestamp out of range for FILETIME");
+    return -1;
 }
 
 /* Below, we *know* that ugo+r is 0444 */
@@ -1130,9 +1166,9 @@ attribute_data_to_stat(WIN32_FILE_ATTRIBUTE_DATA *info, struct win32_stat *resul
     memset(result, 0, sizeof(*result));
     result->st_mode = attributes_to_mode(info->dwFileAttributes);
     result->st_size = (((__int64)info->nFileSizeHigh)<<32) + info->nFileSizeLow;
-    FILE_TIME_to_time_t_nsec(&info->ftCreationTime, &result->st_ctime, &result->st_ctime_nsec);
-    FILE_TIME_to_time_t_nsec(&info->ftLastWriteTime, &result->st_mtime, &result->st_mtime_nsec);
-    FILE_TIME_to_time_t_nsec(&info->ftLastAccessTime, &result->st_atime, &result->st_atime_nsec);
+    filetime_to_stat_time(&info->ftCreationTime, &result->st_ctime, &result->st_ctime_nsec);
+    filetime_to_stat_time(&info->ftLastWriteTime, &result->st_mtime, &result->st_mtime_nsec);
+    filetime_to_stat_time(&info->ftLastAccessTime, &result->st_atime, &result->st_atime_nsec);
 
     return 0;
 }
@@ -1292,9 +1328,9 @@ win32_fstat(int file_number, struct win32_stat *result)
     /* similar to stat() */
     result->st_mode = attributes_to_mode(info.dwFileAttributes);
     result->st_size = (((__int64)info.nFileSizeHigh)<<32) + info.nFileSizeLow;
-    FILE_TIME_to_time_t_nsec(&info.ftCreationTime, &result->st_ctime, &result->st_ctime_nsec);
-    FILE_TIME_to_time_t_nsec(&info.ftLastWriteTime, &result->st_mtime, &result->st_mtime_nsec);
-    FILE_TIME_to_time_t_nsec(&info.ftLastAccessTime, &result->st_atime, &result->st_atime_nsec);
+    filetime_to_stat_time(&info.ftCreationTime, &result->st_ctime, &result->st_ctime_nsec);
+    filetime_to_stat_time(&info.ftLastWriteTime, &result->st_mtime, &result->st_mtime_nsec);
+    filetime_to_stat_time(&info.ftLastAccessTime, &result->st_atime, &result->st_atime_nsec);
     /* specific to fstat() */
     result->st_nlink = info.nNumberOfLinks;
     result->st_ino = (((__int64)info.nFileIndexHigh)<<32) + info.nFileIndexLow;
@@ -1476,11 +1512,16 @@ stat_float_times(PyObject* self, PyObject *args)
 }
 
 static void
-fill_time(PyObject *v, int index, time_t sec, unsigned long nsec)
+fill_time(PyObject *v, int index, stat_time_t sec, unsigned long nsec)
 {
     PyObject *fval,*ival;
 #if SIZEOF_TIME_T > SIZEOF_LONG
     ival = PyLong_FromLongLong((PY_LONG_LONG)sec);
+#elif defined(MS_WINDOWS)
+    if (sec < LONG_MIN || sec > LONG_MAX)
+        ival = PyLong_FromLongLong(sec);
+    else
+        ival = PyInt_FromLong((long)sec);
 #else
     ival = PyInt_FromLong((long)sec);
 #endif
@@ -2941,6 +2982,7 @@ posix_uname(PyObject *self, PyObject *noargs)
 }
 #endif /* HAVE_UNAME */
 
+#ifndef MS_WINDOWS
 static int
 extract_time(PyObject *t, time_t* sec, long* usec)
 {
@@ -2977,6 +3019,7 @@ extract_time(PyObject *t, time_t* sec, long* usec)
     *usec = 0;
     return 0;
 }
+#endif
 
 PyDoc_STRVAR(posix_utime__doc__,
 "utime(path, (atime, mtime))\n\
@@ -2991,9 +3034,7 @@ posix_utime(PyObject *self, PyObject *args)
     PyObject *arg;
     wchar_t *wpath = NULL;
     char *apath = NULL;
-    HANDLE hFile;
-    time_t atimesec, mtimesec;
-    long ausec, musec;
+    HANDLE hFile = INVALID_HANDLE_VALUE;
     FILETIME atime, mtime;
     PyObject *result = NULL;
 
@@ -3024,7 +3065,6 @@ posix_utime(PyObject *self, PyObject *args)
             PyMem_Free(apath);
             return NULL;
         }
-        PyMem_Free(apath);
     }
 
     if (arg == Py_None) {
@@ -3042,14 +3082,9 @@ posix_utime(PyObject *self, PyObject *args)
         goto done;
     }
     else {
-        if (extract_time(PyTuple_GET_ITEM(arg, 0),
-                         &atimesec, &ausec) == -1)
+        if (filetime_from_object(PyTuple_GET_ITEM(arg, 0), &atime) == -1 ||
+            filetime_from_object(PyTuple_GET_ITEM(arg, 1), &mtime) == -1)
             goto done;
-        time_t_to_FILE_TIME(atimesec, 1000*ausec, &atime);
-        if (extract_time(PyTuple_GET_ITEM(arg, 1),
-                         &mtimesec, &musec) == -1)
-            goto done;
-        time_t_to_FILE_TIME(mtimesec, 1000*musec, &mtime);
     }
     if (!SetFileTime(hFile, NULL, &atime, &mtime)) {
         /* Avoid putting the file name into the error here,
@@ -3062,7 +3097,9 @@ posix_utime(PyObject *self, PyObject *args)
     Py_INCREF(Py_None);
     result = Py_None;
 done:
-    CloseHandle(hFile);
+    if (hFile != INVALID_HANDLE_VALUE)
+        CloseHandle(hFile);
+    PyMem_Free(apath);
     return result;
 #else /* MS_WINDOWS */
 
@@ -3463,7 +3500,11 @@ posix_spawnv(PyObject *self, PyObject *args)
         mode = _P_OVERLAY;
 
     Py_BEGIN_ALLOW_THREADS
+#ifdef __MINGW32__
+    spawnval = _spawnv(mode, path, (const char *const *)argvlist);
+#else
     spawnval = _spawnv(mode, path, argvlist);
+#endif
     Py_END_ALLOW_THREADS
 #endif
 
@@ -3614,7 +3655,12 @@ posix_spawnve(PyObject *self, PyObject *args)
         mode = _P_OVERLAY;
 
     Py_BEGIN_ALLOW_THREADS
+#ifdef __MINGW32__
+    spawnval = _spawnve(mode, path, (const char *const *)argvlist,
+                        (const char *const *)envlist);
+#else
     spawnval = _spawnve(mode, path, argvlist, envlist);
+#endif
     Py_END_ALLOW_THREADS
 #endif
 
@@ -4482,7 +4528,7 @@ posix__isdir(PyObject *self, PyObject *args)
 
     if (PyArg_ParseTuple(args, "u|:_isdir", &wpath)) {
         attributes = GetFileAttributesW(wpath);
-        if (attributes == INVALID_FILE_ATTRIBUTES)
+        if (attributes == (DWORD)-1)
             Py_RETURN_FALSE;
         goto check;
     }
@@ -4496,7 +4542,7 @@ posix__isdir(PyObject *self, PyObject *args)
 
     attributes = GetFileAttributesA(path);
     PyMem_Free(path);
-    if (attributes == INVALID_FILE_ATTRIBUTES)
+    if (attributes == (DWORD)-1)
         Py_RETURN_FALSE;
 
 check:
@@ -7239,6 +7285,9 @@ posix_putenv(PyObject *self, PyObject *args)
     /* XXX This can leak memory -- not easy to fix :-( */
     len = strlen(s1) + strlen(s2) + 2;
 #ifdef MS_WINDOWS
+#ifndef _MAX_ENV
+#define _MAX_ENV 32767
+#endif
     if (_MAX_ENV < (len - 1)) {
         PyErr_Format(PyExc_ValueError,
                      "the environment variable is longer than %u bytes",
@@ -9490,7 +9539,7 @@ all_ins(PyObject *d)
 }
 
 
-#if (defined(_MSC_VER) || defined(__WATCOMC__) || defined(__BORLANDC__)) && !defined(__QNX__)
+#if (defined(_MSC_VER) || defined(__MINGW32__) || defined(__WATCOMC__) || defined(__BORLANDC__)) && !defined(__QNX__)
 #define INITFUNC initnt
 #define MODNAME "nt"
 

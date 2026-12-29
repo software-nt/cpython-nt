@@ -328,3 +328,10 @@ project, with some projects overriding certain specific values. The GUI
 doesn't always reflect the correct settings and may confuse the user
 with false information, especially for settings that automatically adapt
 for diffirent configurations.
+
+Cross-building for Windows NT 4, NT 5, and NT 6
+---------------------------------------------
+
+The opt-in MinGW-w64/MSVCRT build is described in legacy-nt/README.md.
+It targets x86_32 and selects supported runtime capabilities on the host
+Windows version. The regular Visual Studio toolset default remains v90.

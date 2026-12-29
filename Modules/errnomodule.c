@@ -14,6 +14,36 @@
 #include <windows.h>
 #endif
 
+#if defined(__MINGW32__) && defined(Py_LEGACY_WINDOWS)
+/* The MSVCRT build exposes the original Winsock aliases through errno.
+   MinGW also defines the newer POSIX values, which Winsock never returns. */
+#undef EADDRINUSE
+#undef EADDRNOTAVAIL
+#undef EAFNOSUPPORT
+#undef EALREADY
+#undef ECONNABORTED
+#undef ECONNREFUSED
+#undef ECONNRESET
+#undef EDESTADDRREQ
+#undef EHOSTUNREACH
+#undef EINPROGRESS
+#undef EISCONN
+#undef ELOOP
+#undef EMSGSIZE
+#undef ENETDOWN
+#undef ENETRESET
+#undef ENETUNREACH
+#undef ENOBUFS
+#undef ENOPROTOOPT
+#undef ENOTCONN
+#undef ENOTSOCK
+#undef EOPNOTSUPP
+#undef EPROTONOSUPPORT
+#undef EPROTOTYPE
+#undef ETIMEDOUT
+#undef EWOULDBLOCK
+#endif
+
 /*
  * Pull in the system error definitions
  */

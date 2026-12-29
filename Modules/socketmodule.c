@@ -284,6 +284,9 @@ http://cvsweb.netbsd.org/bsdweb.cgi/src/lib/libc/net/getaddrinfo.c.diff?r1=1.82&
 /* Generic socket object definitions and includes */
 #define PySocket_BUILDING_SOCKET
 #include "socketmodule.h"
+#if defined(__MINGW32__) && defined(Py_LEGACY_WINDOWS)
+#include <wspiapi.h>
+#endif
 
 /* Addressing includes */
 
@@ -395,6 +398,7 @@ const char *inet_ntop(int af, const void *src, char *dst, socklen_t size);
 #endif
 
 #ifdef MS_WIN32
+#undef EAFNOSUPPORT
 #define EAFNOSUPPORT WSAEAFNOSUPPORT
 #define snprintf _snprintf
 #endif
@@ -4613,6 +4617,47 @@ PyDoc_STRVAR(socket_doc,
 \n\
 See the socket module for documentation.");
 
+#if defined(MS_WINDOWS) && defined(Py_LEGACY_WINDOWS)
+/* Older systems can lack IPv6, or have it as an optional protocol. */
+static int
+legacy_has_ipv6(void)
+{
+    SOCKET fd = socket(AF_INET6, SOCK_STREAM, 0);
+    if (fd == INVALID_SOCKET)
+        return 0;
+    closesocket(fd);
+    return 1;
+}
+
+/* The build targets headers that omit these values. Vista and later accept
+   the getaddrinfo flags; older systems reject them with EAI_BADFLAGS. */
+static void
+legacy_add_constants(PyObject *m)
+{
+    DWORD version = GetVersion();
+#ifndef MSG_TRUNC
+    PyModule_AddIntConstant(m, "MSG_TRUNC", 0x0100);
+#endif
+#ifndef MSG_CTRUNC
+    PyModule_AddIntConstant(m, "MSG_CTRUNC", 0x0200);
+#endif
+    if ((version & 0x80000000UL) || LOBYTE(LOWORD(version)) < 6)
+        return;
+#ifndef AI_NUMERICSERV
+    PyModule_AddIntConstant(m, "AI_NUMERICSERV", 0x0008);
+#endif
+#ifndef AI_ALL
+    PyModule_AddIntConstant(m, "AI_ALL", 0x0100);
+#endif
+#ifndef AI_ADDRCONFIG
+    PyModule_AddIntConstant(m, "AI_ADDRCONFIG", 0x0400);
+#endif
+#ifndef AI_V4MAPPED
+    PyModule_AddIntConstant(m, "AI_V4MAPPED", 0x0800);
+#endif
+}
+#endif
+
 PyMODINIT_FUNC
 init_socket(void)
 {
@@ -4662,13 +4707,18 @@ init_socket(void)
                            (PyObject *)&sock_type) != 0)
         return;
 
-#ifdef ENABLE_IPV6
+#if defined(ENABLE_IPV6) && defined(MS_WINDOWS) && defined(Py_LEGACY_WINDOWS)
+    has_ipv6 = legacy_has_ipv6() ? Py_True : Py_False;
+#elif defined(ENABLE_IPV6)
     has_ipv6 = Py_True;
 #else
     has_ipv6 = Py_False;
 #endif
     Py_INCREF(has_ipv6);
     PyModule_AddObject(m, "has_ipv6", has_ipv6);
+#if defined(MS_WINDOWS) && defined(Py_LEGACY_WINDOWS)
+    legacy_add_constants(m);
+#endif
 
     /* Export C API */
     if (PyModule_AddObject(m, PySocket_CAPI_NAME,

@@ -567,6 +567,7 @@ def _syscmd_ver(system='', release='', version='',
     return system,release,version
 
 _WIN32_CLIENT_RELEASES = {
+    (4, 0): "NT",
     (5, 0): "2000",
     (5, 1): "XP",
     # Strictly, 5.2 client is XP 64-bit, but platform.py historically
@@ -586,6 +587,7 @@ _WIN32_CLIENT_RELEASES = {
 
 # Server release name lookup will default to client names if necessary
 _WIN32_SERVER_RELEASES = {
+    (4, 0): "NT",
     (5, 2): "2003Server",
 
     (6, 0): "2008Server",
@@ -667,7 +669,8 @@ def win32_ver(release='', version='', csd='', ptype=''):
         from _winreg import OpenKeyEx, QueryValueEx, CloseKey, HKEY_LOCAL_MACHINE
 
     winver = getwindowsversion()
-    maj, min, build = _get_real_winver(*winver[:3])
+    # The core uses RtlGetVersion when available; no optional ctypes is needed.
+    maj, min, build = winver[:3]
     version = '{0}.{1}.{2}'.format(maj, min, build)
 
     release = (_WIN32_CLIENT_RELEASES.get((maj, min)) or

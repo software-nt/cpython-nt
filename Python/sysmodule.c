@@ -596,10 +596,54 @@ sys_getwindowsversion(PyObject *self)
 {
     PyObject *version;
     int pos = 0;
+#if defined(Py_LEGACY_WINDOWS) && defined(_MSC_VER) && _MSC_VER < 1300
+    /* The VC6 headers reserve the bytes later used for the suite and type. */
+    struct {
+        DWORD dwOSVersionInfoSize, dwMajorVersion, dwMinorVersion;
+        DWORD dwBuildNumber, dwPlatformId;
+        char szCSDVersion[128];
+        WORD wServicePackMajor, wServicePackMinor, wSuiteMask;
+        BYTE wProductType, wReserved;
+    } ver;
+#else
     OSVERSIONINFOEX ver;
+#endif
     ver.dwOSVersionInfoSize = sizeof(ver);
     if (!GetVersionEx((OSVERSIONINFO*) &ver))
         return PyErr_SetFromWindowsErr(0);
+    if (ver.dwPlatformId == VER_PLATFORM_WIN32_NT) {
+        typedef LONG (WINAPI *get_version_fn)(OSVERSIONINFOW *);
+        HMODULE ntdll = GetModuleHandleA("ntdll.dll");
+        get_version_fn get_version = ntdll ? (get_version_fn)GetProcAddress(
+            ntdll, "RtlGetVersion") : NULL;
+        /* Spell out the extended wide structure for VC6's older headers. */
+        struct {
+            DWORD dwOSVersionInfoSize, dwMajorVersion, dwMinorVersion;
+            DWORD dwBuildNumber, dwPlatformId;
+            WCHAR szCSDVersion[128];
+            WORD wServicePackMajor, wServicePackMinor, wSuiteMask;
+            BYTE wProductType, wReserved;
+        } native;
+        memset(&native, 0, sizeof(native));
+        native.dwOSVersionInfoSize = sizeof(native);
+        if (get_version && get_version((OSVERSIONINFOW *)&native) == 0) {
+            int same_version = ver.dwMajorVersion == native.dwMajorVersion &&
+                               ver.dwMinorVersion == native.dwMinorVersion;
+            /* Windows 2000's RtlGetVersion omits the service-pack string. */
+            if (native.szCSDVersion[0] || !same_version)
+                WideCharToMultiByte(CP_ACP, 0, native.szCSDVersion, -1,
+                                    ver.szCSDVersion, sizeof(ver.szCSDVersion),
+                                    NULL, NULL);
+            ver.dwMajorVersion = native.dwMajorVersion;
+            ver.dwMinorVersion = native.dwMinorVersion;
+            ver.dwBuildNumber = native.dwBuildNumber;
+            ver.dwPlatformId = native.dwPlatformId;
+            ver.wServicePackMajor = native.wServicePackMajor;
+            ver.wServicePackMinor = native.wServicePackMinor;
+            ver.wSuiteMask = native.wSuiteMask;
+            ver.wProductType = native.wProductType;
+        }
+    }
 
     version = PyStructSequence_New(&WindowsVersionType);
     if (version == NULL)

@@ -12,8 +12,8 @@
 #include <windows.h>
 
 // "activation context" magic - see dl_nt.c...
-extern ULONG_PTR _Py_ActivateActCtx();
-void _Py_DeactivateActCtx(ULONG_PTR cookie);
+extern Py_uintptr_t _Py_ActivateActCtx(void);
+void _Py_DeactivateActCtx(Py_uintptr_t cookie);
 
 const struct filedescr _PyImport_DynLoadFiletab[] = {
 #ifdef _DEBUG
@@ -28,7 +28,7 @@ const struct filedescr _PyImport_DynLoadFiletab[] = {
 /* Case insensitive string compare, to avoid any dependencies on particular
    C RTL implementations */
 
-static int strcasecmp (char *string1, char *string2)
+static int compare_import_names(char *string1, char *string2)
 {
     int first, second;
 
@@ -189,7 +189,9 @@ dl_funcptr _PyImport_GetDynLoadFunc(const char *fqname, const char *shortname,
 
         length = GetFullPathName(pathname, sizeof(pathbuf), pathbuf, &dummy);
         if (length && length < sizeof(pathbuf)) {
-            ULONG_PTR cookie = _Py_ActivateActCtx();
+            Py_uintptr_t cookie = _Py_ActivateActCtx();
+            /* Python 2 extensions may find dependent DLLs through PATH, so
+               keep this search order on every Windows version. */
             /* XXX This call doesn't exist in Windows CE */
             hDLL = LoadLibraryEx(pathbuf, NULL,
                                  LOAD_WITH_ALTERED_SEARCH_PATH);
@@ -257,7 +259,7 @@ dl_funcptr _PyImport_GetDynLoadFunc(const char *fqname, const char *shortname,
             import_python = GetPythonImport(hDLL);
 
             if (import_python &&
-                strcasecmp(buffer,import_python)) {
+                compare_import_names(buffer,import_python)) {
                 PyOS_snprintf(buffer, sizeof(buffer),
                               "Module use of %.150s conflicts "
                               "with this version of Python.",

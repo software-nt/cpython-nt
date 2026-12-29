@@ -328,6 +328,27 @@ class StatAttributeTests(unittest.TestCase):
         self.assertEqual(os.stat(self.fname).st_mtime, t1)
 
     @unittest.skipUnless(sys.platform == "win32", "Win32 specific tests")
+    def test_stat_after_2038(self):
+        import stat
+        # Noon UTC on January 1, 2040 and 2100 fits in FAT's date range.
+        for value in (2209032000L, 4102488000.0):
+            os.utime(self.fname, (value, value))
+            by_path = os.stat(self.fname)
+            with open(self.fname, 'rb') as f:
+                by_fd = os.fstat(f.fileno())
+            for result in (by_path, by_fd):
+                self.assertEqual(result.st_mtime, value)
+                self.assertEqual(result[stat.ST_MTIME], long(value))
+
+    @unittest.skipUnless(sys.platform == "win32", "Win32 specific tests")
+    def test_utime_out_of_range(self):
+        before = os.stat(self.fname).st_mtime
+        for value in (-11644473601L, 10**12, 10**30, float('inf')):
+            self.assertRaises(OverflowError, os.utime, self.fname,
+                              (value, 2209032000L))
+            self.assertEqual(os.stat(self.fname).st_mtime, before)
+
+    @unittest.skipUnless(sys.platform == "win32", "Win32 specific tests")
     def test_1686475(self):
         # Verify that an open file can be stat'ed
         try:

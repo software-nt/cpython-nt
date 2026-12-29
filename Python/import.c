@@ -124,7 +124,7 @@ static int isdir(char *path) {
      * stat() on Windows is broken and doesn't resolve symlinks properly.
      */
     rv = GetFileAttributesA(path);
-    return rv != INVALID_FILE_ATTRIBUTES && rv & FILE_ATTRIBUTE_DIRECTORY;
+    return rv != (DWORD)-1 && rv & FILE_ATTRIBUTE_DIRECTORY;
 }
 #else
 #ifdef HAVE_STAT

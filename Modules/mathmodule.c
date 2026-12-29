@@ -227,6 +227,43 @@ lanczos_sum(double x)
     return num/den;
 }
 
+#if defined(Py_LEGACY_WINDOWS) && defined(__i686__)
+/* The old CRT's exp and pow lose precision at the magnitudes used by
+   the Lanczos formula. Use MinGW's extended-precision implementations
+   for those two operations, then return to the caller's x87 mode.
+   MinGW's versions can use i686 instructions, so other targets keep the CRT. */
+static unsigned short
+gamma_extended_precision(void)
+{
+    unsigned short saved, extended;
+    __asm__ __volatile__("fnstcw %0" : "=m"(saved));
+    extended = saved | 0x0300;
+    __asm__ __volatile__("fldcw %0" : : "m"(extended) : "memory");
+    return saved;
+}
+
+static double
+gamma_exp(double x)
+{
+    unsigned short saved = gamma_extended_precision();
+    volatile double result = (double)expl(x);
+    __asm__ __volatile__("fldcw %0" : : "m"(saved) : "memory");
+    return result;
+}
+
+static double
+gamma_pow(double x, double y)
+{
+    unsigned short saved = gamma_extended_precision();
+    volatile double result = (double)powl(x, y);
+    __asm__ __volatile__("fldcw %0" : : "m"(saved) : "memory");
+    return result;
+}
+#else
+#  define gamma_exp exp
+#  define gamma_pow pow
+#endif
+
 static double
 m_tgamma(double x)
 {
@@ -294,25 +331,25 @@ m_tgamma(double x)
     }
     z = z * lanczos_g / y;
     if (x < 0.0) {
-        r = -pi / m_sinpi(absx) / absx * exp(y) / lanczos_sum(absx);
+        r = -pi / m_sinpi(absx) / absx * gamma_exp(y) / lanczos_sum(absx);
         r -= z * r;
         if (absx < 140.0) {
-            r /= pow(y, absx - 0.5);
+            r /= gamma_pow(y, absx - 0.5);
         }
         else {
-            sqrtpow = pow(y, absx / 2.0 - 0.25);
+            sqrtpow = gamma_pow(y, absx / 2.0 - 0.25);
             r /= sqrtpow;
             r /= sqrtpow;
         }
     }
     else {
-        r = lanczos_sum(absx) / exp(y);
+        r = lanczos_sum(absx) / gamma_exp(y);
         r += z * r;
         if (absx < 140.0) {
-            r *= pow(y, absx - 0.5);
+            r *= gamma_pow(y, absx - 0.5);
         }
         else {
-            sqrtpow = pow(y, absx / 2.0 - 0.25);
+            sqrtpow = gamma_pow(y, absx / 2.0 - 0.25);
             r *= sqrtpow;
             r *= sqrtpow;
         }
