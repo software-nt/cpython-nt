@@ -165,8 +165,11 @@ _Py_atanh(double x)
 double
 _Py_expm1(double x)
 {
-    /* For abs(x) >= log(2), it's safe to evaluate exp(x) - 1 directly; this
-       also works fine for infinities and nans.
+    /* Some CRTs set errno for exp(-inf), even though expm1(-inf) is -1. */
+    if (x == -Py_HUGE_VAL)
+        return -1.0;
+
+    /* For abs(x) >= log(2), it's safe to evaluate exp(x) - 1 directly.
 
        For smaller x, we can use a method due to Kahan that achieves close to
        full accuracy.

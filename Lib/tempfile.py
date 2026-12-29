@@ -477,8 +477,14 @@ def NamedTemporaryFile(mode='w+b', bufsize=-1, suffix="",
         file = _os.fdopen(fd, mode, bufsize)
         return _TemporaryFileWrapper(file, name, delete)
     except BaseException:
-        _os.unlink(name)
-        _os.close(fd)
+        if _os.name == 'nt':
+            # Windows 9x and older NT cannot unlink a file that is still open.
+            _os.close(fd)
+            if not delete:
+                _os.unlink(name)
+        else:
+            _os.unlink(name)
+            _os.close(fd)
         raise
 
 if _os.name != 'posix' or _os.sys.platform == 'cygwin':

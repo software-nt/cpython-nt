@@ -302,7 +302,10 @@ class StatAttributeTests(unittest.TestCase):
     def get_file_system(path):
         if sys.platform == 'win32':
             root = os.path.splitdrive(os.path.abspath(path))[0] + '\\'
-            import ctypes
+            try:
+                import ctypes
+            except ImportError:
+                return None
             kernel32 = ctypes.windll.kernel32
             buf = ctypes.create_string_buffer("", 100)
             if kernel32.GetVolumeInformationA(root, None, 0, None, None, None, buf, len(buf)):
@@ -792,7 +795,7 @@ class Win32KillTests(unittest.TestCase):
         # subprocess to the parent that the interpreter is ready. When it
         # becomes ready, send *sig* via os.kill to the subprocess and check
         # that the return code is equal to *sig*.
-        import ctypes
+        ctypes = test_support.import_module('ctypes')
         from ctypes import wintypes
         import msvcrt
 
@@ -850,6 +853,14 @@ class Win32KillTests(unittest.TestCase):
         self._kill(100)
 
     def _kill_with_event(self, event, name):
+        try:
+            console = os.open('CONOUT$', os.O_RDWR)
+        except OSError:
+            self.skipTest('requires a console')
+        else:
+            os.close(console)
+        # The subprocess installs a console handler using ctypes.
+        test_support.import_module('ctypes')
         tagname = "test_os_%s" % uuid.uuid1()
         m = mmap.mmap(-1, 1, tagname)
         m[0] = '0'
@@ -858,6 +869,12 @@ class Win32KillTests(unittest.TestCase):
                    os.path.join(os.path.dirname(__file__),
                                 "win_console_handler.py"), tagname],
                    creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
+        def cleanup_child():
+            if proc.poll() is None:
+                proc.terminate()
+            proc.wait()
+        self.addCleanup(cleanup_child)
+        self.addCleanup(m.close)
         # Let the interpreter startup before we send signals. See #3137.
         count, max = 0, 20
         while count < max and proc.poll() is None:
@@ -990,10 +1007,12 @@ class SpawnTests(unittest.TestCase):
             fp.write('import sys, os\n'
                      'if os.getenv("FRUIT") != "orange=lemon":\n'
                      '    raise AssertionError')
-        args = [sys.executable, filename]
+        # The Windows CRT joins spawn arguments without quoting argv[0].
+        executable = '"%s"' % sys.executable if os.name == 'nt' else sys.executable
+        args = [executable, filename]
         newenv = os.environ.copy()
         newenv["FRUIT"] = "orange=lemon"
-        exitcode = spawn(os.P_WAIT, args[0], args, newenv)
+        exitcode = spawn(os.P_WAIT, sys.executable, args, newenv)
         self.assertEqual(exitcode, 0)
 
     @unittest.skipUnless(hasattr(os, 'spawnve'), 'test needs os.spawnve()')

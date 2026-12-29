@@ -87,6 +87,10 @@ class SimpleHTTPRequestHandler(BaseHTTPServer.BaseHTTPRequestHandler):
             else:
                 return self.list_directory(path)
         ctype = self.guess_type(path)
+        # Some systems, including Windows NT 4, open "file/" as "file".
+        if path.endswith('/'):
+            self.send_error(404, "File not found")
+            return None
         try:
             # Always read in binary mode. Opening files in text mode may cause
             # newline translations, making the actual size of the content

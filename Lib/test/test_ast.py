@@ -185,6 +185,16 @@ eval_tests = [
 
 class AST_Tests(unittest.TestCase):
 
+    def test_large_compiler_arena(self):
+        # Large AST sequences need an arena block of their own, including
+        # room to align the payload when malloc provides weaker alignment.
+        source = 'data = {' + ','.join('%d: %d' % (i, i) for i in range(4096)) + '}'
+        for attempt in range(16):
+            namespace = {}
+            exec compile(source, '<large arena>', 'exec') in namespace
+            self.assertEqual(len(namespace['data']), 4096)
+            self.assertEqual(namespace['data'][4095], 4095)
+
     def _assertTrueorder(self, ast_node, parent_pos):
         if not isinstance(ast_node, ast.AST) or ast_node._fields is None:
             return

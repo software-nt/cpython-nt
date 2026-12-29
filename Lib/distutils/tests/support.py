@@ -73,6 +73,9 @@ class TempdirManager(object):
         super(TempdirManager, self).tearDown()
         while self.tempdirs:
             d = self.tempdirs.pop()
+            if os.name == 'nt' and isinstance(d, str):
+                # Byte listings cannot name every file on NT filesystems.
+                d = d.decode(sys.getfilesystemencoding())
             shutil.rmtree(d, os.name in ('nt', 'cygwin'))
 
     def mkdtemp(self):

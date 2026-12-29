@@ -176,7 +176,8 @@ dl_funcptr _PyImport_GetDynLoadFunc(const char *fqname, const char *shortname,
         char pathbuf[260];
         LPTSTR dummy;
         unsigned int old_mode;
-        ULONG_PTR cookie = 0;
+        DWORD errorCode = 0;
+        DWORD length;
         /* We use LoadLibraryEx so Windows looks for dependent DLLs
             in directory of pathname first.  However, Windows95
             can sometimes not work correctly unless the absolute
@@ -186,30 +187,29 @@ dl_funcptr _PyImport_GetDynLoadFunc(const char *fqname, const char *shortname,
         /* Don't display a message box when Python can't load a DLL */
         old_mode = SetErrorMode(SEM_FAILCRITICALERRORS);
 
-        if (GetFullPathName(pathname,
-                            sizeof(pathbuf),
-                            pathbuf,
-                            &dummy)) {
+        length = GetFullPathName(pathname, sizeof(pathbuf), pathbuf, &dummy);
+        if (length && length < sizeof(pathbuf)) {
             ULONG_PTR cookie = _Py_ActivateActCtx();
             /* XXX This call doesn't exist in Windows CE */
-            hDLL = LoadLibraryEx(pathname, NULL,
+            hDLL = LoadLibraryEx(pathbuf, NULL,
                                  LOAD_WITH_ALTERED_SEARCH_PATH);
+            if (!hDLL)
+                errorCode = GetLastError();
             _Py_DeactivateActCtx(cookie);
         }
+        else
+            errorCode = length ? ERROR_FILENAME_EXCED_RANGE : GetLastError();
 
         /* restore old error mode settings */
         SetErrorMode(old_mode);
 
         if (hDLL==NULL){
             char errBuf[256];
-            unsigned int errorCode;
 
             /* Get an error string from Win32 error code */
             char theInfo[256]; /* Pointer to error text
                                   from system */
             int theLength; /* Length of error text */
-
-            errorCode = GetLastError();
 
             theLength = FormatMessage(
                 FORMAT_MESSAGE_FROM_SYSTEM |

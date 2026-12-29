@@ -945,7 +945,7 @@ posix_2str(PyObject *args,
 static PyObject*
 win32_1str(PyObject* args, char* func,
            char* format, BOOL (__stdcall *funcA)(LPCSTR),
-           char* wformat, BOOL (__stdcall *funcW)(LPWSTR))
+           char* wformat, BOOL (__stdcall *funcW)(LPCWSTR))
 {
     PyObject *uni;
     char *ansi;

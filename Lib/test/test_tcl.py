@@ -242,10 +242,13 @@ class TclTest(unittest.TestCase):
         # Something like
         #   \\%COMPUTERNAME%\c$\python27\python.exe
 
+        computername = os.environ.get('COMPUTERNAME')
+        if not computername:
+            self.skipTest('COMPUTERNAME is unavailable')
         fullname = os.path.abspath(sys.executable)
         if fullname[1] != ':':
             self.skipTest('unusable path: %r' % fullname)
-        unc_name = r'\\%s\%s$\%s' % (os.environ['COMPUTERNAME'],
+        unc_name = r'\\%s\%s$\%s' % (computername,
                                     fullname[0],
                                     fullname[3:])
 

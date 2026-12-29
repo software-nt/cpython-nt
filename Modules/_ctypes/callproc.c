@@ -1814,52 +1814,66 @@ unpickle(PyObject *self, PyObject *args)
 static PyObject *
 POINTER(PyObject *self, PyObject *cls)
 {
+    static const char prefix[] = "LP_";
+    const size_t prefix_len = sizeof(prefix) - 1;
     PyObject *result;
-    PyTypeObject *typ;
+    PyObject *name;
     PyObject *key;
+    const char *base_name;
+    size_t base_len;
     char *buf;
+    int forward;
 
     result = PyDict_GetItem(_ctypes_ptrtype_cache, cls);
     if (result) {
         Py_INCREF(result);
         return result;
     }
-    if (PyString_CheckExact(cls)) {
-        buf = PyMem_Malloc(strlen(PyString_AS_STRING(cls)) + 3 + 1);
-        if (buf == NULL)
-            return PyErr_NoMemory();
-        sprintf(buf, "LP_%s", PyString_AS_STRING(cls));
+    forward = PyString_CheckExact(cls);
+    if (forward)
+        base_name = PyString_AS_STRING(cls);
+    else if (PyType_Check(cls))
+        base_name = ((PyTypeObject *)cls)->tp_name;
+    else {
+        PyErr_SetString(PyExc_TypeError, "must be a ctypes type");
+        return NULL;
+    }
+
+    /* Build the Python name directly to avoid a second large allocation. */
+    base_len = strlen(base_name);
+    if (base_len > (size_t)PY_SSIZE_T_MAX - prefix_len)
+        return PyErr_NoMemory();
+    name = PyString_FromStringAndSize(NULL, (Py_ssize_t)(prefix_len + base_len));
+    if (name == NULL)
+        return NULL;
+    buf = PyString_AS_STRING(name);
+    memcpy(buf, prefix, prefix_len);
+    memcpy(buf + prefix_len, base_name, base_len);
+
+    if (forward)
         result = PyObject_CallFunction((PyObject *)Py_TYPE(&PyCPointer_Type),
-                                       "s(O){}",
-                                       buf,
+                                       "O(O){}",
+                                       name,
                                        &PyCPointer_Type);
-        PyMem_Free(buf);
-        if (result == NULL)
-            return result;
+    else
+        result = PyObject_CallFunction((PyObject *)Py_TYPE(&PyCPointer_Type),
+                                       "O(O){sO}",
+                                       name,
+                                       &PyCPointer_Type,
+                                       "_type_", cls);
+    Py_DECREF(name);
+    if (result == NULL)
+        return NULL;
+
+    if (forward) {
         key = PyLong_FromVoidPtr(result);
         if (key == NULL) {
             Py_DECREF(result);
             return NULL;
         }
-    } else if (PyType_Check(cls)) {
-        typ = (PyTypeObject *)cls;
-        buf = PyMem_Malloc(strlen(typ->tp_name) + 3 + 1);
-        if (buf == NULL)
-            return PyErr_NoMemory();
-        sprintf(buf, "LP_%s", typ->tp_name);
-        result = PyObject_CallFunction((PyObject *)Py_TYPE(&PyCPointer_Type),
-                                       "s(O){sO}",
-                                       buf,
-                                       &PyCPointer_Type,
-                                       "_type_", cls);
-        PyMem_Free(buf);
-        if (result == NULL)
-            return result;
+    } else {
         Py_INCREF(cls);
         key = cls;
-    } else {
-        PyErr_SetString(PyExc_TypeError, "must be a ctypes type");
-        return NULL;
     }
     if (-1 == PyDict_SetItem(_ctypes_ptrtype_cache, key, result)) {
         Py_DECREF(result);

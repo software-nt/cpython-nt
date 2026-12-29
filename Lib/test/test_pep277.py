@@ -47,8 +47,10 @@ if not os.path.supports_unicode_filenames:
     fsencoding = sys.getfilesystemencoding() or sys.getdefaultencoding()
     try:
         for name in filenames:
-            name.encode(fsencoding)
-    except UnicodeEncodeError:
+            # The "mbcs" encoder replaces unsupported characters.
+            if name.encode(fsencoding).decode(fsencoding) != name:
+                raise UnicodeError
+    except UnicodeError:
         raise unittest.SkipTest("only NT+ and systems with "
                                 "Unicode-friendly filesystem encoding")
 

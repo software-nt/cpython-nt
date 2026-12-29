@@ -2381,6 +2381,24 @@ class _TestPollEintr(BaseTestCase):
 
 class TestInvalidHandle(unittest.TestCase):
 
+    def test_send_bytes_error(self):
+        listener = socket.socket()
+        self.addCleanup(listener.close)
+        listener.bind(('127.0.0.1', 0))
+        listener.listen(1)
+        writer = socket.socket()
+        self.addCleanup(writer.close)
+        writer.connect(listener.getsockname())
+        reader, _ = listener.accept()
+        self.addCleanup(reader.close)
+        writer.shutdown(socket.SHUT_WR)
+        from multiprocessing.forking import duplicate
+        connection = _multiprocessing.Connection(duplicate(writer.fileno()))
+        self.addCleanup(connection.close)
+        # Large messages send the header separately. Preserve its I/O error
+        # instead of converting the negative error code to a true boolean.
+        self.assertRaises(IOError, connection.send_bytes, 'x' * 16385)
+
     @unittest.skipIf(WIN32, "skipped on Windows")
     def test_invalid_handles(self):
         conn = _multiprocessing.Connection(44977608)

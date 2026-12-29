@@ -15,7 +15,13 @@ mimetypes._default_mime_types()
 
 class MimeTypesTestCase(unittest.TestCase):
     def setUp(self):
-        self.db = mimetypes.MimeTypes()
+        # The installed associations can override the built-in defaults.
+        original = mimetypes._winreg
+        mimetypes._winreg = None
+        try:
+            self.db = mimetypes.MimeTypes()
+        finally:
+            mimetypes._winreg = original
 
     def test_default_data(self):
         eq = self.assertEqual

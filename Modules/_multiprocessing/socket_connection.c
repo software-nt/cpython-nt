@@ -129,8 +129,9 @@ conn_send_string(ConnectionObject *conn, char *string, size_t length)
 
         lenbuff = htonl((UINT32)length);
         Py_BEGIN_ALLOW_THREADS
-        res = _conn_sendall(conn->handle, (char*)&lenbuff, 4) ||
-            _conn_sendall(conn->handle, string, length);
+        res = _conn_sendall(conn->handle, (char*)&lenbuff, 4);
+        if (res == MP_SUCCESS)
+            res = _conn_sendall(conn->handle, string, length);
         Py_END_ALLOW_THREADS
     }
     return res;

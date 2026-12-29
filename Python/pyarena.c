@@ -78,16 +78,18 @@ struct _arena {
 static block *
 block_new(size_t size)
 {
-    /* Allocate header and block as one unit.
-       ab_mem points just past header. */
-    block *b = (block *)malloc(sizeof(block) + size);
+    /* Allocate header and block as one unit, including alignment padding.
+       Older Windows CRTs can return only four-byte-aligned pointers. */
+    block *b;
+    if (size > PY_SIZE_MAX - sizeof(block) - ALIGNMENT_MASK)
+        return NULL;
+    b = (block *)malloc(sizeof(block) + size + ALIGNMENT_MASK);
     if (!b)
         return NULL;
     b->ab_size = size;
-    b->ab_mem = (void *)(b + 1);
+    b->ab_mem = (void *)ROUNDUP((Py_uintptr_t)(b + 1));
     b->ab_next = NULL;
-    b->ab_offset = ROUNDUP((Py_uintptr_t)(b->ab_mem)) -
-      (Py_uintptr_t)(b->ab_mem);
+    b->ab_offset = 0;
     return b;
 }
 
