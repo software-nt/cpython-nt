@@ -303,7 +303,11 @@ def query_vcvarsall(version, arch="x86"):
 # More globals
 VERSION = get_build_version()
 if VERSION < 8.0:
-    raise DistutilsPlatformError("VC %0.1f is not supported by this module" % VERSION)
+    # setuptools treats only ImportError as this module being unavailable,
+    # as it is when Python was built with MinGW.
+    class _UnsupportedCompilerError(DistutilsPlatformError, ImportError):
+        pass
+    raise _UnsupportedCompilerError("VC %0.1f is not supported by this module" % VERSION)
 # MACROS = MacroExpander(VERSION)
 
 class MSVCCompiler(CCompiler) :

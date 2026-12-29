@@ -42,7 +42,9 @@ class SpawnTestCase(support.TempdirManager,
             self.write_file(exe, 'exit 1')
 
         os.chmod(exe, 0777)
-        self.assertRaises(DistutilsExecError, spawn, [exe])
+        # COMMAND.COM and the NT 4 CMD.EXE ignore the argument of "exit".
+        if os.name != 'nt' or sys.getwindowsversion()[0] >= 5:
+            self.assertRaises(DistutilsExecError, spawn, [exe])
 
         # now something that works
         if os.name == 'posix':

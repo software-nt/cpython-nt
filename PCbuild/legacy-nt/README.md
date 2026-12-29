@@ -165,8 +165,9 @@ unavailable on Win9x.
 
 Windows 95 rejects DLLs with a PE TLS directory. The build omits it for its
 C DLLs and verifies that result. Extensions must also avoid PE TLS variables
-and callbacks and use a matching CRT/32-bit time_t ABI. SDK packaging is
-a separate change.
+and callbacks and use a matching CRT/32-bit time_t ABI. The packaged SDK
+includes `libs/mingw_no_tls.o`; link that object when building a MinGW
+extension for Windows 95 without PE TLS variables or callbacks.
 
 The experimental `--arch i486` option selects system CRT math imports to avoid
 i686 x87 instructions in the toolchain runtime. Build any external libraries
@@ -243,6 +244,40 @@ This checks compression, SSL context creation, ctypes callbacks, SQLite and
 Berkeley DB storage, and a brief Tk/ttk/Tix event loop. The focused universal
 regression module also checks NT Unicode DLL loading and SQLite capabilities.
 
+## Pip and SDK packaging
+
+The build adapts copies of Python 2's bundled pip and setuptools wheels,
+replacing their console and GUI script launchers and updating wheel RECORD
+hashes. The source wheels remain unchanged. The launchers support both appended
+ZIP entry points and setuptools sidecar scripts, using wide process APIs on
+NT and lossless ANSI paths on Win9x. Application-data lookup falls back through
+shell APIs, the registry and environment on older systems.
+
+The package also includes SDK headers and `libs/libpython27.a`. Its generated
+`Include/pyconfig.h` selects `Py_LEGACY_WINDOWS` and 32-bit CRT `time_t`, matching
+the interpreter. Distutils defaults to MinGW for a GCC-built interpreter and
+retains MSVC selection for an MSVC-built interpreter. The regular Visual Studio
+build still defaults to `v90`. Extensions intended for Windows 95 must also
+link `libs/mingw_no_tls.o` and avoid PE TLS variables and callbacks.
+
+From a writable local copy of the package, run:
+
+```bat
+python.exe -E -B smoke_pip.py
+```
+
+This creates an independent copy in a path with spaces and an accented
+character, bootstraps pip offline, installs a local wheel, checks console and
+GUI entry points and a setuptools `develop` launcher, and uninstalls the wheel.
+No network package index is used. Python 2 has no standard-library `venv`
+module; this check uses a copied interpreter with its own installation prefix.
+
+The bundled Python-2-compatible pip and setuptools retain their bundled
+versions. Upgrading from an external wheel installs that wheel's own launchers
+and API requirements. This does not make Python-3-only packages installable on
+Python 2. Installer integration and general test-suite portability changes are
+separate patches.
+
 ## Platform limits and scope
 
 * NT 4 needs SP6, Winsock 2, a compatible `MSVCRT.DLL`, and the regular
@@ -255,7 +290,8 @@ regression module also checks NT Unicode DLL loading and SQLite capabilities.
   Unspecified DST chooses standard time for repeated or skipped local times.
 * NT 4's tick counter can recover only wraps observed between clock calls;
   intervals of 49.7 days or more without a call cannot be recovered.
-* Pip/ensurepip integration and SDK packaging are separate patches.
+* The cross-build packages compatible pip launchers and SDK headers/import
+  libraries. Installer integration remains separate.
   Native builds with older MSVC/SDK versions need their own validation;
   compiler compatibility is preserved without claiming those builds passed.
 
@@ -277,6 +313,11 @@ A fresh MinGW build with all optional-module options passed the core and
 optional smoke checks on Windows 11, plus the universal, Win9x, SQLite,
 ctypes, SSL, bzip2, MSI, Tcl, hashlib, and Berkeley DB regression modules.
 It used compatible prebuilt OpenSSL and Tcl/Tk dependency prefixes.
+
+On Windows 11, the packaging build passed offline pip bootstrap, local wheel
+installation/uninstallation, console/GUI and setuptools sidecar launcher
+checks, and the distutils regression module. A test extension built using the
+packaged SDK imported successfully with 32-bit `time_t` and no PE TLS directory.
 
 Selected host or guest checks are not full-suite or release qualification.
 Each NT 5/NT 6 release needs its own validation; results on NT 4, Windows

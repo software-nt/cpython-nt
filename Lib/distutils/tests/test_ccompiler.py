@@ -1,5 +1,6 @@
 """Tests for distutils.ccompiler."""
 import os
+import sys
 import unittest
 from test.test_support import captured_stdout
 
@@ -23,6 +24,31 @@ class FakeCompiler(object):
         return "-l" + lib
 
 class CCompilerTestCase(support.EnvironGuard, unittest.TestCase):
+
+    def test_windows_default_matches_python_compiler(self):
+        from distutils.cygwinccompiler import get_msvcr
+        original = sys.version
+        try:
+            sys.version = '2.7.18 [gcc]'
+            self.assertEqual(get_default_compiler('nt', 'win32'), 'mingw32')
+            self.assertEqual(get_msvcr(), [])
+            self.assertEqual(get_default_compiler('posix', 'linux2'), 'unix')
+            sys.version = '2.7.18 [MSC v.1500 32 bit (Intel)]'
+            self.assertEqual(get_default_compiler('nt', 'win32'), 'msvc')
+            self.assertEqual(get_msvcr(), ['msvcr90'])
+            sys.version = '2.7.18 [MSC v.1200 32 bit (Intel)]'
+            self.assertEqual(get_msvcr(), ['msvcrt'])
+        finally:
+            sys.version = original
+
+    @unittest.skipUnless(os.name == 'nt' and '[gcc]' in sys.version,
+                         'requires a MinGW-built Python')
+    def test_msvc_module_unavailable(self):
+        # setuptools catches ImportError, and distutils users expect its own error.
+        from distutils.errors import DistutilsPlatformError
+        for error in (ImportError, DistutilsPlatformError):
+            with self.assertRaises(error):
+                import distutils.msvc9compiler
 
     def test_set_executables(self):
         class MyCCompiler(CCompiler):

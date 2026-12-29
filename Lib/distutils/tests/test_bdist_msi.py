@@ -12,6 +12,8 @@ class BDistMSITestCase(support.TempdirManager,
 
     def test_minimal(self):
         # minimal test XXX need more tests
+        if not support.msi_available():
+            self.skipTest('requires Windows Installer')
         from distutils.command.bdist_msi import bdist_msi
         project_dir, dist = self.create_dist()
         cmd = bdist_msi(dist)

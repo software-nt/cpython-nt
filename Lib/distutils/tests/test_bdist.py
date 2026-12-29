@@ -36,7 +36,7 @@ class BuildTestCase(support.TempdirManager,
 
         names = ['bdist_dumb', 'bdist_wininst']
         # bdist_rpm does not support --skip-build
-        if os.name == 'nt':
+        if os.name == 'nt' and support.msi_available():
             names.append('bdist_msi')
 
         for name in names:

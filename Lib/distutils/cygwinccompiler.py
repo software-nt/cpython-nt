@@ -63,7 +63,9 @@ def get_msvcr():
     msc_pos = sys.version.find('MSC v.')
     if msc_pos != -1:
         msc_ver = sys.version[msc_pos+6:msc_pos+10]
-        if msc_ver == '1300':
+        if msc_ver == '1200':
+            return ['msvcrt']
+        elif msc_ver == '1300':
             # MSVC 7.0
             return ['msvcr70']
         elif msc_ver == '1310':
@@ -77,6 +79,7 @@ def get_msvcr():
             return ['msvcr90']
         else:
             raise ValueError("Unknown MS Compiler version %s " % msc_ver)
+    return []
 
 
 class CygwinCCompiler (UnixCCompiler):

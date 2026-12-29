@@ -6,6 +6,8 @@ import textwrap
 from distutils.core import Extension, Distribution
 from distutils.command.build_ext import build_ext
 from distutils import sysconfig
+from distutils.ccompiler import get_default_compiler
+from distutils.spawn import find_executable
 from distutils.tests import support
 from distutils.errors import (DistutilsSetupError, CompileError,
                               DistutilsPlatformError)
@@ -269,6 +271,8 @@ class BuildExtTestCase(support.TempdirManager,
         self.assertEqual(cmd.compiler, 'unix')
 
     def test_get_outputs(self):
+        if get_default_compiler() == 'mingw32' and not find_executable('gcc'):
+            self.skipTest("The 'gcc' command is not found")
         tmp_dir = self.mkdtemp()
         c_file = os.path.join(tmp_dir, 'foo.c')
         self.write_file(c_file, 'void initfoo(void) {};\n')

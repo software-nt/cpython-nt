@@ -41,10 +41,14 @@ def can_fs_encode(filename):
     """
     if os.path.supports_unicode_filenames:
         return True
+    encoding = sys.getfilesystemencoding()
     try:
-        filename.encode(sys.getfilesystemencoding())
+        encoded = filename.encode(encoding)
     except UnicodeEncodeError:
         return False
+    if sys.platform == 'win32' and sys.getwindowsversion()[3] == 1:
+        # The mbcs codec replaces unsupported characters without an error.
+        return encoded.decode(encoding) == filename
     return True
 
 

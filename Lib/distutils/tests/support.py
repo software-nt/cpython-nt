@@ -13,6 +13,17 @@ from distutils.log import DEBUG, INFO, WARN, ERROR, FATAL
 from distutils.core import Distribution
 
 
+def msi_available():
+    """Return False on Windows 9x systems without Windows Installer."""
+    try:
+        import _msi
+    except ImportError:
+        if sys.getwindowsversion()[3] == 1:
+            return False
+        raise
+    return True
+
+
 def capture_warnings(func):
     def _capture_warnings(*args, **kw):
         with warnings.catch_warnings():

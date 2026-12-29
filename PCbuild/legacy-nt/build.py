@@ -10,6 +10,8 @@ import subprocess
 import xml.etree.ElementTree as ET
 from zipfile import ZIP_DEFLATED, ZipFile
 
+from build_pip import patch_bundled_wheel
+
 
 HERE = Path(__file__).resolve().parent
 PCBUILD = HERE.parent
@@ -296,12 +298,28 @@ def build(args):
             shutil.copytree(scripts, bin_dir / "tcl" / package, dirs_exist_ok=True)
 
     library = SOURCE / "Lib"
+    launchers = {}
+    launcher_dir = obj_dir / "script-launchers"
+    launcher_dir.mkdir(exist_ok=True)
+    for name, flags in (("t32.exe", ["-mconsole"]),
+                        ("w32.exe", ["-mwindows", "-D_WINDOWS"])):
+        objects = compile_sources(name, [SOURCE / "PC/pip_launcher.c"], flags)
+        launchers[name] = link(name, objects, [*flags, "-Wl,--strip-all"], directory=launcher_dir)
     # Anchor sys.prefix to this package rather than an installed Python or
     # a source checkout found farther up the executable's directory tree.
     package_lib = bin_dir / "Lib"
     package_lib.mkdir(exist_ok=True)
     shutil.copy2(library / "os.py", package_lib)
     shutil.copy2(SOURCE / "LICENSE", bin_dir / "LICENSE.txt")
+    shutil.copytree(SOURCE / "Include", bin_dir / "Include", dirs_exist_ok=True)
+    # SDK consumers must use the same time_t ABI and compatibility exports.
+    (bin_dir / "Include/pyconfig.h").write_text(
+        '#define Py_LEGACY_WINDOWS 1\n#define _USE_32BIT_TIME_T 1\n' +
+        (SOURCE / "PC/pyconfig.h").read_text(), encoding="utf-8")
+    (bin_dir / "libs").mkdir(exist_ok=True)
+    shutil.copy2(python_lib, bin_dir / "libs/libpython27.a")
+    shutil.copy2(no_tls, bin_dir / "libs/mingw_no_tls.o")
+    shutil.copy2(HERE / "smoke_pip.py", bin_dir)
     shutil.copy2(HERE / "smoke.py", bin_dir)
     with ZipFile(bin_dir / "python27.zip", "w", compression=ZIP_DEFLATED) as archive:
         for file in sorted(library.rglob("*")):
@@ -312,13 +330,21 @@ def build(args):
                 continue
             if args.tcltk and not args.test_modules and relative.parts[0] == "lib-tk":
                 relative = relative.relative_to("lib-tk")
+            data = None
+            if file.suffix == ".whl" and relative.parts[0] == "ensurepip":
+                data = patch_bundled_wheel(file, launchers)
             if args.test_modules:
                 # Tests and fixtures use real paths relative to __file__.
                 destination = package_lib / relative
                 destination.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(file, destination)
-            else:
+                if data is None:
+                    shutil.copy2(file, destination)
+                else:
+                    destination.write_bytes(data)
+            elif data is None:
                 archive.write(file, relative.as_posix())
+            else:
+                archive.writestr(relative.as_posix(), data)
     print("Built " + str(bin_dir / "python.exe"))
 
 
