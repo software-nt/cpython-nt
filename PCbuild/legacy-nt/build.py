@@ -55,6 +55,28 @@ def check_image_tls(path):
         raise ValueError("DLL has a PE TLS directory, which Win95 rejects: " + str(path))
 
 
+def sqlite_universal_source(dependency, output):
+    """Keep SQLite's NT features and select the restricted VFS on Win9x."""
+    text = (dependency / "sqlite3.c").read_text(encoding="utf-8")
+    for name in ("winIoMethod", "winIoNolockMethod"):
+        old = "static const sqlite3_io_methods " + name + " = {"
+        if text.count(old) != 1:
+            raise ValueError("SQLite I/O table not found: " + name)
+        text = text.replace(old, old.replace("const ", ""))
+    old = "  /* get memory map allocation granularity */"
+    if text.count(old) != 1:
+        raise ValueError("SQLite Windows VFS initialization not found")
+    text = text.replace(old,
+        "  /* Win9x has no NT shared-memory locks or file mapping backend. */\n"
+        "  if( !osIsNT() ){\n"
+        "    winIoMethod.iVersion = winIoNolockMethod.iVersion = 1;\n"
+        "    sqlite3GlobalConfig.szMmap = sqlite3GlobalConfig.mxMmap = 0;\n"
+        "  }\n\n" + old)
+    source = output / "sqlite3-universal.c"
+    source.write_text(text, encoding="utf-8")
+    return source
+
+
 def build(args):
     if not args.test_modules and (args.output / "bin/Lib/test").is_dir():
         raise ValueError("--output holds a --test-modules package; use another directory")
@@ -169,9 +191,109 @@ def build(args):
     ]
     if args.test_modules:
         extensions.append(("_testcapi", [], []))
+    if args.msi:
+        extensions.append(("_msi", [], ["-lcabinet", "-lmsi", "-lrpcrt4"]))
     for name, flags, libraries in extensions:
         objects = compile_sources(name, project_sources(name), flags)
         link(name + ".pyd", [*objects, no_tls, python_lib], ["-shared", *libraries], shared=True)
+
+    if args.bzip2:
+        dependency = args.bzip2.resolve()
+        objects = compile_sources(
+            "bz2", project_sources("bz2", {"$(bz2Dir)": dependency}),
+            ["-I" + str(dependency), "-D_FILE_OFFSET_BITS=64"],
+        )
+        link("bz2.pyd", [*objects, no_tls, python_lib], ["-shared"], shared=True)
+
+    if args.sqlite3:
+        dependency = args.sqlite3.resolve()
+        # Keep NT Unicode paths, WAL and mmap without imposing them on Win9x.
+        engine = compile_sources(
+            "sqlite3", [sqlite_universal_source(dependency, obj_dir)],
+            ["-include", HERE / "sqlite_win9x.h", "-DSQLITE_OS_WINNT=1",
+             "-DSQLITE_WIN32_GETVERSIONEX=1", "-DSQLITE_LEGACY_UNIVERSAL"],
+        )
+        objects = compile_sources(
+            "_sqlite3", project_sources("_sqlite3"),
+            ["-I" + str(dependency), '-DMODULE_NAME="sqlite3"'],
+        )
+        link("_sqlite3.pyd", [*objects, *engine, no_tls, python_lib], ["-shared"], shared=True)
+
+    if args.ctypes:
+        ffi = SOURCE / "Modules/_ctypes/libffi_msvc"
+        # Match the Windows calling convention and long double representation.
+        flags = ["-I" + str(ffi), "-mlong-double-64"]
+        sources = [ffi / "win32.S" if source == ffi / "win32.c" else source
+                   for source in project_sources("_ctypes")]
+        objects = compile_sources("_ctypes", sources, flags)
+        # GetErrorInfo is in OLEAUT32 on Windows 95.
+        link("_ctypes.pyd", [*objects, no_tls, python_lib],
+             ["-shared", "-loleaut32", "-lole32", "-luuid"], shared=True)
+        objects = compile_sources("_ctypes_test", project_sources("_ctypes_test"), flags)
+        link("_ctypes_test.pyd", [*objects, no_tls, python_lib],
+             ["-shared", "-loleaut32", "-Wl,--add-stdcall-alias"], shared=True)
+
+    if args.bsddb:
+        dependency = args.bsddb.resolve()
+        headers = obj_dir / "bsddb-headers"
+        headers.mkdir(exist_ok=True)
+        for header in (dependency / "build_windows").glob("*.h"):
+            contents = header.read_bytes()
+            if header.name == "db_config.h":
+                contents = contents.replace(b"#define HAVE_MUTEX_WIN32 1",
+                                            b"#define HAVE_MUTEX_WIN32_GCC 1")
+            (headers / header.name).write_bytes(contents)
+        (headers / "windows.h").write_bytes((HERE / "bsddb_win9x.h").read_bytes())
+        sources = project_sources("_bsddb", {"$(bsddbDir)": dependency})
+        flags = ["-I" + str(headers), "-I" + str(dependency)]
+        wrapper = compile_sources("_bsddb", [source for source in sources
+                                             if dependency not in source.parents], flags)
+        # Berkeley DB's Windows headers set their own _WIN32_WINNT.
+        engine = compile_sources("bsddb", [source for source in sources
+                                            if dependency in source.parents],
+                                 [*flags, "-U_WIN32_WINNT", "-UWINVER", "-UNTDDI_VERSION"])
+        link("_bsddb.pyd", [*wrapper, *engine, no_tls, python_lib],
+             ["-shared", "-lws2_32"], shared=True)
+
+    if args.openssl:
+        dependency = args.openssl.resolve()
+        flags = ["-I" + str(dependency / "include"), "-DWIN32_LEAN_AND_MEAN"]
+        libraries = [dependency / "libssl.a", dependency / "libcrypto.a"]
+        for name in ("_ssl", "_hashlib"):
+            objects = compile_sources(name, project_sources(name), flags)
+            link(name + ".pyd", [*objects, no_tls, python_lib, *libraries],
+                 ["-shared", "-lws2_32", "-lgdi32", "-lcrypt32"], shared=True)
+
+    if args.tcltk:
+        dependency = args.tcltk.resolve()
+        version = re.search(r'^#define\s+TCL_VERSION\s+"(8\.[45])"',
+                            (dependency / "include/tcl.h").read_text(), re.M)
+        if version is None:
+            raise ValueError("Expected a Tcl/Tk 8.4 or 8.5 prefix")
+        version = version[1]
+        libraries = []
+        for name in ("tk", "tcl"):
+            stem = name + version.replace(".", "")
+            libraries.append(next(path for path in (
+                dependency / "lib" / ("lib" + stem + ".dll.a"),
+                dependency / "lib" / ("lib" + stem + ".a"),
+            ) if path.is_file()))
+        objects = compile_sources("_tkinter", project_sources("_tkinter"),
+                                  ["-I" + str(dependency / "include"), "-DWITH_APPINIT"])
+        link("_tkinter.pyd", [*objects, no_tls, python_lib, *libraries],
+             ["-shared"], shared=True)
+        for name in ("tcl" + version.replace(".", "") + ".dll",
+                     "tk" + version.replace(".", "") + ".dll"):
+            runtime = dependency / "bin" / name
+            check_image_tls(runtime)
+            shutil.copy2(runtime, bin_dir)
+        for package in ("tcl" + version, "tk" + version, "Tix8.4.3"):
+            scripts = dependency / "lib" / package
+            if package == "Tix8.4.3" and not scripts.is_dir():
+                continue
+            for runtime in scripts.rglob("*.dll"):
+                check_image_tls(runtime)
+            shutil.copytree(scripts, bin_dir / "tcl" / package, dirs_exist_ok=True)
 
     library = SOURCE / "Lib"
     # Anchor sys.prefix to this package rather than an installed Python or
@@ -188,6 +310,8 @@ def build(args):
                 continue
             if not args.test_modules and "test" in relative.parts:
                 continue
+            if args.tcltk and not args.test_modules and relative.parts[0] == "lib-tk":
+                relative = relative.relative_to("lib-tk")
             if args.test_modules:
                 # Tests and fixtures use real paths relative to __file__.
                 destination = package_lib / relative
@@ -206,5 +330,12 @@ if __name__ == "__main__":
     parser.add_argument("--arch", choices=("i686", "i486"), default="i686",
                         help="minimum processor for the generated code (default i686)")
     parser.add_argument("--jobs", type=int, default=4)
+    parser.add_argument("--bzip2", type=Path, help="path to the bzip2 source directory")
+    parser.add_argument("--sqlite3", type=Path, help="path to the SQLite amalgamation directory")
+    parser.add_argument("--msi", action="store_true", help="build the Windows Installer extension")
+    parser.add_argument("--ctypes", action="store_true", help="build ctypes and its test extension")
     parser.add_argument("--test-modules", action="store_true", help="include the regression test library")
+    parser.add_argument("--bsddb", type=Path, help="path to the Berkeley DB 4.7 source directory")
+    parser.add_argument("--openssl", type=Path, help="path to a static legacy MinGW OpenSSL build")
+    parser.add_argument("--tcltk", type=Path, help="path to a consolidated MinGW Tcl/Tk 8.4 or 8.5 install")
     build(parser.parse_args())

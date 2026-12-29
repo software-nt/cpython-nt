@@ -637,7 +637,12 @@ class BasicSocketTests(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "win32", "Windows specific")
     def test_enum_certificates(self):
-        self.assertTrue(ssl.enum_certificates("CA"))
+        try:
+            self.assertTrue(ssl.enum_certificates("CA"))
+        except WindowsError as error:
+            if error.winerror == 120:
+                self.skipTest("Windows certificate store unavailable")
+            raise
         self.assertTrue(ssl.enum_certificates("ROOT"))
 
         self.assertRaises(TypeError, ssl.enum_certificates)
@@ -662,7 +667,12 @@ class BasicSocketTests(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "win32", "Windows specific")
     def test_enum_crls(self):
-        self.assertTrue(ssl.enum_crls("CA"))
+        try:
+            self.assertTrue(ssl.enum_crls("CA"))
+        except WindowsError as error:
+            if error.winerror == 120:
+                self.skipTest("Windows certificate store unavailable")
+            raise
         self.assertRaises(TypeError, ssl.enum_crls)
         self.assertRaises(WindowsError, ssl.enum_crls, "")
 

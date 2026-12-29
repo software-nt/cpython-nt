@@ -709,6 +709,26 @@ Tcl_AppInit(Tcl_Interp *interp)
 static void EnableEventHook(void); /* Forward */
 static void DisableEventHook(void); /* Forward */
 
+#if defined(MS_WINDOWS) && defined(Py_LEGACY_WINDOWS)
+static PyObject *
+get_tcl_library_path(void)
+{
+    char path[MAX_PATH];
+    int length;
+    DWORD attributes;
+    if (GetEnvironmentVariableA("TCL_LIBRARY", NULL, 0) ||
+        GetLastError() != ERROR_ENVVAR_NOT_FOUND)
+        return NULL;
+    length = PyOS_snprintf(path, sizeof(path), "%s\\tcl\\tcl%s", Py_GetPrefix(), TCL_VERSION);
+    if (length < 0 || length >= sizeof(path))
+        return NULL;
+    attributes = GetFileAttributesA(path);
+    if (attributes == INVALID_FILE_ATTRIBUTES || !(attributes & FILE_ATTRIBUTE_DIRECTORY))
+        return NULL;
+    return PyUnicode_DecodeMBCS(path, length, "strict");
+}
+#endif
+
 static TkappObject *
 Tkapp_New(char *screenName, char *baseName, char *className,
           int interactive, int wantobjects, int wantTk, int sync, char *use)
@@ -821,6 +841,25 @@ Tkapp_New(char *screenName, char *baseName, char *className,
         ckfree(args);
     }
 
+#if defined(MS_WINDOWS) && defined(Py_LEGACY_WINDOWS)
+    {
+        PyObject *path = get_tcl_library_path();
+        if (path) {
+            PyObject *utf8 = PyUnicode_AsUTF8String(path);
+            Py_DECREF(path);
+            if (!utf8) {
+                Py_DECREF(v);
+                return NULL;
+            }
+            Tcl_SetVar(v->interp, "tcl_library", PyString_AS_STRING(utf8), TCL_GLOBAL_ONLY);
+            Py_DECREF(utf8);
+        }
+        else if (PyErr_Occurred()) {
+            Py_DECREF(v);
+            return NULL;
+        }
+    }
+#endif
     if (Tcl_AppInit(v->interp) != TCL_OK) {
         PyObject *result = Tkinter_Error((PyObject *)v);
 #ifdef TKINTER_PROTECT_LOADTK
@@ -3697,7 +3736,35 @@ init_tkinter(void)
 
     /* This helps the dynamic loader; in Unicode aware Tcl versions
        it also helps Tcl find its encodings. */
+#if defined(MS_WINDOWS) && defined(Py_LEGACY_WINDOWS)
+    {
+        PyObject *path = get_tcl_library_path();
+        PyObject *encoded = path ? PyUnicode_AsMBCSString(path) : NULL;
+        PyObject *program, *utf8;
+        Py_XDECREF(path);
+        if (PyErr_Occurred())
+            return;
+        /* Tcl's executable name is UTF-8, rather than the Windows code page. */
+        program = PyUnicode_DecodeMBCS(Py_GetProgramName(),
+                                      strlen(Py_GetProgramName()), "strict");
+        utf8 = program ? PyUnicode_AsUTF8String(program) : NULL;
+        Py_XDECREF(program);
+        if (!utf8) {
+            Py_XDECREF(encoded);
+            return;
+        }
+        if (encoded)
+            SetEnvironmentVariableA("TCL_LIBRARY", PyString_AS_STRING(encoded));
+        Tcl_FindExecutable(PyString_AS_STRING(utf8));
+        Py_DECREF(utf8);
+        if (encoded) {
+            SetEnvironmentVariableA("TCL_LIBRARY", NULL);
+            Py_DECREF(encoded);
+        }
+    }
+#else
     Tcl_FindExecutable(Py_GetProgramName());
+#endif
 
     if (PyErr_Occurred())
         return;

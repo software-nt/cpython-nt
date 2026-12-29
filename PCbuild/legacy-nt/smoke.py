@@ -1,6 +1,7 @@
-"""Smoke-test the core Python 2 runtime on NT and Windows 95/98."""
+"""Smoke-test the Windows core; --optional also checks dependencies and GUI."""
 from __future__ import print_function
 
+import argparse
 import os
 import shutil
 import sys
@@ -14,7 +15,7 @@ def echo(connection):
         connection.close()
 
 
-def main():
+def main(optional=False):
     import hashlib
     import multiprocessing
     import socket
@@ -89,7 +90,66 @@ def main():
     assert subprocess.check_output([sys.executable, '-E', '-B', '-c',
                                     "print('child process')"]).strip() == b'child process'
     print('Python 2 core, files, threads, sockets and IPC smoke passed')
+    if optional:
+        check_optional(data)
+
+
+def check_optional(data):
+    import bz2
+    import ctypes
+    import sqlite3
+    import ssl
+
+    assert bz2.decompress(bz2.compress(data)) == data
+    assert ssl.SSLContext(ssl.PROTOCOL_TLSv1_2)
+    callback = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int)(lambda value: value + 1)
+    assert callback(41) == 42
+
+    directory = tempfile.mkdtemp()
+    try:
+        database = sqlite3.connect(os.path.join(directory, 'smoke.db'))
+        try:
+            database.execute('CREATE TABLE data (value TEXT)')
+            database.execute('INSERT INTO data VALUES (?)', (u'\u2603',))
+            database.commit()
+            assert database.execute('SELECT value FROM data').fetchone() == (u'\u2603',)
+        finally:
+            database.close()
+        import bsddb
+        database = bsddb.btopen(os.path.join(directory, 'smoke.bdb'), 'c')
+        try:
+            database[b'key'] = b'value'
+            assert database[b'key'] == b'value'
+        finally:
+            database.close()
+
+        import Tkinter
+        import Tix
+        import ttk
+        root = Tkinter.Tk()
+        root.withdraw()
+        try:
+            assert root.tk.call('info', 'patchlevel') == '8.5.19'
+            assert root.tk.call('package', 'require', 'Tix') == '8.4.3'
+            button = ttk.Button(root, text=u'\u2603')
+            button.pack()
+            box = Tix.ButtonBox(root)
+            box.add('ok', text='OK')
+            box.pack()
+            completed = []
+            root.after(10, lambda: completed.append(True))
+            root.after(50, root.quit)
+            root.mainloop()
+            assert completed
+        finally:
+            root.destroy()
+    finally:
+        shutil.rmtree(directory)
+    print('Python 2 optional modules and Tcl/Tk smoke passed')
 
 
 if __name__ == '__main__':
-    main()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--optional', action='store_true',
+                        help='also check all optional dependencies and the GUI')
+    main(parser.parse_args().optional)

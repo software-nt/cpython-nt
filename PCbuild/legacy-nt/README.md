@@ -10,7 +10,8 @@ regular Visual Studio build still defaults to `v90`.
 Use Python 3.10 or later to run the build script, and an i686 MinGW-w64
 toolchain that targets the system **MSVCRT**, rather than UCRT. The toolchain
 must include GCC, windres, objdump, as, objcopy and dlltool. No external
-dependency source trees or previously built Python distribution are needed.
+dependency source trees or previously built Python distribution are needed
+for the core-only build. WinLibs GCC 16.2.0 i686 MSVCRT has been tested.
 
 From the repository root:
 
@@ -30,6 +31,43 @@ The build derives its core and module source lists from the regular MSVC
 project files. It emits PE operating-system/subsystem versions of 4.0 and
 checks that the core uses MSVCRT rather than UCRT. Extensions built for the
 regular MSVC runtime must not be mixed with this package.
+
+## Optional modules
+
+The optional builds use bzip2 1.0.6, Berkeley DB 4.7.25, SQLite 3.28,
+OpenSSL 1.0.2t, Tcl/Tk 8.5.19, and optional Tix 8.4.3. NT retains Unicode
+DLL and database filenames, SQLite WAL and mapped reads, and native Tcl/Tk APIs;
+the same binaries select the required fallbacks on Win9x.
+
+`build_openssl.py` requires Perl, a POSIX shell and the usual shell utilities;
+Git for Windows' `usr/bin` directory provides these. Both dependency recipes
+print the generated prefix to pass to the main build. They adapt copies of the
+vendor sources and preserve the originals.
+
+```powershell
+python PCbuild/legacy-nt/build_openssl.py --source externals/openssl-1.0.2t `
+    --sysroot C:/Toolchains/mingw32 --tools-bin 'C:/Program Files/Git/usr/bin'
+python PCbuild/legacy-nt/build_tcltk.py --tcl externals/tcl-8.5.19.0 `
+    --tk externals/tk-8.5.19.0 --tix externals/tix-8.4.3.5 `
+    --sysroot C:/Toolchains/mingw32
+python PCbuild/legacy-nt/build.py --toolchain C:/Toolchains/mingw32/bin `
+    --output PCbuild/obj/universal --ctypes --msi `
+    --bzip2 externals/bzip2-1.0.6 --bsddb externals/bsddb-4.7.25.0 `
+    --sqlite3 PATH/TO/SQLITE --openssl PATH/TO/OPENSSL/PREFIX `
+    --tcltk PATH/TO/TCLTK/PREFIX
+```
+
+Each dependency option can be left out to skip its modules.
+
+Prebuilt dependencies also work if they use the same MSVCRT. `--openssl` expects
+`include/openssl`, `libssl.a` and `libcrypto.a`. For Windows 95, first apply
+`openssl-1.0.2t.patch`, which `build_openssl.py` does not need because it makes
+the same change itself. `--tcltk` expects the Tcl, Tk and X11 headers in
+`include`, the import libraries in `lib`, the DLLs in `bin`, and the script
+directories in `lib`. Its DLLs must not have a PE TLS directory.
+
+Keep the entire `bin` directory together, including the `tcl` subtree.
+The optional dependency recipes adapt copies of their source trees.
 
 ## Runtime behavior
 
@@ -113,10 +151,10 @@ path and saved load-error handling come from the prerequisite fixes.
   runtime shares compatible unnamed mappings within a process and rejects
   resizing while another local view is open, preserving those views. This
   cannot remove the filesystem and cross-process restrictions imposed by 9x.
-- Unicode registry string values must round-trip through the active ANSI code
-  page. Values that would require replacement characters raise `UnicodeError`
-  before overwriting registry data. Python 2's registry API remains ANSI-based
-  on NT as well.
+- Unicode DLL paths and registry string values must round-trip through the
+  active ANSI code page. Values that would require replacement characters
+  raise `UnicodeError` before overwriting registry data. Python 2's registry
+  API remains ANSI-based on NT as well.
 
 ## Win9x build and extension constraints
 
@@ -127,8 +165,8 @@ unavailable on Win9x.
 
 Windows 95 rejects DLLs with a PE TLS directory. The build omits it for its
 C DLLs and verifies that result. Extensions must also avoid PE TLS variables
-and callbacks and use a matching CRT/32-bit time_t ABI. SDK packaging and
-third-party dependency adapters are separate changes.
+and callbacks and use a matching CRT/32-bit time_t ABI. SDK packaging is
+a separate change.
 
 The experimental `--arch i486` option selects system CRT math imports to avoid
 i686 x87 instructions in the toolchain runtime. Build any external libraries
@@ -138,6 +176,38 @@ for the same instruction set. This does not qualify execution on a physical
 Python 2 still uses byte-string command-line arguments, environment variables
 and extension-import paths on Windows. A Unicode Python 3 process interface
 is outside this compatibility model.
+
+## Optional module constraints
+
+- The optional SQLite build selects its Windows backend at runtime. NT
+  retains Unicode filenames, write-ahead logging and memory-mapped reads.
+  Win9x uses ANSI filenames and seek-based file I/O, and does not advertise
+  WAL or mapped reads. Windows 95 retains the fallback for the Windows
+  UTF-8 conversion APIs. Database filenames on 9x must round-trip through
+  the system file code page. SQLite may report `MemoryError` when that
+  conversion fails. The generated SQLite source keeps both I/O backends;
+  its capability tables and mmap limits are restricted only on Win9x.
+- `--ctypes` builds `_ctypes` and `_ctypes_test` with the bundled libffi.
+  Windows 95 provides `GetErrorInfo` in OLEAUT32. The MinGW link order
+  selects that import library first.
+- The Windows 95 guest lacks CRYPT32. `_ssl` can use an explicit CA file
+  and OpenSSL's default paths there. The Win95 OpenSSL patch is needed
+  for reading certificate files because its Windows APIs lack CP_UTF8.
+- File-backed Berkeley DB passed on all four guests. Its replication
+  manager requires `SignalObjectAndWait`, which Windows 95 lacks.
+- The consolidated GUI dependency is Tcl/Tk 8.5.19 with optional Tix 8.4.3,
+  including ttk. Runtime API adapters retain NT Unicode paths while providing
+  ANSI fallbacks on 9x. The recipe fixes the ANSI/DBCS path validator,
+  empty/backward text searches and theme string maps, and omits PE TLS from
+  Tcl, Tk and Tix. The earlier Tcl/Tk 8.4.20 prefix remains usable, but lacks
+  ttk and is not used by the complete-package smoke check. The build uses
+  the vendor Windows source lists with `HAVE_NO_SEH`; Tk needs Windows
+  headers before X11's `ControlMask` definition and `OEMRESOURCE` for bitmap
+  constants.
+  [Tcl on Windows](https://www.tcl-lang.org/faq/tclwin.htm)
+- The optional `_msi` extension needs usable Windows Installer and
+  Cabinet libraries. The Windows 98 guest passed its UUID probe.
+  Neither library loaded in the tested Windows 95 guest.
 
 ## Checks
 
@@ -162,6 +232,17 @@ multiprocessing. Optional system facilities and modules are skipped by the
 focused regression tests when unavailable. General test-suite portability
 changes belong in a separate patch.
 
+When all optional dependencies, including Tcl/Tk 8.5.19 and Tix 8.4.3,
+are included, also run:
+
+```bat
+python.exe -E -B smoke.py --optional
+```
+
+This checks compression, SSL context creation, ctypes callbacks, SQLite and
+Berkeley DB storage, and a brief Tk/ttk/Tix event loop. The focused universal
+regression module also checks NT Unicode DLL loading and SQLite capabilities.
+
 ## Platform limits and scope
 
 * NT 4 needs SP6, Winsock 2, a compatible `MSVCRT.DLL`, and the regular
@@ -174,8 +255,7 @@ changes belong in a separate patch.
   Unspecified DST chooses standard time for repeated or skipped local times.
 * NT 4's tick counter can recover only wraps observed between clock calls;
   intervals of 49.7 days or more without a call cannot be recovered.
-* SSL, SQLite, ctypes, external compression libraries, Berkeley DB, Tcl/Tk,
-  and pip/ensurepip integration are separate patches.
+* Pip/ensurepip integration and SDK packaging are separate patches.
   Native builds with older MSVC/SDK versions need their own validation;
   compiler compatibility is preserved without claiming those builds passed.
 
@@ -192,6 +272,11 @@ it were skipped.
 Windows 11 also passed the time, datetime, math, complex-math, and platform
 regression modules with the matching test-only extension present. The regular
 MSVC Win32 build passed the focused runtime tests on Windows 11 as well.
+
+A fresh MinGW build with all optional-module options passed the core and
+optional smoke checks on Windows 11, plus the universal, Win9x, SQLite,
+ctypes, SSL, bzip2, MSI, Tcl, hashlib, and Berkeley DB regression modules.
+It used compatible prebuilt OpenSSL and Tcl/Tk dependency prefixes.
 
 Selected host or guest checks are not full-suite or release qualification.
 Each NT 5/NT 6 release needs its own validation; results on NT 4, Windows

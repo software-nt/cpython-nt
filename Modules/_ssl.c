@@ -2754,6 +2754,22 @@ error:
     return -1;
 }
 
+static int
+ssl_file_error(void)
+{
+#ifdef Py_LEGACY_WINDOWS
+    /* Old CRTs can leave EBADF set after an OpenSSL parsing failure. */
+    if (errno == EBADF) {
+        unsigned long error = ERR_peek_error();
+        errno = EBADF;
+        if (error && ERR_GET_LIB(error) != ERR_LIB_SYS &&
+            ERR_GET_REASON(error) != ERR_R_SYS_LIB)
+            return 0;
+    }
+#endif
+    return errno != 0;
+}
+
 static PyObject *
 load_cert_chain(PySSLContext *self, PyObject *args, PyObject *kwds)
 {
@@ -2807,7 +2823,7 @@ load_cert_chain(PySSLContext *self, PyObject *args, PyObject *kwds)
             ERR_clear_error();
             /* the password callback has already set the error information */
         }
-        else if (errno != 0) {
+        else if (ssl_file_error()) {
             ERR_clear_error();
             PyErr_SetFromErrno(PyExc_IOError);
         }
@@ -2826,7 +2842,7 @@ load_cert_chain(PySSLContext *self, PyObject *args, PyObject *kwds)
             ERR_clear_error();
             /* the password callback has already set the error information */
         }
-        else if (errno != 0) {
+        else if (ssl_file_error()) {
             ERR_clear_error();
             PyErr_SetFromErrno(PyExc_IOError);
         }
@@ -3055,7 +3071,7 @@ load_verify_locations(PySSLContext *self, PyObject *args, PyObject *kwds)
         PySSL_END_ALLOW_THREADS
         if (r != 1) {
             ok = 0;
-            if (errno != 0) {
+            if (ssl_file_error()) {
                 ERR_clear_error();
                 PyErr_SetFromErrno(PyExc_IOError);
             }
@@ -3781,7 +3797,62 @@ PySSL_nid2obj(PyObject *self, PyObject *args)
     return result;
 }
 
-#ifdef _MSC_VER
+#ifdef MS_WINDOWS
+#include <wincrypt.h>
+
+#ifdef Py_LEGACY_WINDOWS
+/* Some legacy Windows installations have no CryptoAPI certificate store. */
+#define CERT_PROC(type, name, args) \
+    typedef type (WINAPI *name##_func) args; \
+    static name##_func p_##name
+CERT_PROC(HCERTSTORE, CertOpenStore, (LPCSTR, DWORD, HCRYPTPROV, DWORD, const void *));
+CERT_PROC(BOOL, CertCloseStore, (HCERTSTORE, DWORD));
+CERT_PROC(PCCERT_CONTEXT, CertEnumCertificatesInStore, (HCERTSTORE, PCCERT_CONTEXT));
+CERT_PROC(PCCRL_CONTEXT, CertEnumCRLsInStore, (HCERTSTORE, PCCRL_CONTEXT));
+CERT_PROC(BOOL, CertFreeCertificateContext, (PCCERT_CONTEXT));
+CERT_PROC(BOOL, CertFreeCRLContext, (PCCRL_CONTEXT));
+CERT_PROC(BOOL, CertGetEnhancedKeyUsage, (PCCERT_CONTEXT, DWORD, PCERT_ENHKEY_USAGE, DWORD *));
+#undef CERT_PROC
+
+static int
+load_windows_cert_store(void)
+{
+    static HMODULE module;
+    static int checked;
+
+    if (!checked) {
+        char path[MAX_PATH];
+        UINT length = GetSystemDirectoryA(path, sizeof(path));
+        checked = 1;
+        if (length && length < sizeof(path) - sizeof("\\crypt32.dll")) {
+            strcpy(path + length, "\\crypt32.dll");
+            module = LoadLibraryA(path);
+        }
+        if (module) {
+#define CERT_RESOLVE(name) (p_##name = (name##_func)GetProcAddress(module, #name))
+            if (!CERT_RESOLVE(CertOpenStore) || !CERT_RESOLVE(CertCloseStore) ||
+                !CERT_RESOLVE(CertEnumCertificatesInStore) ||
+                !CERT_RESOLVE(CertEnumCRLsInStore) ||
+                !CERT_RESOLVE(CertFreeCertificateContext) ||
+                !CERT_RESOLVE(CertFreeCRLContext) ||
+                !CERT_RESOLVE(CertGetEnhancedKeyUsage)) {
+                FreeLibrary(module);
+                module = NULL;
+            }
+#undef CERT_RESOLVE
+        }
+    }
+    return module != NULL;
+}
+
+#define CertOpenStore p_CertOpenStore
+#define CertCloseStore p_CertCloseStore
+#define CertEnumCertificatesInStore p_CertEnumCertificatesInStore
+#define CertEnumCRLsInStore p_CertEnumCRLsInStore
+#define CertFreeCertificateContext p_CertFreeCertificateContext
+#define CertFreeCRLContext p_CertFreeCRLContext
+#define CertGetEnhancedKeyUsage p_CertGetEnhancedKeyUsage
+#endif /* Py_LEGACY_WINDOWS */
 
 static PyObject*
 certEncodingType(DWORD encodingType)
@@ -3890,6 +3961,10 @@ PySSL_enum_certificates(PyObject *self, PyObject *args, PyObject *kwds)
                                      kwlist, &store_name)) {
         return NULL;
     }
+#ifdef Py_LEGACY_WINDOWS
+    if (!load_windows_cert_store())
+        return PyErr_SetFromWindowsErr(ERROR_CALL_NOT_IMPLEMENTED);
+#endif
     result = PyList_New(0);
     if (result == NULL) {
         return NULL;
@@ -3980,6 +4055,10 @@ PySSL_enum_crls(PyObject *self, PyObject *args, PyObject *kwds)
                                      kwlist, &store_name)) {
         return NULL;
     }
+#ifdef Py_LEGACY_WINDOWS
+    if (!load_windows_cert_store())
+        return PyErr_SetFromWindowsErr(ERROR_CALL_NOT_IMPLEMENTED);
+#endif
     result = PyList_New(0);
     if (result == NULL) {
         return NULL;
@@ -4036,7 +4115,7 @@ PySSL_enum_crls(PyObject *self, PyObject *args, PyObject *kwds)
     return result;
 }
 
-#endif /* _MSC_VER */
+#endif /* MS_WINDOWS */
 
 /* List of functions exported by this module. */
 
@@ -4055,7 +4134,7 @@ static PyMethodDef PySSL_methods[] = {
 #endif
     {"get_default_verify_paths", (PyCFunction)PySSL_get_default_verify_paths,
      METH_NOARGS, PySSL_get_default_verify_paths_doc},
-#ifdef _MSC_VER
+#ifdef MS_WINDOWS
     {"enum_certificates", (PyCFunction)PySSL_enum_certificates,
      METH_VARARGS | METH_KEYWORDS, PySSL_enum_certificates_doc},
     {"enum_crls", (PyCFunction)PySSL_enum_crls,

@@ -66,6 +66,27 @@ class Win9xPathTests(unittest.TestCase):
         self.assertEqual(os.listdir(path.encode('mbcs')), ['child.txt'])
         self.assertEqual(os.stat(filename).st_size, 4)
 
+    def test_sqlite_file_backed_database(self):
+        from test import test_support
+        sqlite3 = test_support.import_module('sqlite3')
+        path = self.code_page_path(u'caf\xe9.sqlite')
+        utf8_path = path.encode('utf-8')
+        value = u'caf\xe9 \u2603'
+        db = sqlite3.connect(utf8_path)
+        try:
+            db.execute('CREATE TABLE test (value TEXT)')
+            db.execute('INSERT INTO test VALUES (?)', (value,))
+            db.commit()
+        finally:
+            db.close()
+        db = sqlite3.connect(utf8_path)
+        try:
+            self.assertEqual(db.execute('SELECT value FROM test').fetchone(),
+                             (value,))
+        finally:
+            db.close()
+        self.assertTrue(os.path.isfile(path))
+
 
 @unittest.skipUnless(WIN9X, 'requires Windows 9x')
 class Win9xTimeTests(unittest.TestCase):

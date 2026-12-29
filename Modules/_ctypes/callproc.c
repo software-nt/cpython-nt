@@ -1281,6 +1281,36 @@ static PyObject *load_library(PyObject *self, PyObject *args)
     HMODULE hMod;
     if (!PyArg_ParseTuple(args, "O|O:LoadLibrary", &nameobj, &ignored))
         return NULL;
+    if (PyUnicode_Check(nameobj)) {
+        if (wcslen(PyUnicode_AS_UNICODE(nameobj)) != PyUnicode_GET_SIZE(nameobj)) {
+            PyErr_SetString(PyExc_ValueError, "embedded null character in DLL name");
+            return NULL;
+        }
+#ifdef Py_LEGACY_WINDOWS
+        if (_Py_IsWin9x()) {
+            PyObject *encoded = _Py_EncodeWin9xPath(nameobj);
+            DWORD error;
+            if (!encoded)
+                return NULL;
+            hMod = LoadLibraryA(PyString_AS_STRING(encoded));
+            error = GetLastError();
+            Py_DECREF(encoded);
+            SetLastError(error);
+        }
+        else
+#endif
+        {
+            typedef HMODULE (WINAPI *load_library_fn)(LPCWSTR);
+            load_library_fn load = (load_library_fn)GetProcAddress(
+                GetModuleHandleA("kernel32.dll"), "LoadLibraryW");
+            if (!load) {
+                SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
+                return PyErr_SetFromWindowsErr(0);
+            }
+            hMod = load(PyUnicode_AS_UNICODE(nameobj));
+        }
+        goto loaded;
+    }
 #ifdef _UNICODE
     name = alloca((PyString_Size(nameobj) + 1) * sizeof(WCHAR));
     if (!name) {
@@ -1303,6 +1333,7 @@ static PyObject *load_library(PyObject *self, PyObject *args)
 #endif
 
     hMod = LoadLibrary(name);
+loaded:
     if (!hMod)
         return PyErr_SetFromWindowsErr(GetLastError());
 #ifdef _WIN64

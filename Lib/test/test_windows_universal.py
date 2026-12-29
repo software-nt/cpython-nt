@@ -1,6 +1,7 @@
 """Windows runtime capabilities in both ordinary and consolidated builds."""
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -14,6 +15,18 @@ NT = WINDOWS and sys.getwindowsversion()[3] == 2
 def queue_producer(queue, producer):
     for index in range(4):
         queue.put((producer, index, b'x' * 8192))
+
+
+def remove_after_process(directory):
+    # Older NT can briefly retain the child's mapped DLL after it exits.
+    for attempt in range(40):
+        try:
+            shutil.rmtree(directory)
+            return
+        except WindowsError:
+            if attempt == 39:
+                raise
+            time.sleep(0.05)
 
 
 @unittest.skipUnless(WINDOWS, 'requires Windows')
@@ -130,6 +143,48 @@ class WindowsRuntimeTests(unittest.TestCase):
         self.assertTrue(any(abs(value * 1000 - round(value * 1000)) > 0.01
                             for value in samples))
 
+    @unittest.skipUnless(NT, 'requires Windows NT')
+    def test_unicode_dll_filename(self):
+        ctypes = self.ctypes()
+        import _ctypes
+        import _ctypes_test
+        directory = tempfile.mkdtemp().decode('mbcs')
+        self.addCleanup(shutil.rmtree, directory)
+        filename = os.path.join(directory, u'\u96ea\u2603.pyd')
+        shutil.copyfile(_ctypes_test.__file__, filename)
+        handle = _ctypes.LoadLibrary(filename)
+        self.addCleanup(_ctypes.FreeLibrary, handle)
+        function = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.POINTER(ctypes.c_int))(
+            ('_testfunc_deref_pointer', ctypes.CDLL(None, handle=handle)))
+        self.assertEqual(function(ctypes.byref(ctypes.c_int(123))), 123)
+
+    def test_extension_dependency_on_path(self):
+        # Rename a DLL import to avoid needing a compiler for this check.
+        # The altered search order skips the interpreter's own directory.
+        package = os.path.dirname(sys.executable)
+        source = os.path.join(package, '_tkinter.pyd')
+        libraries = {'tcl85.dll': 'tclxx.dll', 'tk85.dll': 'tk85.dll'}
+        if not all(os.path.isfile(name) for name in
+                   [source] + [os.path.join(package, name) for name in libraries]):
+            self.skipTest('requires the packaged Tcl/Tk extension')
+        directory = tempfile.mkdtemp()
+        self.addCleanup(remove_after_process, directory)
+        for name in ('extension', 'dependency'):
+            os.mkdir(os.path.join(directory, name))
+        with open(source, 'rb') as stream:
+            data = stream.read()
+        self.assertEqual(data.count(b'tcl85.dll\0'), 1)
+        with open(os.path.join(directory, 'extension', '_tkinter.pyd'), 'wb') as stream:
+            stream.write(data.replace(b'tcl85.dll\0', b'tclxx.dll\0'))
+        for name, copy in libraries.items():
+            shutil.copyfile(os.path.join(package, name),
+                            os.path.join(directory, 'dependency', copy))
+        env = os.environ.copy()
+        env['PATH'] = os.path.join(directory, 'dependency') + os.pathsep + env.get('PATH', '')
+        code = "import imp;imp.load_dynamic('_tkinter',r'extension\_tkinter.pyd')"
+        subprocess.check_call([sys.executable, '-E', '-s', '-B', '-S', '-c', code],
+                              cwd=directory, env=env)
+
     def test_socket_capabilities(self):
         import socket
         try:
@@ -159,6 +214,17 @@ class WindowsRuntimeTests(unittest.TestCase):
         self.assertEqual(os.stat(filename).st_size, 9)
         os.utime(filename, (1700000000, 1700000000))
         self.assertEqual(os.stat(filename).st_mtime, 1700000000)
+
+    def test_relative_extension_path(self):
+        self.ctypes()
+        import _ctypes_test
+        directory = tempfile.mkdtemp()
+        self.addCleanup(remove_after_process, directory)
+        os.mkdir(os.path.join(directory, 'extension'))
+        shutil.copyfile(_ctypes_test.__file__,
+                        os.path.join(directory, 'extension', '_ctypes_test.pyd'))
+        code = "import imp;imp.load_dynamic('_ctypes_test',r'extension\\_ctypes_test.pyd')"
+        subprocess.check_call([sys.executable, '-E', '-s', '-B', '-S', '-c', code], cwd=directory)
 
 
 @unittest.skipUnless(WIN9X, 'requires Windows 9x')
@@ -240,9 +306,81 @@ class Windows9xRuntimeTests(unittest.TestCase):
             self.assertEqual(_winreg.QueryValueEx(key, 'value'), (original, value_type))
 
 
+@unittest.skipUnless(WINDOWS, 'requires Windows')
+class SQLiteRuntimeTests(unittest.TestCase):
+    def setUp(self):
+        try:
+            import sqlite3
+        except ImportError:
+            self.skipTest('requires sqlite3')
+        self.sqlite3 = sqlite3
+        directory = tempfile.mkdtemp()
+        # Win9x cannot remove arbitrary Unicode paths through the CRT.
+        self.directory = directory if WIN9X else directory.decode('mbcs')
+        self.addCleanup(shutil.rmtree, self.directory)
+        self.filename = os.path.join(self.directory, 'runtime.sqlite')
+
+    def connect(self, filename=None):
+        connection = self.sqlite3.connect(filename or self.filename)
+        self.addCleanup(connection.close)
+        return connection
+
+    @unittest.skipUnless(NT, 'requires the Windows NT Unicode filesystem')
+    def test_unicode_database_filename(self):
+        filename = os.path.join(self.directory, u'\u96ea\u2603.sqlite')
+        database = self.connect(filename)
+        database.execute('CREATE TABLE data (value TEXT)')
+        database.execute('INSERT INTO data VALUES (?)', (u'\u96ea\u2603',))
+        database.commit()
+        database.close()
+        self.assertTrue(os.path.isfile(filename))
+        database = self.connect(filename)
+        self.assertEqual(database.execute('SELECT value FROM data').fetchone(),
+                         (u'\u96ea\u2603',))
+
+    @unittest.skipUnless(NT, 'requires Windows NT shared-memory locks')
+    def test_wal_reader_and_writer(self):
+        writer = self.connect()
+        self.assertEqual(writer.execute('PRAGMA journal_mode=WAL').fetchone()[0], 'wal')
+        writer.execute('CREATE TABLE data (value INTEGER)')
+        writer.execute('INSERT INTO data VALUES (1)')
+        writer.commit()
+        reader = self.connect()
+        reader.execute('BEGIN')
+        self.assertEqual(reader.execute('SELECT COUNT(*) FROM data').fetchone()[0], 1)
+        writer.execute('INSERT INTO data VALUES (2)')
+        writer.commit()
+        self.assertEqual(reader.execute('SELECT COUNT(*) FROM data').fetchone()[0], 1)
+        reader.commit()
+        self.assertEqual(reader.execute('SELECT COUNT(*) FROM data').fetchone()[0], 2)
+
+    @unittest.skipUnless(NT, 'requires the Windows NT file mapping backend')
+    def test_mapped_database_read(self):
+        database = self.connect()
+        self.assertGreater(database.execute('PRAGMA mmap_size=1048576').fetchone()[0], 0)
+        database.execute('CREATE TABLE data (value BLOB)')
+        database.executemany('INSERT INTO data VALUES (?)', [('x' * 4096,)] * 16)
+        database.commit()
+        self.assertEqual(database.execute('SELECT SUM(length(value)) FROM data').fetchone()[0],
+                         16 * 4096)
+
+    @unittest.skipUnless(WIN9X, 'requires Windows 9x')
+    def test_unsupported_advanced_modes(self):
+        database = self.connect()
+        self.assertNotEqual(database.execute('PRAGMA journal_mode=WAL').fetchone()[0], 'wal')
+        row = database.execute('PRAGMA mmap_size=1048576').fetchone()
+        self.assertTrue(row is None or row[0] == 0)
+        database.execute('CREATE TABLE data (value BLOB)')
+        database.executemany('INSERT INTO data VALUES (?)', [('x' * 4096,)] * 16)
+        database.commit()
+        self.assertEqual(database.execute('SELECT SUM(length(value)) FROM data').fetchone()[0],
+                         16 * 4096)
+
+
 def test_main():
     from test import test_support
-    test_support.run_unittest(WindowsRuntimeTests, Windows9xRuntimeTests)
+    test_support.run_unittest(WindowsRuntimeTests, Windows9xRuntimeTests,
+                             SQLiteRuntimeTests)
 
 
 if __name__ == '__main__':

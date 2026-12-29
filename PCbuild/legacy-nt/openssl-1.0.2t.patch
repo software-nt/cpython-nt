@@ -1,0 +1,14 @@
+diff --git a/crypto/bio/bss_file.c b/crypto/bio/bss_file.c
+--- a/crypto/bio/bss_file.c
++++ b/crypto/bio/bss_file.c
+@@ -157,7 +157,9 @@ static FILE *file_fopen(const char *filename, const char *mode)
+              */
+             file = fopen(filename, mode);
+         }
+-    } else if (GetLastError() == ERROR_NO_UNICODE_TRANSLATION) {
++    } else if (GetLastError() == ERROR_NO_UNICODE_TRANSLATION ||
++               GetLastError() == ERROR_INVALID_PARAMETER) {
++        /* Windows 95 does not support CP_UTF8. */
+         file = fopen(filename, mode);
+     }
+ #  else
