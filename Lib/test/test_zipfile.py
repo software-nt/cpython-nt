@@ -637,7 +637,13 @@ class TestsWithSourceFile(unittest.TestCase):
 
     def test_add_file_before_1980(self):
         # Set atime and mtime to 1970-01-01
-        os.utime(TESTFN, (0, 0))
+        try:
+            os.utime(TESTFN, (0, 0))
+        except OSError as exc:
+            if getattr(exc, 'winerror', None) != 13:
+                raise
+            # FAT on Windows 9x: ERROR_INVALID_DATA.
+            self.skipTest("the file system cannot store dates before 1980")
         with zipfile.ZipFile(TESTFN2, "w") as zipfp:
             self.assertRaises(ValueError, zipfp.write, TESTFN)
 

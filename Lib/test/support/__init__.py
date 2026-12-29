@@ -514,7 +514,13 @@ def find_unused_port(family=socket.AF_INET, socktype=socket.SOCK_STREAM):
     calling code has a chance to bind the returned port.  We can deal with this
     issue if/when we come across it."""
     tempsock = socket.socket(family, socktype)
-    port = bind_port(tempsock)
+    if sys.platform == 'win32' and sys.getwindowsversion()[:2] < (5, 1):
+        # NT 4 and 2000 can keep a port reserved after closing a socket that
+        # used SO_EXCLUSIVEADDRUSE, which bind_port() sets.
+        tempsock.bind((HOST, 0))
+        port = tempsock.getsockname()[1]
+    else:
+        port = bind_port(tempsock)
     tempsock.close()
     del tempsock
     return port
@@ -549,7 +555,12 @@ def bind_port(sock, host=HOST):
                 # under an older kernel that does not support SO_REUSEPORT.
                 pass
         if hasattr(socket, 'SO_EXCLUSIVEADDRUSE'):
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            except socket.error as error:
+                # The SDK can expose the option when Winsock lacks it.
+                if error.errno != errno.WSAENOPROTOOPT:
+                    raise
 
     sock.bind((host, 0))
     port = sock.getsockname()[1]

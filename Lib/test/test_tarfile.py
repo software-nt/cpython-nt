@@ -463,7 +463,13 @@ class MiscReadTest(CommonReadTest):
                 if sys.platform != "win32":
                     # Win32 has no support for fine grained permissions.
                     self.assertEqual(tarinfo.mode & 0777, os.stat(path).st_mode & 0777)
-                self.assertEqual(tarinfo.mtime, os.path.getmtime(path))
+                mtime = os.path.getmtime(path)
+                if (sys.platform == 'win32' and
+                    sys.getwindowsversion()[3] < 2):
+                    # FAT stores modification times in 2-second steps.
+                    self.assertIn(tarinfo.mtime - mtime, (0, 1))
+                else:
+                    self.assertEqual(tarinfo.mtime, mtime)
         finally:
             tar.close()
 

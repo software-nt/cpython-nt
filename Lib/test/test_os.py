@@ -293,7 +293,13 @@ class StatAttributeTests(unittest.TestCase):
         st = os.stat(test_support.TESTFN)
         # round to int, because some systems may support sub-second
         # time stamps in stat, but not in utime.
-        os.utime(test_support.TESTFN, (st.st_atime, int(st.st_mtime-delta)))
+        try:
+            os.utime(test_support.TESTFN, (st.st_atime, int(st.st_mtime-delta)))
+        except OSError as error:
+            if (sys.platform == 'win32' and sys.getwindowsversion()[3] == 1 and
+                    getattr(error, 'winerror', None) == 5):
+                self.skipTest('Windows 9x denied access to directory timestamps')
+            raise
         st2 = os.stat(test_support.TESTFN)
         self.assertEqual(st2.st_mtime, int(st.st_mtime-delta))
 
@@ -874,6 +880,8 @@ class Win32KillTests(unittest.TestCase):
         self._kill(100)
 
     def _kill_with_event(self, event, name):
+        if sys.getwindowsversion()[3] == 1:
+            self.skipTest('requires NT console process-group signals')
         try:
             console = os.open('CONOUT$', os.O_RDWR)
         except OSError:

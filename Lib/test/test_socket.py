@@ -659,7 +659,12 @@ class GeneralModuleTests(unittest.TestCase):
         s = socket.socket()
         self.addCleanup(s.close)
         self.assertRaises(ValueError, s.ioctl, -1, None)
-        s.ioctl(socket.SIO_KEEPALIVE_VALS, (1, 100, 100))
+        try:
+            s.ioctl(socket.SIO_KEEPALIVE_VALS, (1, 100, 100))
+        except socket.error as exc:
+            # SIO_KEEPALIVE_VALS was introduced in Windows 2000.
+            if sys.getwindowsversion()[0] >= 5 or exc.errno not in (10022, 10045):
+                raise
 
     def testGetaddrinfo(self):
         try:
@@ -681,7 +686,11 @@ class GeneralModuleTests(unittest.TestCase):
             socket.getaddrinfo('::1', 80)
         # port can be a string service name such as "http", a numeric
         # port number (int or long), or None
-        socket.getaddrinfo(HOST, "http")
+        # The Windows 9x and NT 4 services files can omit HTTP.
+        service = "http"
+        if os.name == "nt" and sys.getwindowsversion()[0] < 5:
+            service = "ftp"
+        socket.getaddrinfo(HOST, service)
         socket.getaddrinfo(HOST, 80)
         socket.getaddrinfo(HOST, 80L)
         socket.getaddrinfo(HOST, None)

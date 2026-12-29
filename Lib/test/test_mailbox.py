@@ -653,7 +653,7 @@ class TestMaildir(TestMailbox, unittest.TestCase):
         if ':' in hostname:
             hostname = hostname.replace(':', r'\072')
         pid = os.getpid()
-        pattern = re.compile(r"(?P<time>\d+)\.M(?P<M>\d{1,6})P(?P<P>\d+)"
+        pattern = re.compile(r"(?P<time>\d+)\.M(?P<M>\d{1,6})P(?P<P>-?\d+)"
                              r"Q(?P<Q>\d+)\.(?P<host>[^:/]*)")
         previous_groups = None
         for x in xrange(repetitions):
@@ -801,6 +801,8 @@ class TestMaildir(TestMailbox, unittest.TestCase):
         perms = st.st_mode
         self.assertFalse((perms & 0111)) # Execute bits should all be off.
 
+    @unittest.skipIf(sys.platform == 'win32' and sys.getwindowsversion()[3] < 2,
+                     "Windows 9x does not update directory modification times")
     def test_reread(self):
         # Do an initial unconditional refresh
         self._box._refresh()

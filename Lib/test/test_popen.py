@@ -40,7 +40,11 @@ class PopenTest(unittest.TestCase):
     def test_return_code(self):
         self.assertEqual(os.popen("exit 0").close(), None)
         if os.name == 'nt':
-            self.assertEqual(os.popen("exit 42").close(), 42)
+            # COMMAND.COM on Windows 9x does not return the exit code.
+            if sys.getwindowsversion()[3] == 2:
+                # The NT 4 command processor ignores the argument of "exit".
+                command = '%s -c "raise SystemExit(42)"' % python
+                self.assertEqual(os.popen(command).close(), 42)
         else:
             self.assertEqual(os.popen("exit 42").close(), 42 << 8)
 

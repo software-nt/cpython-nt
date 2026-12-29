@@ -94,7 +94,9 @@ class Win32MimeTypesTestCase(unittest.TestCase):
         db = mimetypes.MimeTypes()
         eq(db.guess_type("foo.txt"), ("text/plain", None))
         eq(db.guess_type("image.jpg"), ("image/jpeg", None))
-        eq(db.guess_type("image.png"), ("image/png", None))
+        # The original Windows 95 registry has no PNG type.
+        if sys.getwindowsversion()[:2] != (4, 0):
+            eq(db.guess_type("image.png"), ("image/png", None))
 
     def test_non_latin_extension(self):
         import _winreg

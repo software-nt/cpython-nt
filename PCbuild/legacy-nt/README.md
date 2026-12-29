@@ -230,8 +230,8 @@ The smoke check covers startup, hashing, compression, entropy, threads,
 code-page filenames on 9x and Unicode filenames on NT, wide file
 timestamps, clocks, loopback sockets, redirected child processes and
 multiprocessing. Optional system facilities and modules are skipped by the
-focused regression tests when unavailable. General test-suite portability
-changes belong in a separate patch.
+focused regression tests when unavailable. The regression-suite notes below
+describe the full runner and platform-specific cases.
 
 When all optional dependencies, including Tcl/Tk 8.5.19 and Tix 8.4.3,
 are included, also run:
@@ -275,8 +275,53 @@ module; this check uses a copied interpreter with its own installation prefix.
 The bundled Python-2-compatible pip and setuptools retain their bundled
 versions. Upgrading from an external wheel installs that wheel's own launchers
 and API requirements. This does not make Python-3-only packages installable on
-Python 2. Installer integration and general test-suite portability changes are
-separate patches.
+Python 2. Installer integration remains separate.
+
+## Regression-suite portability
+
+Build with `--test-modules` and run from a writable local copy of the complete
+`bin` directory. The full regression command is:
+
+```bat
+python.exe -E -m test.regrtest -x test_startfile
+```
+
+Run without `-B`: import/cache tests need to write bytecode. `test_startfile`
+is excluded from unattended runs because it starts scripts through desktop
+file associations and can display dialogs. GUI and network tests remain
+resource-gated; enable their resources explicitly when testing those facilities.
+
+On Win9x, keep working and temporary directories within the DOS path limit
+described above. `test_popen` also needs an interpreter path without spaces,
+as it does upstream.
+
+The test suite accounts for these platform limits:
+
+- FAT modification times have two-second resolution. Tests skip dates that
+  the filesystem cannot store, including pre-1980 dates on Win9x. Maildir's
+  reread test needs directory modification-time updates, which Win9x lacks.
+- Winsock options exposed by the SDK can be unavailable at runtime. Older
+  services files can omit HTTP; address-lookup tests use an available service.
+  The unused-port helper avoids the exclusive-address reservation behavior
+  observed on NT 4 and Windows 2000.
+- Win9x has no NT console process-group signals or HKEY_PERFORMANCE_DATA.
+  NT 4's command processor ignores the argument to `exit`, so the popen
+  return-code test uses a Python child there.
+- Registry tests respect Win9x's 255-character key names and Windows 95's
+  value-size limit. Early registry MIME tables may omit PNG, and Windows 95
+  can lack Windows Installer.
+
+Earlier complete-package runs exercised the full suite on Windows 95 OSR 2.1,
+Windows 98 SE, NT 4 SP6 and Windows 2000 SP4. Failing modules were fixed or
+marked for specific system limits, then rerun. One Windows 95 suite run froze;
+the active test passed after a restart and the cause was not established.
+Guest runs without a compiler skip tests that build extensions. These earlier
+runs are separate from the focused checks used when restructuring the commits.
+
+A focused Windows 11 run of 14 regression modules passed, including `test_ast`
+and `test_windows_universal`, using current test sources and the consolidated
+MinGW runtime. The guest matrix was not repeated for this test/documentation
+cleanup.
 
 ## Platform limits and scope
 

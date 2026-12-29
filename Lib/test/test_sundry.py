@@ -26,7 +26,12 @@ class TestUntestedModules(unittest.TestCase):
 
             import distutils.command.bdist_dumb
             if sys.platform.startswith('win'):
-                import distutils.command.bdist_msi
+                try:
+                    import distutils.command.bdist_msi
+                except ImportError:
+                    # Windows 95 can lack Windows Installer.
+                    if sys.getwindowsversion()[3] == 2:
+                        raise
             import distutils.command.bdist
             import distutils.command.bdist_rpm
             import distutils.command.bdist_wininst

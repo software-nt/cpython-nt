@@ -9,6 +9,7 @@ import struct
 import sys
 import unittest
 import textwrap
+import time
 import shutil
 
 from test.test_support import (unlink, TESTFN, unload, run_unittest, rmtree,
@@ -151,6 +152,10 @@ class ImportTests(unittest.TestCase):
             # Tweak the mtime of the source to ensure pyc gets updated later
             s = os.stat(fname)
             os.utime(fname, (s.st_atime, s.st_mtime-100000000))
+            if sys.platform == 'win32' and sys.getwindowsversion()[3] < 2:
+                # For a few seconds after an explicit change, Windows 9x
+                # does not update the modification time on writes.
+                time.sleep(5)
             os.chmod(fname, 0400)
             m1 = __import__(TESTFN)
             self.assertEqual(m1.x, 'original')
@@ -347,7 +352,9 @@ class ImportTests(unittest.TestCase):
             except OverflowError:
                 self.skipTest("cannot set modification time to large integer")
             except OSError as e:
-                if e.errno != getattr(errno, 'EOVERFLOW', None):
+                # FAT on Windows 9x: ERROR_INVALID_DATA.
+                if (e.errno != getattr(errno, 'EOVERFLOW', None) and
+                    getattr(e, 'winerror', None) != 13):
                     raise
                 self.skipTest("cannot set modification time to large integer ({})".format(e))
             __import__(TESTFN)
@@ -548,8 +555,10 @@ class PathsTests(unittest.TestCase):
         try:
             os.listdir(unc)
         except OSError as e:
-            if e.errno in (errno.EPERM, errno.EACCES, errno.ENOENT):
-                # See issue #15338
+            # See issue #15338.
+            # Windows 9x can return NERR_RemoteOnly for a local UNC share.
+            if (e.errno in (errno.EPERM, errno.EACCES, errno.ENOENT) or
+                e.winerror == 2106):
                 self.skipTest("cannot access administrative share %r" % (unc,))
             raise
         sys.path.append(path)

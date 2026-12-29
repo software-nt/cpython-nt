@@ -35,14 +35,19 @@ test_key_name = "SOFTWARE\\" + test_key_base
 # On OS'es that support reflection we should test with a reflected key
 test_reflect_key_name = "SOFTWARE\\Classes\\" + test_key_base
 
+# Windows 95 limits values to just under 16 KiB.
+large_value_size = 2**14
+if sys.getwindowsversion()[3] == 1 and sys.getwindowsversion()[1] == 0:
+    large_value_size = 16300
+
 test_data = [
     ("Int Value",     45,                                      REG_DWORD),
     ("String Val",    "A string value",                        REG_SZ),
     ("StringExpand",  "The path is %path%",                    REG_EXPAND_SZ),
     ("Multi-string",  ["Lots", "of", "string", "values"],      REG_MULTI_SZ),
     ("Raw Data",      ("binary"+chr(0)+"data"),                REG_BINARY),
-    ("Big String",    "x"*(2**14-1),                           REG_SZ),
-    ("Big Binary",    "x"*(2**14),                             REG_BINARY),
+    ("Big String",    "x"*(large_value_size-1),               REG_SZ),
+    ("Big Binary",    "x"*large_value_size,                   REG_BINARY),
 ]
 
 if test_support.have_unicode:
@@ -272,7 +277,8 @@ class LocalWinregTests(BaseWinregTests):
         # Issue2810, in 2.6 and 3.1 when the key name was exactly 256
         # characters, EnumKey raised "WindowsError: More data is
         # available"
-        name = 'x'*256
+        # Windows 9x limits key names to 255 characters.
+        name = 'x' * (256 if sys.getwindowsversion()[3] == 2 else 255)
         try:
             with CreateKey(HKEY_CURRENT_USER, test_key_name) as key:
                 SetValue(key, name, REG_SZ, 'x')
@@ -292,6 +298,8 @@ class LocalWinregTests(BaseWinregTests):
             if e.errno in (errno.EPERM, errno.EACCES):
                 self.skipTest("access denied to registry key "
                               "(are you running in a non-interactive session?)")
+            if e.winerror in (1010, 1018) and sys.getwindowsversion()[3] < 2:
+                self.skipTest("Windows 9x has no HKEY_PERFORMANCE_DATA")
             raise
         QueryValueEx(HKEY_PERFORMANCE_DATA, None)
 
